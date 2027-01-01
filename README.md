@@ -1,4 +1,7 @@
-<p align="center"><img src="docs/images/banner.jpg" alt="BloodyTube on a Mac and a phone, with blood dripping from the top edge"></p>
+<p align="center">
+  <a href="https://github.com/harshabuddala/bloodytube/blob/media/BloodyTube-intro.mp4"><img src="https://github.com/harshabuddala/bloodytube/raw/media/intro.webp" width="100%" alt="The BloodyTube intro: a drop of blood opens into the app, and its name is written in blood"></a><br>
+  <a href="https://github.com/harshabuddala/bloodytube/blob/media/BloodyTube-intro.mp4"><b>▶ Watch the intro with sound</b></a> (30 seconds)
+</p>
 
 <h1 align="center"><img src="docs/images/logo.png" width="72" alt=""><br>BloodyTube</h1>
 
@@ -17,7 +20,7 @@
   <a href="#build-from-source"><b>Build it yourself</b></a>
 </p>
 
-![BloodyTube on the Mac, with the YouTube home page](docs/images/youtube.png)
+![BloodyTube on a laptop and a phone](docs/images/devices.jpg)
 
 ## What it does
 
@@ -34,17 +37,21 @@
 
 ## Screenshots
 
-| Watch | Shorts |
+![The home page, floating in a dark studio](docs/images/home.jpg)
+
+| Watch | Now Playing |
 | --- | --- |
-| ![The video player with comments and recommendations](docs/images/watch.png) | ![The Shorts player](docs/images/shorts.png) |
+| ![The video player with recommendations beside it](docs/images/watch.jpg) | ![A record turns beside the lyrics while sparks fly off the screen](docs/images/record.jpg) |
 
-| Now Playing | Playlist and lyrics |
+| Music | Downloads |
 | --- | --- |
-| ![A record turns beside the lyrics](docs/images/stage.png) | ![A playlist with the lyrics drawer open](docs/images/lyrics.png) |
+| ![The music home page](docs/images/music.jpg) | ![Videos kept on the computer, in playlists](docs/images/downloads.jpg) |
 
-![The Android app: search suggestions and search filters](docs/images/phone.jpg)
+![Shorts, a playlist with its lyrics, and the command palette](docs/images/shorts-lyrics-search.jpg)
 
-The video pictures, covers and names in the Mac screenshots are samples made for this page.
+![The Android app: search suggestions, results and search filters](docs/images/phone.jpg)
+
+These pictures show the app's own screens, placed in a 3D studio. Their videos, covers, songs and names are samples made for this page.
 
 ## Install
 
@@ -75,6 +82,8 @@ It needs macOS 15 or newer on a Mac with Apple silicon.
 There is no ready-made download yet. [Build it from source](#linux-1), which also covers the version for the terminal. Linux gets less testing than the other two.
 
 ## YouTube and Music side by side
+
+![The YouTube and Music switch, with blood running from one side to the other](docs/images/switch.jpg)
 
 The Mac app opens on YouTube. The **YouTube | Music** switch at the top right, or `Y`, goes to the other side. Each side keeps its place, and a song plays on until you start a video. Going back to Music picks the song up where it stopped.
 
@@ -234,6 +243,8 @@ Bug reports, ideas and pull requests are welcome. Start with [CONTRIBUTING.md](C
 BloodyTube is inspired by and built on **[Bloodym](https://github.com/gusquadri/bloodym)**, the YouTube Music player by **[Gustavo Quadri](https://github.com/gusquadri)**. The audio engine, the music side and the blood come from there. Thank you, Gustavo.
 
 It also stands on [Blood](https://github.com/anomalyco/blood), [FFmpeg](https://ffmpeg.org), [smear](https://github.com/alecharmon/smear), [yt-dlp/ejs](https://github.com/yt-dlp/ejs), and the fonts [Geist](https://github.com/vercel/geist-font) and [Grenze Gotisch](https://github.com/Omnibus-Type/Grenze-Gotisch). [THIRD-PARTY.md](THIRD-PARTY.md) has the full list with licenses.
+
+<p align="center"><img src="docs/images/title.jpg" alt="BloodyTube. Written in Blood. Free. Open source."></p>
 
 ## License
 
