@@ -1,0 +1,46 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - name: Android SDK
+        run: |
+          sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$sdk" ]; then
+            yes | "$sdk" --licenses >/dev/null || true
+            yes | "$sdk" "platforms;android-37" "build-tools;36.0.0" >/dev/null || true
+          fi
+      - name: Build the app
+        working-directory: android
+        run: ./gradlew assembleDebug -x bloodEngine --console=plain --no-daemon
+      - name: Check the car entry
+        run: |
+          manifest=$(find android/app/build/intermediates/merged_manifests -name AndroidManifest.xml | head -n 1)
+          test -n "$manifest"
+          grep -q 'com.google.android.gms.car.application' "$manifest"
+          grep -q '@xml/automotive_app_desc' "$manifest"
+          grep -q 'android.media.browse.MediaBrowserService' "$manifest"
+          grep -q 'androidx.media3.session.MediaSessionService' "$manifest"
+          grep -q '<uses name="media"/>' android/app/src/main/res/xml/automotive_app_desc.xml
+          test -f android/app/build/outputs/apk/debug/app-debug.apk
