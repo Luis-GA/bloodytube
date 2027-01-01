@@ -56,11 +56,14 @@ class PlayerServiceTest {
     @Test
     fun legacyBrowserSeesTheShelves() {
         val up = CountDownLatch(1)
-        val browser = MediaBrowserCompat(context, ComponentName(context, PlayerService::class.java), object : MediaBrowserCompat.ConnectionCallback() {
-            override fun onConnected() { up.countDown() }
-            override fun onConnectionFailed() { up.countDown() }
-        }, null)
-        onMain { browser.connect() }
+        lateinit var browser: MediaBrowserCompat
+        onMain {
+            browser = MediaBrowserCompat(context, ComponentName(context, PlayerService::class.java), object : MediaBrowserCompat.ConnectionCallback() {
+                override fun onConnected() { up.countDown() }
+                override fun onConnectionFailed() { up.countDown() }
+            }, null)
+            browser.connect()
+        }
         try {
             assertTrue("The legacy media browser did not connect", up.await(20, TimeUnit.SECONDS))
             assertTrue(browser.isConnected)

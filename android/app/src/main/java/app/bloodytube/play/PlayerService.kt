@@ -51,7 +51,7 @@ import java.util.concurrent.ConcurrentHashMap
 @OptIn(UnstableApi::class)
 class PlayerService : MediaLibraryService() {
     private var session: MediaLibrarySession? = null
-    private val rebuild = Rebuild(packageName)
+    private var rebuild: Rebuild? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -77,6 +77,7 @@ class PlayerService : MediaLibraryService() {
             override fun onPlayerError(error: PlaybackException) { if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) { player.seekToDefaultPosition(); player.prepare() } }
         })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val rebuild = Rebuild(packageName).also { this.rebuild = it }
         session = MediaLibrarySession.Builder(this, player, rebuild).setSessionActivity(open).build()
     }
 
@@ -88,7 +89,7 @@ class PlayerService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
-        rebuild.stop()
+        rebuild?.stop()
         session?.run { player.release(); release() }
         session = null
         super.onDestroy()
