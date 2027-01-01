@@ -39,9 +39,8 @@ function Get-Patch([string]$Name) {
 }
 
 $home_dir = Join-Path $env:APPDATA "bloodytube"
-New-Item -ItemType Directory -Force "$home_dir/saved" | Out-Null
-Copy-Item fixtures/offline/video-* "$home_dir/saved"
-Copy-Item fixtures/offline/downloads.json $home_dir
+New-Item -ItemType Directory -Force $home_dir | Out-Null
+Copy-Item fixtures/offline/* $home_dir -Recurse -Force
 
 $running = Start-Process (Join-Path $App "bin\BloodyTube.exe") -PassThru
 Look "1-home" 10

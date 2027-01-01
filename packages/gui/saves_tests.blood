@@ -128,7 +128,7 @@ test "the offline sample opens as one finished download whose picture can be rea
         s.load_saves("fixtures/offline")
         let list = s.saves.ready(.Videos, "")
         assert list.len() == 1 && list[0].key() == "video-offline1"
-        let raw = std.sys.Fs.read("fixtures/offline/video-offline1.picture")?
+        let raw = std.sys.Fs.read("fixtures/offline/saved/video-offline1.picture")?
         assert video.Tape.read(raw.view_of(), raw.len())? is .Some(_)
     }
 }
