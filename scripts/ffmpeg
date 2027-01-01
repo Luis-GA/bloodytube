@@ -7,7 +7,7 @@ CC=clang
 case "$(uname -s)" in
   Darwin) system=(--enable-securetransport --extra-cflags=-mmacosx-version-min=15.0 --extra-ldflags=-mmacosx-version-min=15.0) ;;
   Linux) system=(--enable-gnutls) ;;
-  MINGW* | MSYS* | UCRT64*) CC=gcc; system=(--enable-schannel --target-os=mingw32 --arch=x86_64 --extra-ldflags=-static-libgcc) ;;
+  MINGW* | MSYS* | UCRT64*) CC=gcc; system=(--enable-schannel --target-os=mingw32 --arch=x86_64 --extra-ldflags=-static-libgcc "--extra-libs=-Wl,-Bstatic -lwinpthread -Wl,-Bdynamic") ;;
   *) echo "ffmpeg: run this on a Mac, on Linux or in MSYS2" >&2; exit 1 ;;
 esac
 
@@ -37,6 +37,7 @@ rm -rf "$PREFIX"
 perl -pi -e "s|\Q$PREFIX\E|/opt/ffmpeg|g if /FFMPEG_CONFIGURATION|AVCONV_DATADIR|FFMPEG_DATADIR/" config.h
 make -j"$(getconf _NPROCESSORS_ONLN)" install >>"$work/log" 2>&1 || { tail -40 "$work/log" >&2; exit 1; }
 cp COPYING.LGPLv2.1 "$PREFIX/FFmpeg-LGPL.txt"
+if [ "$CC" = gcc ] && [ -d /ucrt64 ]; then cp "$(find /ucrt64/share/licenses -ipath '*winpthread*' -type f | head -1)" "$PREFIX/winpthreads-LICENSE.txt"; fi
 cp "$work/ffmpeg.tar.xz" "$PREFIX/ffmpeg-$VERSION.tar.xz"
 touch "$STAMP"
 echo "out/ffmpeg (FFmpeg $VERSION, audio only, LGPL)"

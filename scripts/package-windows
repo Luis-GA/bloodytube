@@ -19,8 +19,22 @@ cp "$FFMPEG"/bin/*.lib packages/audio/vendor/lib/
 
 blood build gui.main --opt 3 -o "$APP/bin/BloodyTube.exe"
 cp "$FFMPEG"/bin/{avformat,avcodec,avutil,swresample}-*.dll "$APP/bin/"
+cp "$FFMPEG/winpthreads-LICENSE.txt" "$APP/"
+runtime=$(ls -d "/c/Program Files"*"/Microsoft Visual Studio"/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT/vcruntime140.dll 2>/dev/null | grep -v -i onecore | tail -1)
+[ -f "$runtime" ] || fail "the Microsoft C runtime is missing from Visual Studio"
+cp "$runtime" "$APP/bin/"
 cp -R assets/{fonts,solver,licenses} "$APP/assets/"
 cp LICENSE THIRD-PARTY.md "$FFMPEG/FFmpeg-LGPL.txt" "$APP/"
+
+OBJDUMP=$(command -v llvm-objdump || echo "/c/Program Files/LLVM/bin/llvm-objdump.exe")
+WINDOWS=" advapi32 bcrypt bcryptprimitives comctl32 comdlg32 crypt32 d2d1 d3d11 d3d12 d3dcompiler_47 dcomp dwmapi dwrite dxgi gdi32 imm32 kernel32 ncrypt ntdll ole32 oleaut32 propsys psapi rpcrt4 secur32 shcore shell32 shlwapi ucrtbase user32 uxtheme version windowscodecs winmm ws2_32 "
+needed=$(for f in "$APP"/bin/*; do "$OBJDUMP" -p "$f" | sed -n 's/^ *DLL Name: *//p'; done | tr -d '\r' | tr 'A-Z' 'a-z' | sort -u)
+echo "$needed" | grep -q kernel32 || fail "could not read which libraries the app needs"
+echo "needs:" $(echo "$needed" | grep -v '^api-ms-win-')
+for dll in $needed; do
+  case "$dll" in api-ms-win-*) continue ;; esac
+  [ -f "$APP/bin/$dll" ] || [[ "$WINDOWS" == *" ${dll%.dll} "* ]] || fail "$dll is not part of Windows and not in the app"
+done
 
 ISCC="${ISCC:-/c/Program Files (x86)/Inno Setup 6/ISCC.exe}"
 [ -x "$ISCC" ] || fail "Inno Setup 6 is missing"

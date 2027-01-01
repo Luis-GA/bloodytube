@@ -43,6 +43,7 @@ $home_dir = Join-Path $env:APPDATA "bloodytube"
 New-Item -ItemType Directory -Force $home_dir | Out-Null
 Copy-Item fixtures/offline/* $home_dir -Recurse -Force
 
+$env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 $running = Start-Process (Join-Path $App "bin\BloodyTube.exe") -PassThru
 Look "1-home" 10
 $window = $running.MainWindowHandle
