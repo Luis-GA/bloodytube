@@ -1,7 +1,4 @@
-<p align="center">
-  <a href="https://github.com/harshabuddala/bloodytube/raw/media/BloodyTube-intro.mp4"><img src="https://github.com/harshabuddala/bloodytube/raw/media/intro.webp" width="100%" alt="The BloodyTube intro: a drop of blood opens into the app, and its name is written in blood"></a><br>
-  <a href="https://github.com/harshabuddala/bloodytube/raw/media/BloodyTube-intro.mp4"><b>Download the intro with sound</b></a> (30 seconds, 9 MB)
-</p>
+https://github.com/user-attachments/assets/b81a98ff-a4c3-4892-9982-f49cdd74d5ab
 
 <h1 align="center"><img src="docs/images/logo.png" width="72" alt=""><br>BloodyTube</h1>
 
