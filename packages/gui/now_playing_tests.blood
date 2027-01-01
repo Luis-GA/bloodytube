@@ -1,0 +1,114 @@
+namespace gui
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn deck_state() -> State {
+    let s = State { now_ns: SECOND }
+    s.deck.live = true
+    let ids = [s.core.lib.intern(core.Track { id: id.clone(), title: "Song $id", artist: "Band", album: "LP", duration_ms: 200_000, cover_url: "https://x/$id" }) for id in ["a", "b"]]
+    tell_core(mut s, .PlayListAt { tracks: ids, at: 0 })
+    s
+}
+
+priv fn State.tick(mut s: State, status: core.PlayStatus, pos_ms: u64) {
+    tell_core(mut s, .AudioTick { take: s.core.play.take, status, pos_ms, dur_ms: 200_000 })
+}
+
+priv fn playing_state(pos_ms: u64) -> State {
+    let s = deck_state()
+    s.tick(.Playing, pos_ms)
+    let _ = s.announce()
+    s
+}
+
+test "the system hears about a song when it loads and plays, not on every tick or frame" {
+    let s = deck_state()
+    let .Some(waiting) = s.announce() else { return assert(false) }
+    assert(waiting.title == "Song a" && waiting.artist == "Band" && waiting.dur_ms == 200_000)
+    assert(waiting.stand == .Waiting && s.deck.cover == "https://x/a")
+    s.tick(.Playing, 0)
+    let .Some(first) = s.announce() else { return assert(false) }
+    assert(first.stand == .Playing && first.allows == CAN_PLAY | CAN_NEXT | CAN_PREV | CAN_SEEK)
+    for i in 1u64..5 {
+        s.now_ns += SECOND
+        s.tick(.Playing, i * 1000 + 150)
+        assert(s.announce() is .None)
+    }
+    s.stirs += 1
+    s.now_ns += 9 * SECOND
+    assert(s.announce() is .None)
+    s.tick(.Playing, 40_000)
+    let .Some(jump) = s.announce() else { return assert(false) }
+    assert(jump.pos_ms == 40_000)
+}
+
+test "a pause from the system while hidden keeps the real position" {
+    let s = playing_state(5_000)
+    s.now_ns += 12 * SECOND
+    s.heed(.Pause)
+    s.heed(.Pause)
+    assert(s.core.play.status == .Paused && s.core.play.pos_ms == 17_000)
+    let .Some(face) = s.announce() else { return assert(false) }
+    assert(face.stand == .Paused && face.pos_ms == 17_000)
+    s.now_ns += 60 * SECOND
+    s.heed(.Play)
+    let .Some(again) = s.announce() else { return assert(false) }
+    assert(again.stand == .Playing && again.pos_ms == 17_000)
+}
+
+test "system seek, previous and next take the same paths as the window" {
+    let s = playing_state(1_000)
+    s.now_ns += 10 * SECOND
+    s.heed(.Prev)
+    assert(s.core.now_id() == "a" && s.core.play.pos_ms == 0)
+    s.heed(.Seek(900_000))
+    assert(s.core.orders[s.core.orders.len() - 1] == .SeekMs(200_000))
+    s.heed(.Next)
+    let .Some(face) = s.announce() else { return assert(false) }
+    assert(face.title == "Song b" && face.pos_ms == 0 && face.allows & CAN_NEXT == 0)
+    assert(s.deck.cover == "https://x/b")
+    s.heed(.Next)
+    s.heed(.Toggle)
+    assert(s.core.now_id() == "b" && s.core.play.status == .Loading)
+}
+
+test "a failure and the end of the queue leave nothing on show" {
+    let s = playing_state(5_000)
+    tell_core(mut s, .AudioError { take: s.core.play.take, pos_ms: 6_000, detail: "lost" })
+    let .Some(gone) = s.announce() else { return assert(false) }
+    assert(gone.stand == .Stopped && gone.title.is_empty() && s.deck.cover.is_empty())
+    assert(gone.allows == CAN_PLAY | CAN_NEXT | CAN_PREV)
+    s.heed(.Next)
+    s.tick(.Playing, 0)
+    let .Some(next) = s.announce() else { return assert(false) }
+    assert(next.title == "Song b")
+    s.tick(.Ended, 200_000)
+    let .Some(over) = s.announce() else { return assert(false) }
+    assert(over.stand == .Stopped && over.title.is_empty())
+}
+
+test "only the cover of the song on show is taken, and it does not rewind the song" {
+    let s = playing_state(5_000)
+    let old = Painted { want: want_of("https://x/z", .Big, 2.0), pixels: [1, 2, 3, 4] }
+    let lost = Painted { want: want_of("https://x/a", .Big, 2.0) }
+    let mine = Painted { want: want_of("https://x/a", .Big, 2.0), pixels: [1, 2, 3, 4] }
+    assert(!s.deck.accept(old) && !s.deck.accept(lost) && s.announce() is .None)
+    s.now_ns += 3 * SECOND
+    assert(s.deck.accept(mine))
+    let .Some(face) = s.announce() else { return assert(false) }
+    assert(face.pos_ms == 8_000 && s.announce() is .None)
+}
+
+test "the system is told the speed of a video and its place runs at it" {
+    let s = playing_state(5_000)
+    s.core.tube.on = true
+    tell_core(mut s, .SetSpeed(200))
+    let .Some(face) = s.announce() else { return assert(false) }
+    assert(face.speed == 200 && face.pos_ms == 5_000)
+    s.now_ns += 3 * SECOND
+    s.tick(.Playing, 11_000)
+    assert(s.announce() is .None)
+    s.now_ns += SECOND
+    s.heed(.Pause)
+    assert(s.core.play.pos_ms == 13_000)
+}

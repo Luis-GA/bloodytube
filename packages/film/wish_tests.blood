@@ -1,0 +1,20 @@
+namespace film
+
+test "a wish is read from an id, a link and options" {
+    for text in ["aqz-KE-bpKQ", "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=3", "https://youtu.be/aqz-KE-bpKQ?si=x", "https://youtube.com/shorts/aqz-KE-bpKQ"] {
+        assert (read_wish([text.clone()]) ?? Wish {}).id == "aqz-KE-bpKQ"
+    }
+    let w = read_wish(["aqz-KE-bpKQ", "--tall", "2160", "--mute", "--for", "9", "--do", "3:seek:60", "--do", "5:pause"]) ?? Wish {}
+    assert w.tallest == 2160 && w.muted && w.stop_ms == 9_000
+    assert w.plans == [Plan { at_ms: 3_000, deed: .Seek { ms: 60_000 } }, Plan { at_ms: 5_000, deed: .Pause }]
+}
+
+test "a wish that makes no sense is refused" {
+    assert read_wish([]) is .None && read_wish(["short"]) is .None && read_wish(["aqz-KE-bp\"Q"]) is .None
+    assert read_wish(["aqz-KE-bpKQ", "--tall"]) is .None && read_wish(["aqz-KE-bpKQ", "--do", "x"]) is .None
+}
+
+test "a speed can be planned and stays within its bounds" {
+    assert plan_in("2:speed:150") == .Some(Plan { at_ms: 2_000, deed: .Speed { percent: 150 } })
+    assert plan_in("2:speed:900") == .Some(Plan { at_ms: 2_000, deed: .Speed { percent: 200 } })
+}

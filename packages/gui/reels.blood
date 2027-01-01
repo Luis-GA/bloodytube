@@ -1,0 +1,142 @@
+namespace gui
+
+pub const REEL_GAP: f32 = 16.0
+pub const REEL_BUTTONS: f32 = 64.0
+priv const REEL_TWO: f32 = 860.0
+priv const WHEEL_REST_NS: u64 = 160_000_000
+priv const WHEEL_ENOUGH: f32 = 40.0
+priv const REELS_AHEAD: u64 = 4
+
+pub struct Reels {
+    pub playing: str = ""
+    pub rested: bool = false
+    pub open: bool = false
+    pub wheel: f32 = 0.0
+    pub wheel_ns: u64 = 0
+    pub spent: bool = false
+}
+
+pub fn Shown.is_film(x: Shown) -> bool { x.spot.kind is .Watch | .Shorts }
+
+pub fn State.on_shorts(s: State) -> bool { s.tube.on && s.tube.here.spot.kind == .Shorts }
+
+pub fn State.reel_beside(s: State) -> bool { s.tube_w() >= REEL_TWO }
+
+pub fn State.reel_panel(s: State) -> bool { s.reel_beside() || s.tube.reels.open }
+
+pub fn State.reel_panel_w(s: State) -> f32 { std.f32.round(std.f32.clamp(s.tube_w() * 0.36, 320.0, 460.0)) }
+
+pub fn State.reel_size(s: State) -> (f32, f32) {
+    let h = std.f32.max(s.tube_h() - REEL_GAP, 200.0)
+    let room = if s.reel_beside() { s.tube_w() - s.reel_panel_w() - GAP * 3.0 - REEL_BUTTONS } else { s.tube_w() - GAP * 2.0 - REEL_BUTTONS }
+    let w = std.f32.min(std.f32.round(h * 9.0 / 16.0), room)
+    (w, h)
+}
+
+pub fn State.reel_x(s: State) -> f32 {
+    let (w, _) = s.reel_size()
+    let used = w + REEL_BUTTONS + if s.reel_beside() { GAP + s.reel_panel_w() } else { 0.0 }
+    std.f32.round(std.f32.max((s.tube_w() - used) * 0.5, GAP))
+}
+
+pub fn Shown.next_reels(x: Shown) -> Vec<core.Video> {
+    let from = std.num.min(x.at + 1, x.items.len())
+    playable(x.items.slice(from, std.num.min(from + 2, x.items.len())))
+}
+
+pub fn State.is_reel(s: State) -> bool { s.core.tube.on && !s.tube.reels.playing.is_empty() && s.core.now_id() == s.tube.reels.playing }
+
+fn State.play_reel(mut s: State, at: u64) {
+    if at >= s.tube.here.items.len() { return }
+    let video = s.tube.here.items[at].clone()
+    s.tube.here.at = at
+    s.tube.here.spot.id = video.id.clone()
+    s.tube.here.off = 0.0
+    s.tube.reels.playing = video.id.clone()
+    s.tube.reels.rested = false
+    s.tube.line = []
+    s.put_down_music()
+    tell_core(mut s, .PlayVideo(video))
+    s.want_reels()
+}
+
+fn State.want_reels(mut s: State) { if s.tube.here.at + REELS_AHEAD >= s.tube.here.items.len() { s.pull() } }
+
+fn State.begin_reels(mut s: State) {
+    if !s.on_shorts() || s.tube.here.items.is_empty() || !s.tube.here.spot.id.is_empty() { return }
+    s.play_reel(s.tube.here.at)
+}
+
+fn State.move_reel(mut s: State, by: i64) {
+    let to = s.tube.here.at.to_i64() + by
+    if to < 0 || s.tube.here.items.is_empty() { return }
+    if to.to_u64() >= s.tube.here.items.len() { return s.want_reels() }
+    s.play_reel(to.to_u64())
+}
+
+fn State.wheel_reel(mut s: State, by: f32) {
+    if s.now_ns > s.tube.reels.wheel_ns + WHEEL_REST_NS {
+        s.tube.reels.wheel = 0.0
+        s.tube.reels.spent = false
+    }
+    s.tube.reels.wheel_ns = s.now_ns
+    if s.tube.reels.spent { return }
+    s.tube.reels.wheel += by
+    if s.tube.reels.wheel.abs() < WHEEL_ENOUGH { return }
+    s.tube.reels.spent = true
+    s.move_reel(if s.tube.reels.wheel > 0.0 { 1 } else { -1 })
+}
+
+priv fn State.leaves_reel(s: State) -> bool { !s.on_shorts() || !s.wet.seen || s.tube.here.spot.id != s.tube.reels.playing }
+
+fn State.hides_reel(s: State) -> bool { s.is_reel() && s.leaves_reel() }
+
+priv fn State.trades_reel(s: State) -> bool { s.on_shorts() && s.core.tube.on && !s.tube.here.spot.id.is_empty() && s.core.now_id() != s.tube.reels.playing }
+
+priv fn State.adopt_reel(mut s: State) {
+    if !s.trades_reel() { return }
+    let next = s.tube.here.at + 1
+    if next >= s.tube.here.items.len() || s.tube.here.items[next].id != s.core.now_id() { return }
+    s.tube.here.at = next
+    s.tube.here.spot.id = s.core.now_id()
+    s.tube.reels.playing = s.core.now_id()
+    s.want_reels()
+}
+
+fn State.settle_reel(mut s: State) {
+    s.adopt_reel()
+    s.begin_reels()
+    if !s.is_reel() { return }
+    if !s.loops() { turn_loop(mut s) }
+    s.rest_reel()
+}
+
+priv fn State.rest_reel(mut s: State) {
+    if !s.leaves_reel() {
+        if std.mem.replace(mut s.tube.reels.rested, false) && !s.sounding() { tell_core(mut s, .TogglePlay) }
+        return
+    }
+    if !s.sounding() { return }
+    s.tube.reels.rested = true
+    tell_core(mut s, .Rest)
+}
+
+priv fn place_in(items: Vec<core.Video>, id: str) -> Option<u64> {
+    for i in 0..items.len() { if items[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn open_reels(mut s: State, x: core.Video) {
+    let items = [v.clone() for v in s.tube.here.items if v.kind == .Short]
+    let at = place_in(items, x.id)
+    if at is .None { items = [x.clone()] }
+    s.tube.leave(Shown { spot: Spot { kind: .Shorts }, items, at: at ?? 0, sources: [.Reels("")], asked: true })
+    s.tube.page_turn += 1
+}
+
+fn State.back_to_reels(mut s: State) {
+    let at = s.tube.here.at
+    if s.tube.here.items.is_empty() { return s.load_spot() }
+    if s.is_reel() && s.tube.here.spot.id == s.tube.reels.playing { return }
+    s.play_reel(at)
+}

@@ -1,0 +1,83 @@
+namespace video
+
+priv const CLIPS: [str; 2] = ["packages/video/fixtures/count.mp4", "packages/video/fixtures/count.webm"]
+
+priv fn read_clip(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+priv fn tape_of(d: Vec<u8>) -> Tape { ((try Tape.read(d.view_of(), d.len())).ok() ?? .None) ?? Tape {} }
+
+test "both kinds of file give the same pieces and every picture" {
+    provide { std.sys.Host } {
+        for path in CLIPS {
+            let d = read_clip(path)
+            let t = tape_of(d)
+            assert t.width == 320 && t.height == 192 && t.pieces.len() == 10
+            let count: u64 = 0
+            for p in t.pieces {
+                let strip = (try t.unpack(d.view_of()[p.from..p.to])).ok() ?? Strip { data: std.bytes.Bytes.new(), times: [] }
+                count += strip.times.len()
+                assert strip.times[0] == p.start_us
+            }
+            assert count == 600 && t.piece_at(0) == 0 && t.piece_at(3_999_999) == 1 && t.piece_at(4_000_000) == 2 && t.piece_at(99_000_000) == 9
+        }
+    }
+}
+
+test "a head that is not all there yet asks for more" {
+    provide { std.sys.Host } {
+        for path in CLIPS {
+            let d = read_clip(path)
+            for n in [0u64, 7, 40, 200, 300] { assert (try Tape.read(d.view_of()[0..n], d.len())) is .Ok(.None) }
+        }
+    }
+}
+
+test "damaged files and pieces are refused or read but never trap" {
+    provide { std.sys.Host } {
+        for path in CLIPS {
+            let d = read_clip(path)
+            let t = tape_of(d)
+            let p = t.pieces[3]
+            let read: u64 = 0
+            for i in 0u64..3_000 {
+                let head: Vec<u8> = d.slice(0, 2_000)
+                head[(i * 7_919) % 1_000] = (i * 31 & 255).to_u8()
+                if (try Tape.read(head.view_of(), d.len())) is .Ok(_) { read += 1 }
+                if i % 10 != 0 { continue }
+                let piece: Vec<u8> = d.slice(p.from, p.to)
+                piece[(i * 7_919) % 700] = (i * 31 & 255).to_u8()
+                let _ = try t.unpack(piece.view_of()[0..piece.len() - i])
+            }
+            assert read > 0 && read < 3_000
+        }
+    }
+}
+
+test "a live piece is read by itself and keeps its place in a stream that has run for years" {
+    provide { std.sys.Host } {
+        for n in [0u64, 7, 19] {
+            let d = std.sys.Fs.read("packages/video/fixtures/air/v$n.mp4") ?? []
+            let .Ok(t) = try Tape.of_piece(d.view_of()) else { assert false; return }
+            assert t.width == 320 && t.pieces.len() == 1 && t.pieces[0].start_us == (80_000_000 + n).to_i64() * 1_000_000
+            let strip = (try t.unpack(d.view_of())).ok() ?? Strip { data: std.bytes.Bytes.new(), times: [] }
+            assert strip.times.len() == 30 && strip.times[0] == t.pieces[0].start_us
+            for i in 0u64..400 {
+                let bad: Vec<u8> = d.slice(0, d.len() - i)
+                bad[(i * 7_919) % 1_400] = (i * 31 & 255).to_u8()
+                if (try Tape.of_piece(bad.view_of())) is .Ok(x) { let _ = try x.unpack(bad.view_of()) }
+            }
+        }
+    }
+}
+
+test "a live address tells its pieces and which one holds a moment" {
+    assert Air.read("https://x.invalid/a") is .None && Air.read("https://x.invalid/a#air=1,2") is .None && Air.read("https://x.invalid/a#air=1,2,0") is .None
+    let .Some((_, over)) = Air.read("https://x.invalid/a#air=10,50000,5000,1") else { assert false; return }
+    assert over.over && over.start_us() == 0 && over.length_us() == 55_000_000 && over.piece_at(0) == 0 && over.piece_at(90_000_000) == 10
+    assert over.is_last(10) && !over.is_last(9)
+    let .Some((url, air)) = Air.read("https://x.invalid/a?b=1#air=7255,36279800,5000") else { assert false; return }
+    assert !air.over && !air.is_last(7_255) && air.length_us() == 0
+    assert url == "https://x.invalid/a?b=1" && air.start_us() == 36_274_800_000
+    assert air.piece_at(air.start_us()) == 7_254 && air.piece_at(36_279_800_000) == 7_255 && air.piece_at(0) == 0
+    assert air.miss(10_000_000, 12_000_000) == 0 && air.miss(10_000_000, 16_000_000) == 1 && air.miss(10_000_000, 9_000_000) == -1 && air.miss(10_000_000, -7_000_000) == -4
+}

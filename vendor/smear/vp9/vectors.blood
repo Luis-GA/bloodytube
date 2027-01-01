@@ -1,0 +1,128 @@
+/// Small steps that the vector code is made of. A vector is seen as bytes, or as numbers of 16 or 32 bits, by storing and loading it; the
+/// compiler makes nothing of that. Shuffles work on both halves of 32 bytes separately, as the processor does.
+namespace vp9
+
+@inline(always)
+priv fn words(v: simd<u8, 32>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn bytes(v: simd<i16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+priv fn unsigned(v: simd<i16, 16>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn signed(v: simd<u16, 16>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// Pairs of 16 bits as 32 bits, and back.
+@inline(always)
+priv fn wide(v: simd<i16, 16>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn narrow(v: simd<i32, 8>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn signs(v: simd<u8, 32>) -> simd<i8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i8x32.load(t, 0)
+}
+
+@inline(always)
+priv fn plain_bytes(v: simd<i8, 32>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+priv fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+@inline(always)
+priv fn all_8(x: u8) -> simd<u8, 32> { std.simd.u8x32.splat(x) }
+
+/// The mean, rounded up.
+@inline(always)
+@overflow(wrap)
+priv fn mean_32(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { (a | b) - ((a ^ b) >> std.simd.u8x32.splat(1)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn mean_16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1)) }
+
+/// The low bytes of sixteen numbers from 0 to 255.
+@inline(always)
+priv fn pack(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    let high = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.load(t, 0).swizzle(low) | std.simd.u8x16.load(t, 16).swizzle(high)
+}
+
+@inline(always)
+priv fn clip_16(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(0)).min(all(255)) }
+
+@inline(always)
+priv fn load_words(s: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(s, at)) }
+
+// Weaving two vectors: units of 1, 2, 4 or 8 bytes of one and the other in turn, from the lower or the upper part of each half.
+priv const LOW_1A: [u8; 32] = [0, 128, 1, 128, 2, 128, 3, 128, 4, 128, 5, 128, 6, 128, 7, 128, 0, 128, 1, 128, 2, 128, 3, 128, 4, 128, 5, 128, 6, 128, 7, 128]
+priv const LOW_1B: [u8; 32] = [128, 0, 128, 1, 128, 2, 128, 3, 128, 4, 128, 5, 128, 6, 128, 7, 128, 0, 128, 1, 128, 2, 128, 3, 128, 4, 128, 5, 128, 6, 128, 7]
+priv const HIGH_1A: [u8; 32] = [8, 128, 9, 128, 10, 128, 11, 128, 12, 128, 13, 128, 14, 128, 15, 128, 8, 128, 9, 128, 10, 128, 11, 128, 12, 128, 13, 128, 14, 128, 15, 128]
+priv const HIGH_1B: [u8; 32] = [128, 8, 128, 9, 128, 10, 128, 11, 128, 12, 128, 13, 128, 14, 128, 15, 128, 8, 128, 9, 128, 10, 128, 11, 128, 12, 128, 13, 128, 14, 128, 15]
+priv const LOW_2A: [u8; 32] = [0, 1, 128, 128, 2, 3, 128, 128, 4, 5, 128, 128, 6, 7, 128, 128, 0, 1, 128, 128, 2, 3, 128, 128, 4, 5, 128, 128, 6, 7, 128, 128]
+priv const LOW_2B: [u8; 32] = [128, 128, 0, 1, 128, 128, 2, 3, 128, 128, 4, 5, 128, 128, 6, 7, 128, 128, 0, 1, 128, 128, 2, 3, 128, 128, 4, 5, 128, 128, 6, 7]
+priv const HIGH_2A: [u8; 32] = [8, 9, 128, 128, 10, 11, 128, 128, 12, 13, 128, 128, 14, 15, 128, 128, 8, 9, 128, 128, 10, 11, 128, 128, 12, 13, 128, 128, 14, 15, 128, 128]
+priv const HIGH_2B: [u8; 32] = [128, 128, 8, 9, 128, 128, 10, 11, 128, 128, 12, 13, 128, 128, 14, 15, 128, 128, 8, 9, 128, 128, 10, 11, 128, 128, 12, 13, 128, 128, 14, 15]
+priv const LOW_4A: [u8; 32] = [0, 1, 2, 3, 128, 128, 128, 128, 4, 5, 6, 7, 128, 128, 128, 128, 0, 1, 2, 3, 128, 128, 128, 128, 4, 5, 6, 7, 128, 128, 128, 128]
+priv const LOW_4B: [u8; 32] = [128, 128, 128, 128, 0, 1, 2, 3, 128, 128, 128, 128, 4, 5, 6, 7, 128, 128, 128, 128, 0, 1, 2, 3, 128, 128, 128, 128, 4, 5, 6, 7]
+priv const HIGH_4A: [u8; 32] = [8, 9, 10, 11, 128, 128, 128, 128, 12, 13, 14, 15, 128, 128, 128, 128, 8, 9, 10, 11, 128, 128, 128, 128, 12, 13, 14, 15, 128, 128, 128, 128]
+priv const HIGH_4B: [u8; 32] = [128, 128, 128, 128, 8, 9, 10, 11, 128, 128, 128, 128, 12, 13, 14, 15, 128, 128, 128, 128, 8, 9, 10, 11, 128, 128, 128, 128, 12, 13, 14, 15]
+priv const LOW_8A: [u8; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 128, 128, 128, 128, 128, 128, 128, 128, 0, 1, 2, 3, 4, 5, 6, 7, 128, 128, 128, 128, 128, 128, 128, 128]
+priv const LOW_8B: [u8; 32] = [128, 128, 128, 128, 128, 128, 128, 128, 0, 1, 2, 3, 4, 5, 6, 7, 128, 128, 128, 128, 128, 128, 128, 128, 0, 1, 2, 3, 4, 5, 6, 7]
+priv const HIGH_8A: [u8; 32] = [8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128]
+priv const HIGH_8B: [u8; 32] = [128, 128, 128, 128, 128, 128, 128, 128, 8, 9, 10, 11, 12, 13, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128, 8, 9, 10, 11, 12, 13, 14, 15]
+
+@inline(always)
+priv fn weave(a: simd<u8, 32>, b: simd<u8, 32>, x: [u8; 32], y: [u8; 32]) -> simd<u8, 32> { a.swizzle(std.simd.u8x32.from_array(x)) | b.swizzle(std.simd.u8x32.from_array(y)) }
+
+/// Turns eight rows of eight numbers of 16 bits, in both halves.
+@inline(always)
+priv fn turn_words(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let b: [simd<u8, 32>; 8] = [all_8(0); 8]
+    for i in 0..8 { b[i] = bytes(v[i]) }
+    for _ in 0..3 {
+        b = [
+            weave(b[0], b[4], LOW_2A, LOW_2B), weave(b[0], b[4], HIGH_2A, HIGH_2B), weave(b[1], b[5], LOW_2A, LOW_2B), weave(b[1], b[5], HIGH_2A, HIGH_2B),
+            weave(b[2], b[6], LOW_2A, LOW_2B), weave(b[2], b[6], HIGH_2A, HIGH_2B), weave(b[3], b[7], LOW_2A, LOW_2B), weave(b[3], b[7], HIGH_2A, HIGH_2B),
+        ]
+    }
+    let out = v
+    for i in 0..8 { out[i] = words(b[i]) }
+    out
+}

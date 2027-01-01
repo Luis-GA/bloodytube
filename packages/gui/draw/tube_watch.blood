@@ -1,0 +1,158 @@
+namespace gui
+
+priv fn draw_owner(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if !s.owner_split() {
+        return v.row("owner", ui.Box { h: px(OWNER_H), gap: 12.0, align: .Center }) { v =>
+            draw_maker(mut v, look, s, s.watch_w() * 0.32)
+            v.space()
+            draw_votes(mut v, look, s)
+        }
+    }
+    v.col("owner", ui.Box { h: px(OWNER_H + VOTES_H), gap: 0.0 }) { v =>
+        v.row("maker", ui.Box { h: px(OWNER_H), gap: 12.0, align: .Center }) { v => draw_maker(mut v, look, s, s.watch_w() - 190.0) }
+        v.row("votes", ui.Box { h: px(VOTES_H), gap: 12.0, align: .Center }) { v => draw_votes(mut v, look, s) }
+    }
+}
+
+priv fn draw_maker(mut v: ui.View<Msg>, look: Covers, s: State, room: f32) {
+    let x = s.tube.watch.video
+    let channel = core.Video { id: x.by_id.clone(), kind: .Channel, title: x.by.clone(), face: x.face.clone(), facts: s.tube.watch.fans.clone() }
+    let name_w = std.f32.min(text_w(if x.by.len() > s.tube.watch.fans.len() { x.by } else { s.tube.watch.fans }, 16.5) + 12.0, room)
+    draw_channel_face(mut v, look, x.by, x.by_id, x.face, 40.0)
+    v.col("w", ui.Box { w: px(name_w), gap: 0.0 }) { v =>
+        line(mut v, "n", x.by, .Fill, type_of(16.0, MEDIUM, PALE))
+        line(mut v, "f", s.tube.watch.fans, .Fill, type_of(13.0, REGULAR, GREY))
+    }
+    if !x.by_id.is_empty() { draw_follow(mut v, s, channel) }
+}
+
+priv fn draw_votes(mut v: ui.View<Msg>, look: Covers, s: State) {
+    draw_like(mut v, look, s.tube.watch.likes, s.likes_video(s.tube.playing))
+    draw_dislike(mut v, look, s.dislikes_video(s.tube.playing))
+    draw_share(mut v, look)
+    draw_keep(mut v, look, s)
+}
+
+priv fn draw_keep(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let m = s.save_mark(.Videos, s.tube.playing, .Save(.Video(s.shown_video())))
+    press_box(mut v, "keep", ui.Box { w: px(48.0), h: px(36.0) }, m.label, capsule(CHIP, CHIP_OVER), m.msg.clone()) { v =>
+        v.spacer("s", px(13.0), px(1.0))
+        sign(mut v, look, "i", m.sign, 22.0, 20.0, if m.on { RED } else { PALE })
+    }
+}
+
+priv fn draw_like(mut v: ui.View<Msg>, look: Covers, count: str, liked: bool) {
+    let text = if count.is_empty() { "Like" } else { count }
+    press_box(mut v, "like", ui.Box { w: px(text_w(text, 15.0) + 62.0), h: px(36.0) }, if liked { "Remove the like" } else { "Like this video" }, capsule(CHIP, CHIP_OVER), .Tube(.Like)) { v =>
+        v.spacer("s", px(14.0), px(1.0))
+        sign(mut v, look, "i", if liked { "thumbed" } else { "thumb" }, 22.0, 20.0, PALE)
+        v.spacer("g", px(8.0), px(1.0))
+        line(mut v, "t", text, .Fill, type_of(14.5, MEDIUM, PALE))
+    }
+}
+
+priv fn draw_dislike(mut v: ui.View<Msg>, look: Covers, on: bool) {
+    press_box(mut v, "dislike", ui.Box { w: px(48.0), h: px(36.0) }, if on { "Remove the dislike" } else { "Dislike, kept on this computer" }, capsule(CHIP, CHIP_OVER), .Tube(.Player(.Dislike))) { v =>
+        v.spacer("s", px(13.0), px(1.0))
+        sign(mut v, look, "i", if on { "unthumbed" } else { "unthumb" }, 22.0, 20.0, PALE)
+    }
+}
+
+priv fn draw_share(mut v: ui.View<Msg>, look: Covers) {
+    press_box(mut v, "share", ui.Box { w: px(text_w("Share", 15.0) + 62.0), h: px(36.0) }, "Copy the link", capsule(CHIP, CHIP_OVER), .Tube(.Player(.Share))) { v =>
+        v.spacer("s", px(13.0), px(1.0))
+        sign(mut v, look, "i", "share", 22.0, 20.0, PALE)
+        v.spacer("g", px(8.0), px(1.0))
+        line(mut v, "t", "Share", .Fill, type_of(14.5, MEDIUM, PALE))
+    }
+}
+
+priv fn draw_about(mut v: ui.View<Msg>, s: State, h: f32) {
+    let facts = s.tube.watch_facts("  ")
+    v.stack("about", ui.Box { h: px(h - 20.0) }) { v =>
+        unseen(mut v, "b", if s.tube.open_about { "Show less" } else { "Show more" }, ui.Style { radius: 12.0, bg: .Some(ink(CHIP)), hover_bg: .Some(ink(if s.about_long() { CHIP_OVER } else { CHIP })) }, .Tube(.About))
+        v.col("in", ui.Box { gap: 0.0, pad: ui.Insets.xy(12.0, 12.0) }) { v =>
+            v.decorative()
+            if s.tube.watch_loading { return spinner(mut v, "w", 32.0, GREY) }
+            line(mut v, "f", facts, .Fill, type_of(14.5, HALF, PALE))
+            timed_lines(mut v, "t", s.about_rows(), ABOUT_LINE, type_of(14.5, REGULAR, PALE))
+            if s.about_long() { line(mut v, "m", if s.tube.open_about { "Show less" } else { "…more" }, .Fill, type_of(14.5, HALF, PALE)) }
+        }
+    }
+}
+
+priv fn draw_rec(mut v: ui.View<Msg>, look: Covers, x: core.Video, i: u64, w: f32) {
+    v.stack_at("rec", i, ui.Box { h: px(REC_H) }) { v =>
+        unseen(mut v, "b", x.title, bare(), .Tube(.Open(x.clone())))
+        v.row("in", ui.Box { h: px(94.0), gap: 10.0 }) { v =>
+            v.decorative()
+            draw_still(mut v, look, "s", x, 168.0, 94.0, .Strip)
+            v.col("w", ui.Box { w: px(w - 178.0), gap: 0.0 }) { v =>
+                lines(mut v, "t", wrap(x.title, 15.0, w - 186.0, 2), 20.0, type_of(14.5, MEDIUM, PALE))
+                line(mut v, "b", x.by, .Fill, type_of(12.5, REGULAR, GREY))
+                line(mut v, "f", x.facts, .Fill, type_of(12.5, REGULAR, GREY))
+            }
+        }
+    }
+}
+
+priv fn draw_part(mut v: ui.View<Msg>, look: Covers, s: State, part: Part, h: f32) {
+    match part {
+        .Player => {
+            let (w, tall) = s.player_size()
+            v.col("film", ui.Box { h: px(h), gap: 0.0 }) { v => draw_player(mut v, look, s, w, tall, 12.0) }
+        }
+        .Title => v.col("title", ui.Box { h: px(h), gap: 0.0 }) { v => lines(mut v, "t", s.title_rows(), 28.0, type_of(20.5, BOLD, PALE)) }
+        .Owner => draw_owner(mut v, look, s)
+        .About => v.col("told", ui.Box { h: px(h), gap: 0.0, pad: pad(0.0, 8.0, 0.0, 0.0) }) { v => draw_about(mut v, s, h) }
+        other => draw_lower_part(mut v, look, s, other, h)
+    }
+}
+
+priv fn draw_lower_part(mut v: ui.View<Msg>, look: Covers, s: State, part: Part, h: f32) {
+    match part {
+        .Rec(i) => draw_rec(mut v, look, s.tube.watch.ahead.items[i], i, s.watch_w())
+        .Tail => v.spacer("tail", .Fill, px(h))
+        other => draw_talk_part(mut v, look, s, other, h)
+    }
+}
+
+fn draw_left(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let parts = s.watch_parts()
+    let page = s.left_page()
+    let sp = page.span(own_off(page, s.tube.here.off, s.tube_h()), s.tube_h())
+    let at = ui.ListAt { first: sp.first, end: sp.end, anchor: sp.first, top: sp.top, sticky: .None, count: page.blocks() }
+    v.list("left", ui.Box { w: px(s.watch_w()), h: .Fill }, at) { v =>
+        for b in sp.first..sp.end {
+            if b < 2 || b - 2 >= parts.len() { v.spacer("gap$b", .Fill, px(0.0)); continue }
+            let (part, h) = parts[b - 2]
+            draw_part(mut v, look, s, part, h)
+        }
+    }
+}
+
+priv fn draw_right_recs(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let page = s.right_page()
+    let items = s.tube.watch.ahead.items
+    let sp = page.span(own_off(page, s.tube.here.off, s.tube_h()), s.tube_h())
+    let at = ui.ListAt { first: sp.first, end: sp.end, anchor: sp.first, top: sp.top, sticky: .None, count: page.blocks() }
+    v.list("recs", ui.Box { w: px(s.recs_w()), h: .Fill }, at) { v =>
+        for b in sp.first..sp.end {
+            if b >= 2 && b - 2 < items.len() { draw_rec(mut v, look, items[b - 2], b - 2, s.recs_w()); continue }
+            v.col("gap$b", fill_v(page.size(b))) { v => if b > 1 && s.tube.watch_loading { spinner(mut v, "w", 40.0, GREY) } }
+        }
+    }
+}
+
+fn draw_watch(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.row("watch", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.xy(GAP, 0.0) }) { v =>
+        draw_left(mut v, look, s)
+        if !s.tube_two() { return }
+        let all = stamp([s.tube.watch_turn, s.tube.watch.ahead.items.len(), flag(s.tube.watch_loading), look.rev, bits(s.tube.here.off), bits(s.tube_w()), bits(s.h), bits(s.scale)])
+        if v.begin_memo("recs", all) is .Some(g) {
+            draw_right_recs(mut v, look, s)
+            v.end_memo(move g)
+        }
+    }
+    rolls(mut v) { dy => .Scroll(dy) }
+}

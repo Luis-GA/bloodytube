@@ -1,0 +1,288 @@
+/// The probabilities of the symbols, how a picture's header changes them (6.3) and how they follow what was counted (8.4).
+namespace vp9
+
+/// All tables that are kept from picture to picture. Tables with several indexes are flat, the last index running fastest.
+@derive(Copy)
+pub struct Probs {
+    /// By size of transform, kind of plane, kind of prediction, band and context (six each): three values.
+    coef: [u8; 1728]
+    partition: [u8; 48]
+    y_mode: [u8; 36]
+    uv_mode: [u8; 90]
+    skip: [u8; 3]
+    is_inter: [u8; 4]
+    comp_mode: [u8; 5]
+    comp_ref: [u8; 5]
+    single_ref: [u8; 10]
+    /// By the largest size, context and node.
+    tx: [u8; 24]
+    inter_mode: [u8; 21]
+    interp_filter: [u8; 8]
+    mv_joint: [u8; 3]
+    mv_sign: [u8; 2]
+    mv_class: [u8; 20]
+    mv_class0_bit: [u8; 2]
+    mv_bits: [u8; 20]
+    mv_class0_fr: [u8; 12]
+    mv_fr: [u8; 6]
+    mv_class0_hp: [u8; 2]
+    mv_hp: [u8; 2]
+}
+
+pub fn Probs.start() -> Probs {
+    Probs {
+        coef: DEFAULT_COEF, partition: DEFAULT_PARTITION, y_mode: DEFAULT_Y_MODE, uv_mode: DEFAULT_UV_MODE, skip: DEFAULT_SKIP,
+        is_inter: DEFAULT_IS_INTER, comp_mode: DEFAULT_COMP_MODE, comp_ref: DEFAULT_COMP_REF, single_ref: DEFAULT_SINGLE_REF,
+        tx: DEFAULT_TX, inter_mode: DEFAULT_INTER_MODE, interp_filter: DEFAULT_INTERP_FILTER, mv_joint: DEFAULT_MV_JOINT,
+        mv_sign: DEFAULT_MV_SIGN, mv_class: DEFAULT_MV_CLASS, mv_class0_bit: DEFAULT_MV_CLASS0_BIT, mv_bits: DEFAULT_MV_BITS,
+        mv_class0_fr: DEFAULT_MV_CLASS0_FR, mv_fr: DEFAULT_MV_FR, mv_class0_hp: DEFAULT_MV_CLASS0_HP, mv_hp: DEFAULT_MV_HP,
+    }
+}
+
+/// How often each value was read in each context (8.3). A picture has less than 2^29 symbols of a kind, so 32 bits are enough.
+pub struct Counts {
+    /// Zero, one, or more, and whether there are more coefficients at all: no, yes. Four and two for each context.
+    token: [u32; 2304] = [0; 2304]
+    more: [u32; 1152] = [0; 1152]
+    partition: [u32; 64] = [0; 64]
+    y_mode: [u32; 40] = [0; 40]
+    uv_mode: [u32; 100] = [0; 100]
+    skip: [u32; 6] = [0; 6]
+    is_inter: [u32; 8] = [0; 8]
+    comp_mode: [u32; 10] = [0; 10]
+    comp_ref: [u32; 10] = [0; 10]
+    single_ref: [u32; 20] = [0; 20]
+    tx: [u32; 32] = [0; 32]
+    inter_mode: [u32; 28] = [0; 28]
+    interp_filter: [u32; 12] = [0; 12]
+    mv_joint: [u32; 4] = [0; 4]
+    mv_sign: [u32; 4] = [0; 4]
+    mv_class: [u32; 22] = [0; 22]
+    mv_class0_bit: [u32; 4] = [0; 4]
+    mv_bits: [u32; 40] = [0; 40]
+    mv_class0_fr: [u32; 16] = [0; 16]
+    mv_fr: [u32; 8] = [0; 8]
+    mv_class0_hp: [u32; 4] = [0; 4]
+    mv_hp: [u32; 4] = [0; 4]
+}
+
+@overflow(wrap)
+priv fn add_all(mut a: [u32], b: [u32]) { for i in 0..std.num.min(a.len(), b.len()) { a[i] += b[i] } }
+
+/// Adds what another part of the picture counted.
+pub fn Counts.add(mut a: Counts, b: Counts) {
+    add_all(mut a.token, b.token)
+    add_all(mut a.more, b.more)
+    add_all(mut a.partition, b.partition)
+    add_all(mut a.y_mode, b.y_mode)
+    add_all(mut a.uv_mode, b.uv_mode)
+    add_all(mut a.skip, b.skip)
+    add_all(mut a.is_inter, b.is_inter)
+    add_all(mut a.comp_mode, b.comp_mode)
+    add_all(mut a.comp_ref, b.comp_ref)
+    add_all(mut a.single_ref, b.single_ref)
+    add_all(mut a.tx, b.tx)
+    add_all(mut a.inter_mode, b.inter_mode)
+    add_all(mut a.interp_filter, b.interp_filter)
+    add_all(mut a.mv_joint, b.mv_joint)
+    add_all(mut a.mv_sign, b.mv_sign)
+    add_all(mut a.mv_class, b.mv_class)
+    add_all(mut a.mv_class0_bit, b.mv_class0_bit)
+    add_all(mut a.mv_bits, b.mv_bits)
+    add_all(mut a.mv_class0_fr, b.mv_class0_fr)
+    add_all(mut a.mv_fr, b.mv_fr)
+    add_all(mut a.mv_class0_hp, b.mv_class0_hp)
+    add_all(mut a.mv_hp, b.mv_hp)
+}
+
+/// Clause 8.4.1: a probability moved towards what was counted.
+priv fn merge(before: u8, zeros: u32, ones: u32, enough: u64, most: u64) -> u8 {
+    let (a, n) = (zeros.to_u64(), zeros.to_u64() + ones.to_u64())
+    if n == 0 { return before }
+    let seen = std.num.clamp((a * 256 + (n >> 1)) / n, 1, 255)
+    let factor = most * std.num.min(n, enough) / enough
+    ((before.to_u64() * (256 - factor) + seen * factor + 128) >> 8).to_u8()
+}
+
+/// Flags with one probability each.
+priv fn adapt_flags(mut p: [u8], c: [u32]) { for i in 0..p.len() { p[i] = merge(p[i], c[2 * i], c[2 * i + 1], 20, 128) } }
+
+/// Clause 8.4.2 for one tree of a flat table, whose probabilities start at `at` and whose counts start at `from`. A negative
+/// number in the tree is the value -1 - n.
+priv fn adapt_tree(tree: [i8], node: u64, mut p: [u8], at: u64, c: [u32], from: u64) -> u32 {
+    let sides: [u32; 2] = [0; 2]
+    for k in 0..2 {
+        let x = tree[node + k].to_i64()
+        sides[k] = if x < 0 { c[from + (0 - x - 1).to_u64()] } else { adapt_tree(tree, x.to_u64(), mut p, at, c, from) }
+    }
+    p[at + node / 2] = merge(p[at + node / 2], sides[0], sides[1], 20, 128)
+    sides[0] + sides[1]
+}
+
+/// The same for each context: `n` values with n - 1 probabilities.
+priv fn adapt_trees(tree: [i8], n: u64, mut p: [u8], c: [u32]) {
+    for i in 0..p.len() / (n - 1) { let _ = adapt_tree(tree, 0, mut p, i * (n - 1), c, i * n) }
+}
+
+// The trees of clause 9.3.1, with value v written as -1 - v.
+priv const TREE_PARTITION: [i8; 6] = [-1, 2, -2, 4, -3, -4]
+priv const TREE_INTRA: [i8; 18] = [-1, 2, -10, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -9, 16, -7, -8]
+priv const TREE_INTER: [i8; 6] = [-3, 2, -1, 4, -2, -4]
+priv const TREE_THREE: [i8; 4] = [-1, 2, -2, -3]
+priv const TREE_FOUR: [i8; 6] = [-1, 2, -2, 4, -3, -4]
+priv const TREE_CLASS: [i8; 20] = [-1, 2, -2, 4, 6, 8, -3, -4, 10, 12, -5, -6, -7, 14, 16, 18, -8, -9, -10, -11]
+
+/// Clause 8.4.3. `most` is 128 behind a key frame, else 112.
+pub fn Probs.adapt_coefs(mut p: Probs, c: Counts, most: u64) {
+    for i in 0..576 {
+        let (zero, one, two) = (c.token[i * 4], c.token[i * 4 + 1], c.token[i * 4 + 2])
+        p.coef[i * 3] = merge(p.coef[i * 3], c.more[i * 2], c.more[i * 2 + 1], 24, most)
+        p.coef[i * 3 + 1] = merge(p.coef[i * 3 + 1], zero, one + two, 24, most)
+        p.coef[i * 3 + 2] = merge(p.coef[i * 3 + 2], one, two, 24, most)
+    }
+}
+
+/// Clause 8.4.4.
+pub fn Probs.adapt_rest(mut p: Probs, c: Counts, h: Header, tx_mode: u64) {
+    adapt_flags(mut p.is_inter, c.is_inter)
+    adapt_flags(mut p.comp_mode, c.comp_mode)
+    adapt_flags(mut p.comp_ref, c.comp_ref)
+    adapt_flags(mut p.single_ref, c.single_ref)
+    adapt_trees(TREE_INTER, 4, mut p.inter_mode, c.inter_mode)
+    adapt_trees(TREE_INTRA, 10, mut p.y_mode, c.y_mode)
+    adapt_trees(TREE_INTRA, 10, mut p.uv_mode, c.uv_mode)
+    adapt_trees(TREE_PARTITION, 4, mut p.partition, c.partition)
+    adapt_flags(mut p.skip, c.skip)
+    if h.filter == SWITCHABLE { adapt_trees(TREE_THREE, 3, mut p.interp_filter, c.interp_filter) }
+    if tx_mode == TX_SELECT {
+        for i in 0..2 {
+            p.tx[6 + i * 3] = merge(p.tx[6 + i * 3], c.tx[8 + i * 4], c.tx[9 + i * 4], 20, 128)
+            let _ = adapt_tree(TREE_THREE, 0, mut p.tx, 12 + i * 3, c.tx, 16 + i * 4)
+            let _ = adapt_tree(TREE_FOUR, 0, mut p.tx, 18 + i * 3, c.tx, 24 + i * 4)
+        }
+    }
+    adapt_trees(TREE_FOUR, 4, mut p.mv_joint, c.mv_joint)
+    adapt_flags(mut p.mv_sign, c.mv_sign)
+    adapt_trees(TREE_CLASS, 11, mut p.mv_class, c.mv_class)
+    adapt_flags(mut p.mv_class0_bit, c.mv_class0_bit)
+    adapt_flags(mut p.mv_bits, c.mv_bits)
+    adapt_trees(TREE_FOUR, 4, mut p.mv_class0_fr, c.mv_class0_fr)
+    adapt_trees(TREE_FOUR, 4, mut p.mv_fr, c.mv_fr)
+    if h.fine {
+        adapt_flags(mut p.mv_class0_hp, c.mv_class0_hp)
+        adapt_flags(mut p.mv_hp, c.mv_hp)
+    }
+}
+
+/// tx_mode when each block says how large its transforms are.
+priv const TX_SELECT: u64 = 4
+
+/// What the second header says besides probabilities.
+@derive(Copy)
+pub struct Choice {
+    tx_mode: u64 = 0
+    /// 0: one picture for each block, 1: two, 2: each block says so.
+    reference: u64 = 0
+    /// The reference that all blocks with two have, and the two of which each has one.
+    fixed: u64 = 0
+    varying: [u64; 2] = [0; 2]
+}
+
+/// Clauses 6.3.3 to 6.3.6: changes a probability if the header says so.
+priv fn update(mut p: u8, mut a: Arith, d: [u8]) fails { Bad } {
+    if !a.get(d, 252) { return }
+    let delta: u64 = 0
+    if !a.get(d, 128) {
+        delta = a.literal(d, 4)
+    } else if !a.get(d, 128) {
+        delta = a.literal(d, 4) + 16
+    } else if !a.get(d, 128) {
+        delta = a.literal(d, 5) + 32
+    } else {
+        let v = a.literal(d, 7)
+        delta = if v < 65 { v + 64 } else { 2 * v - 1 + a.literal(d, 1) }
+    }
+    if delta >= 255 { fail Bad { why: "a probability changes by an impossible value" } }
+    let v = INV_MAP[delta].to_u64()
+    let m = p.to_u64() - 1
+    p = (if 2 * m <= 255 { 1 + recentre(v, m) } else { 255 - recentre(v, 254 - m) }).to_u8()
+}
+
+priv fn recentre(v: u64, m: u64) -> u64 {
+    if v > 2 * m { v } else if v & 1 == 1 { m - (v + 1) / 2 } else { m + v / 2 }
+}
+
+priv fn update_all(mut p: [u8], mut a: Arith, d: [u8]) fails { Bad } { for i in 0..p.len() { update(mut p[i], mut a, d)? } }
+
+/// Clause 6.3.17, for the entries `from` to `end`.
+priv fn update_mv(mut p: [u8], from: u64, end: u64, mut a: Arith, d: [u8]) {
+    for i in from..end { if a.get(d, 252) { p[i] = (a.literal(d, 7) * 2 + 1).to_u8() } }
+}
+
+/// Clause 6.3: reads the second header, which lies from byte `from` to `end`.
+pub fn Probs.read(mut p: Probs, h: Header, d: [u8], from: u64, end: u64) -> Choice fails { Bad } {
+    let a = Arith.new(d, from, end)?
+    let c = Choice {}
+    if !h.lossless {
+        c.tx_mode = a.literal(d, 2)
+        if c.tx_mode == 3 { c.tx_mode += a.literal(d, 1) }
+        if c.tx_mode == TX_SELECT {
+            for i in 0..2 { update(mut p.tx[6 + i * 3], mut a, d)? }
+            for i in 0..2 { for j in 0..2 { update(mut p.tx[12 + i * 3 + j], mut a, d)? } }
+            for i in 0..2 { for j in 0..3 { update(mut p.tx[18 + i * 3 + j], mut a, d)? } }
+        }
+    }
+    for t in 0..std.num.min(c.tx_mode, 3) + 1 {
+        if a.literal(d, 1) == 0 { continue }
+        for i in 0..144 {
+            // The first band has only three contexts.
+            if i % 36 >= 3 && i % 36 < 6 { continue }
+            for m in 0..3 { update(mut p.coef[(t * 144 + i) * 3 + m], mut a, d)? }
+        }
+    }
+    update_all(mut p.skip, mut a, d)?
+    if h.intra {
+        if a.beyond() { fail Bad { why: "its second header ends too early" } }
+        return c
+    }
+    update_all(mut p.inter_mode, mut a, d)?
+    if h.filter == SWITCHABLE { update_all(mut p.interp_filter, mut a, d)? }
+    update_all(mut p.is_inter, mut a, d)?
+    if h.bias[2] != h.bias[1] || h.bias[3] != h.bias[1] {
+        if a.literal(d, 1) == 1 { c.reference = 1 + a.literal(d, 1) }
+        if h.bias[1] == h.bias[2] {
+            c.fixed = 3
+            c.varying = [1, 2]
+        } else if h.bias[1] == h.bias[3] {
+            c.fixed = 2
+            c.varying = [1, 3]
+        } else {
+            c.fixed = 1
+            c.varying = [2, 3]
+        }
+    }
+    if c.reference == 2 { update_all(mut p.comp_mode, mut a, d)? }
+    if c.reference != 1 { update_all(mut p.single_ref, mut a, d)? }
+    if c.reference != 0 { update_all(mut p.comp_ref, mut a, d)? }
+    update_all(mut p.y_mode, mut a, d)?
+    update_all(mut p.partition, mut a, d)?
+    update_mv(mut p.mv_joint, 0, 3, mut a, d)
+    for i in 0..2 {
+        update_mv(mut p.mv_sign, i, i + 1, mut a, d)
+        update_mv(mut p.mv_class, i * 10, i * 10 + 10, mut a, d)
+        update_mv(mut p.mv_class0_bit, i, i + 1, mut a, d)
+        update_mv(mut p.mv_bits, i * 10, i * 10 + 10, mut a, d)
+    }
+    for i in 0..2 {
+        update_mv(mut p.mv_class0_fr, i * 6, i * 6 + 6, mut a, d)
+        update_mv(mut p.mv_fr, i * 3, i * 3 + 3, mut a, d)
+    }
+    if h.fine {
+        for i in 0..2 {
+            update_mv(mut p.mv_class0_hp, i, i + 1, mut a, d)
+            update_mv(mut p.mv_hp, i, i + 1, mut a, d)
+        }
+    }
+    if a.beyond() { fail Bad { why: "its second header ends too early" } }
+    c
+}

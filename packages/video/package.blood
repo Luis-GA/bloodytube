@@ -1,0 +1,22 @@
+Package {
+    name: "video"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    ffi: Ffi {
+        symbols: ["bym_chip_*"]
+        common: Link { include_dirs: ["c"] }
+        linux: Link { c_sources: ["c/chip_none.c"], c_flags: ["-std=c17", "-O2", "-Wall", "-Wextra"] }
+        macos: Link {
+            c_sources: ["c/chip_macos.m"]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["Foundation", "VideoToolbox", "CoreMedia", "CoreVideo"]
+        }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "h264", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "vp9", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

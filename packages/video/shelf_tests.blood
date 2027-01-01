@@ -1,0 +1,114 @@
+namespace video
+
+priv fn picture(n: i64) -> Picture { Picture { surface: (n + 1).to_u64(), pts_us: n * 33_000, frame_us: 33_000 } }
+
+priv fn stocked(n: i64) -> Shelf {
+    let s = Shelf {}
+    let _ = s.turn_to(0, .Loading, 0)
+    for i in 0..n { let _ = s.push(1, picture(i), 0) }
+    s
+}
+
+test "the clock waits for sound to move, then carries it a short way" {
+    let c = Clock {}
+    c.hear(5_000_000, true, 0)
+    assert c.now(90_000) == 5_000_000
+    c.hear(5_020_000, true, 100_000)
+    assert c.now(130_000) == 5_050_000
+    assert c.now(9_000_000) == 5_170_000
+    c.hear(5_020_000, false, 200_000)
+    assert c.now(300_000) == 5_020_000
+}
+
+test "a clock without sound runs by itself and keeps its place over a pause" {
+    let c = Clock {}
+    c.jump(2_000_000, 0)
+    c.run_alone(true, 0)
+    assert c.now(1_000_000) == 3_000_000
+    c.run_alone(false, 1_000_000)
+    assert c.now(5_000_000) == 3_000_000
+    c.run_alone(true, 5_000_000)
+    assert c.now(6_000_000) == 4_000_000
+}
+
+test "the first picture shows at once and later ones wait for the clock" {
+    let s = stocked(5)
+    assert s.take(0).surface == 1
+    assert s.take(0).surface == 0
+    s.clock.run_alone(true, 0)
+    let got = s.take(70_000)
+    assert got.surface == 3
+    assert got.spent == [1, 2]
+    assert s.dropped == 1
+}
+
+test "taking from a full shelf reports room and a seek hands every picture back" {
+    let s = stocked(5)
+    assert s.take(0).made_room
+    let spent = s.turn_to(9_000_000, .Loading, 0)
+    assert spent == [2, 3, 4, 5]
+    assert !s.push(1, picture(9), 0)
+    assert s.clock.now(0) == 9_000_000
+}
+
+test "a starved shelf refills before it is ready again" {
+    let s = stocked(5)
+    s.clock.run_alone(true, 0)
+    let _ = s.take(0)
+    let _ = s.take(140_000)
+    assert !s.is_starved(160_000)
+    assert s.is_starved(400_000)
+    s.note_stall(400_000)
+    s.note_stall(410_000)
+    assert s.stalls == 1
+    for i in 5i64..10 { let _ = s.push(1, picture(i), 420_000) }
+    assert s.is_ready()
+    assert !s.refilling
+}
+
+test "a lost picture starves the player and never reads as ready" {
+    let s = stocked(1)
+    let _ = s.take(0)
+    s.clock.run_alone(true, 0)
+    s.stage = .Failed
+    assert s.is_starved(300_000)
+    assert !s.is_ready()
+}
+
+test "late pictures are skipped but never for long" {
+    let s = stocked(1)
+    let _ = s.take(0)
+    s.clock.run_alone(true, 0)
+    assert s.is_late(33_000, 200_000)
+    assert !s.is_late(190_000, 200_000)
+    assert !s.is_late(33_000, 300_000)
+}
+
+test "the clock follows any speed and a new speed moves nothing" {
+    let c = Clock {}
+    c.turn_speed(200, 0)
+    c.hear(5_000_000, true, 0)
+    c.hear(5_040_000, true, 20_000)
+    assert c.now(50_000) == 5_100_000
+    assert c.now(9_000_000) == 5_340_000
+    c.turn_speed(25, 60_000)
+    assert c.now(60_000) == 5_120_000 && c.now(100_000) == 5_130_000
+    c.hear(5_131_000, true, 104_000)
+    assert c.now(144_000) == 5_141_000
+    c.jump(1_000_000, 200_000)
+    assert c.speed == 25 && c.now(900_000) == 1_000_000
+    c.run_alone(true, 900_000)
+    assert c.now(1_300_000) == 1_100_000
+}
+
+test "at double speed pictures come twice as fast and half speed naps longer" {
+    let s = stocked(5)
+    s.clock.turn_speed(200, 0)
+    let _ = s.take(0)
+    s.clock.run_alone(true, 0)
+    assert s.take(33_000).surface == 3
+    assert s.nap_us(43_000) == 2_500
+    assert !s.is_late(0, 49_000) && s.is_late(0, 51_000)
+    s.clock.turn_speed(50, 43_000)
+    assert s.nap_us(43_000) == 8_000
+}

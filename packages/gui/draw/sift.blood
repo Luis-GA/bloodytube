@@ -1,0 +1,52 @@
+namespace gui
+
+priv fn sift_look(on: bool, can: bool) -> (ui.Style, ui.Style) {
+    if on { return (ui.Style { radius: 7.0, bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xc90f29)) }, type_of(14.5, HALF, 0xffffff)) }
+    if can { return (ui.Style { radius: 7.0, hover_bg: .Some(white(0.08)) }, type_of(14.5, REGULAR, PALE)) }
+    (ui.Style { radius: 7.0 }, type_of(14.5, REGULAR, 0x5f5658))
+}
+
+priv fn draw_sift_row(mut v: ui.View<Msg>, look: Covers, key: str, label: str, on: bool, can: bool, move msg: Msg) {
+    let (st, font) = sift_look(on, can)
+    press_box(mut v, key, ui.Box { h: px(SIFT_ROW - 2.0) }, label, st, if can { move msg } else { .Nothing }) { v =>
+        v.spacer("s", px(10.0), px(1.0))
+        line(mut v, "t", label, .Fill, font)
+        if on && key.starts_with("p") { sign(mut v, look, "x", "close", 18.0, 11.0, 0xffffff) }
+        v.spacer("e", px(8.0), px(1.0))
+    }
+}
+
+priv fn draw_sift_group(mut v: ui.View<Msg>, look: Covers, s: State, g: u64) {
+    let f = s.tube.here.sift
+    let picks = sift_picks()
+    line(mut v, "name$g", if g == 4 { "Sort by" } else { SIFT_GROUPS[g] }, .Fill, type_of(13.5, HALF, GREY))
+    v.spacer("under$g", px(1.0), px(6.0))
+    if g == 4 {
+        draw_sift_row(mut v, look, "rel", "Relevance", !f.popular, true, .Tube(.Sift(.Popular(false))))
+        draw_sift_row(mut v, look, "pop", "Popularity", f.popular, true, .Tube(.Sift(.Popular(true))))
+    }
+    for i in 0..picks.len() { if picks[i].group == g { draw_sift_row(mut v, look, "p$i", picks[i].label, f.on.contains(i), f.allows(i), .Tube(.Sift(.Press(i)))) } }
+    v.spacer("after$g", px(1.0), px(12.0))
+}
+
+priv fn draw_sift_panel(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let columns = s.sift_columns()
+    let wide = std.f32.min((s.tube_inner() - 16.0 * (columns.len() - 1).to_f32()) / columns.len().to_f32(), 210.0)
+    v.row("panel", ui.Box { h: .Fill, gap: 16.0 }) { v =>
+        for c in 0..columns.len() {
+            v.col("c$c", ui.Box { w: px(wide), h: .Fill, gap: 0.0 }) { v => for g in columns[c] { draw_sift_group(mut v, look, s, g) } }
+        }
+    }
+}
+
+fn draw_found_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let f = s.tube.here.sift
+    let picks = sift_picks()
+    v.row("bar", ui.Box { h: px(SIFT_BAR), gap: 10.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { v =>
+        draw_big_choice(mut v, look, "filters", "sift", "Filters", f.open, .Tube(.Sift(.Open)))
+        for i in f.on { draw_chip(mut v, "on$i", "${picks[i].label}  ×", false, 34.0, .Tube(.Sift(.Press(i)))) }
+        if f.popular { draw_chip(mut v, "popular", "Popularity  ×", false, 34.0, .Tube(.Sift(.Popular(false)))) }
+        if !f.is_plain() { draw_chip(mut v, "clear", "Reset", false, 34.0, .Tube(.Sift(.Clear))) }
+    }
+    if f.open { draw_sift_panel(mut v, look, s) }
+}

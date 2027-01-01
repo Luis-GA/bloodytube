@@ -1,0 +1,120 @@
+/// Decoded pictures. One thread paints a picture from top to bottom while others already read its finished rows. So it is handed
+/// over in bands, each as high as a superblock, that nobody changes any more; a reader gets a share of a band once and then reads
+/// plain memory.
+///
+/// The filter still changes the last rows of a superblock when the next row of superblocks comes. So band `k` begins [[LIFT]] rows
+/// above row `k` of superblocks, in luma and in chroma. Those rows are copied from the band before when the painting of row
+/// `k` begins, and everything else is painted where it stays. The last band goes down to the end of the picture.
+namespace vp9
+
+priv const LIFT: u64 = 8
+
+/// The rows of a superblock and those above it: 72 rows of luma, then 40 of Cb and 40 of Cr, half as long.
+pub struct Band { priv samples: Vec<u8> = [] }
+
+/// How the samples of a picture lie.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub width: u64
+    pub height: u64
+    pub depth: u64
+    /// The distance of rows of luma, in samples: a multiple of 64, so that a block at the edge can be written whole.
+    priv stride: u64
+    priv high: u64
+}
+
+/// Bytes for a sample.
+@inline(always)
+pub fn Shape.unit(s: Shape) -> u64 { if s.depth > 8 { 2 } else { 1 } }
+
+/// Where plane `c` begins in a band, in samples, and the distance of its rows.
+@inline(always)
+@overflow(wrap)
+priv fn plane_at(stride: u64, c: u64) -> (u64, u64) {
+    if c == 0 { (0, stride) } else if c == 1 { (72 * stride, stride / 2) } else { (92 * stride, stride / 2) }
+}
+
+priv const BAND_ROWS: u64 = 112
+
+/// One picture. It is shared by all that still need it; the last one gives its bands back to the shelf.
+pub struct Store {
+    pub shape: Shape
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// More bands than any picture has: nobody has to wait any more.
+priv const ALL_BANDS: u64 = 1_000_000
+/// How often a thread looks again before it goes to sleep until something is there.
+priv const PATIENCE: u64 = 2000
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// A band to fill, used or new.
+pub fn Shelf.band(s: Shelf, shape: Shape) -> Band {
+    // Some bytes more at the end, because rows are read in pieces of 32.
+    let size = shape.stride * BAND_ROWS * shape.unit() + 128
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(b) {
+        if b.samples.len() == size { return move b }
+        // The video has another size now, and probably none of the old ones fits.
+        s.bands.with { mut l => l.clear() }
+    }
+    Band { samples: Vec.zeroed_u8(size) }
+}
+
+/// Gives a share of a band back.
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) {
+    h.release_with { move b => s.bands.with { mut l => l.push(move b) } }
+}
+
+/// Gives a share of a picture back.
+pub fn Shelf.drop_store(s: Shelf, move h: std.sync.Shared<Store>) {
+    h.release_with { move st =>
+        let Store { bands, .. } = move st
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+    }
+}
+
+pub fn Store.new(shape: Shape) -> Store {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..shape.high {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Store { shape, bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Store.publish(s: Store, k: u64, b: std.sync.Shared<Band>) {
+    let old = s.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    s.ready.store(k + 1, .Release)
+    s.gates[k].count_down()
+}
+
+/// Says that no more bands come, so that nobody waits for them.
+pub fn Store.finish(s: Store) {
+    let from = s.ready.swap(ALL_BANDS, .AcqRel)
+    if from < s.gates.len() { for k in from..s.gates.len() { s.gates[k].count_down() } }
+}
+
+/// A share of band `k`; waits until it is there. None when painting that picture failed.
+pub fn Store.share(s: Store, k: u64) -> Option<std.sync.Shared<Band>> {
+    let n: u64 = 0
+    while s.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { s.gates[k].wait() }
+    }
+    s.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}

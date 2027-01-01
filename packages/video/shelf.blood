@@ -1,0 +1,137 @@
+namespace video
+
+pub const SHELF_ROOM: u64 = 5
+priv const EARLY_US: i64 = 4_000
+priv const NAP_US: i64 = 8_000
+priv const STARVED_US: i64 = 120_000
+priv const LATE_US: i64 = 50_000
+priv const SHOW_ANYWAY_US: i64 = 250_000
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Stopped, Loading, Playing, Ended, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Failure { None, Network, Decode }
+
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub surface: u64 = 0
+    pub pts_us: i64 = 0
+    pub frame_us: i64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub dur_us: i64 = 0
+}
+
+pub struct Shelf {
+    pub epoch: u64 = 0
+    pub stage: Stage = .Stopped
+    pub failure: Failure = .None
+    pub clock: Clock = Clock {}
+    pub reading: Reading = Reading {}
+    pub pictures: Vec<Picture> = []
+    pub held: Picture = Picture {}
+    pub fresh: bool = true
+    pub refilling: bool = false
+    pub pushed_us: i64 = 0
+    pub shown: u64 = 0
+    pub dropped: u64 = 0
+    pub late: u64 = 0
+    pub stalls: u64 = 0
+}
+
+pub struct Taken {
+    pub surface: u64 = 0
+    pub spent: Vec<u64> = []
+    pub made_room: bool = false
+}
+
+pub fn Shelf.is_full(s: Shelf) -> bool { s.pictures.len() >= SHELF_ROOM }
+
+pub fn Shelf.clear(mut s: Shelf) -> Vec<u64> {
+    let spent: Vec<u64> = []
+    for p in s.pictures { spent.push(p.surface) }
+    s.pictures.clear()
+    spent
+}
+
+pub fn Shelf.turn_to(mut s: Shelf, us: i64, stage: Stage, at_us: i64) -> Vec<u64> {
+    s.epoch += 1
+    s.stage = stage
+    s.failure = .None
+    s.fresh = true
+    s.refilling = false
+    s.clock.jump(us, at_us)
+    s.clear()
+}
+
+pub fn Shelf.accepts(s: Shelf, epoch: u64) -> bool { epoch == s.epoch }
+
+pub fn Shelf.push(mut s: Shelf, epoch: u64, p: Picture, at_us: i64) -> bool {
+    if !s.accepts(epoch) { return false }
+    s.pictures.push(p)
+    s.pushed_us = at_us
+    s.stage = .Playing
+    true
+}
+
+pub fn Shelf.is_late(s: Shelf, pts_us: i64, at_us: i64) -> bool {
+    if s.fresh || !s.clock.running { return false }
+    pts_us + s.clock.song_us(LATE_US) < s.clock.now(at_us) && at_us - s.pushed_us < SHOW_ANYWAY_US
+}
+
+priv fn Shelf.due(s: Shelf, at_us: i64) -> u64 {
+    if s.fresh && !s.pictures.is_empty() { return 1 }
+    let now = s.clock.now(at_us) + s.clock.song_us(EARLY_US)
+    let n: u64 = 0
+    for p in s.pictures { if p.pts_us <= now { n += 1 } }
+    n
+}
+
+pub fn Shelf.take(mut s: Shelf, at_us: i64) -> Taken {
+    let due = s.due(at_us)
+    if due == 0 { return Taken {} }
+    let made_room = s.is_full()
+    let spent: Vec<u64> = []
+    if s.held.surface != 0 { spent.push(s.held.surface) }
+    for i in 0..(due - 1) { spent.push(s.pictures[i].surface) }
+    s.held = s.pictures[due - 1]
+    s.pictures = s.pictures.slice(due, s.pictures.len())
+    s.dropped += due - 1
+    s.shown += 1
+    s.fresh = false
+    Taken { surface: s.held.surface, spent, made_room }
+}
+
+pub fn Shelf.nap_us(s: Shelf, at_us: i64) -> u64 {
+    if s.due(at_us) > 0 { return 0 }
+    if s.pictures.is_empty() || !s.clock.running { return NAP_US.to_u64() }
+    let left = s.clock.real_us(s.pictures[0].pts_us - s.clock.now(at_us)) - EARLY_US
+    std.num.clamp(left, 0, NAP_US).to_u64()
+}
+
+pub fn Shelf.is_starved(s: Shelf, at_us: i64) -> bool {
+    if !(s.stage is .Playing | .Failed) || !s.pictures.is_empty() || s.fresh { return false }
+    s.clock.running && s.clock.now(at_us) > s.held.pts_us + s.held.frame_us + s.clock.song_us(STARVED_US)
+}
+
+pub fn Shelf.note_stall(mut s: Shelf, at_us: i64) {
+    if s.refilling || !s.is_starved(at_us) { return }
+    s.refilling = true
+    s.stalls += 1
+}
+
+pub fn Shelf.is_ready(mut s: Shelf) -> bool {
+    if s.stage == .Ended { s.refilling = false; return true }
+    if !s.is_full() { return false }
+    s.refilling = false
+    true
+}
+
+pub fn Shelf.is_over(s: Shelf) -> bool { s.stage == .Ended && s.pictures.is_empty() }

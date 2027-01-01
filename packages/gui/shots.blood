@@ -1,0 +1,506 @@
+namespace gui
+
+priv fn settle(mut sh: ui.Window, mut look: Covers, s: State, pane: Pane) needs { ui.WindowHost } {
+    let (wide, high) = if pane == .Float { (s.floating.w, s.floating.h) } else { (s.w, s.h) }
+    let w = ui.Scene.open<Msg>(1024, wide, high)
+    let nothing: u8 = 0
+    let now: u64 = 1_000_000_000
+    for _ in 0u64..12 {
+        now += 16_666_667
+        w.input_with(mut nothing, .Tick { now_ns: now }, { _n, mut v => draw_pane(mut v, look, look, s, pane) }, { mut _n, move _m, move c => c })
+        w.invalidate()
+        let kind = w.step_host_with(nothing, mut sh, { _n, mut v => draw_pane(mut v, look, look, s, pane) })
+        if !(kind is .Idle) { let _ = sh.present_offscreen(mut w, kind, true) }
+    }
+}
+
+pub fn upload_signs(mut sh: ui.Window, mut look: Covers) -> bool needs { ui.WindowHost } {
+    let wants = look.take_signs()
+    let any = !wants.is_empty()
+    for x in wants {
+        let id = sh.upload_image(raster_sign(x.name, x.rgb, x.side), x.side.to_u64(), x.side.to_u64())
+        look.put_sign(x.clone(), id)
+    }
+    any
+}
+
+priv fn upload_fixtures(mut sh: ui.Window, mut look: Covers, dir: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let any = false
+    for x in look.take_wanted() {
+        let .Some(p) = fixture_picture(dir, x) else { continue }
+        let id = sh.upload_image(p.pixels, x.side.to_u64(), x.tall().to_u64())
+        look.put(x.clone(), id, p.tint)
+        any = true
+    }
+    any
+}
+
+priv fn shoot(mut sh: ui.Window, mut look: Covers, s: State, pane: Pane, dir: str, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    hang_sample(mut sh, s, dir)
+    for _ in 0u64..4 {
+        settle(mut sh, mut look, s, pane)
+        let signs = upload_signs(mut sh, mut look)
+        let covers = upload_fixtures(mut sh, mut look, dir)
+        if !signs && !covers { break }
+    }
+    sh.screenshot(path)
+}
+
+fn tube_sample(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read("$dir/tube/$name.json")).ok() ?? [] }
+
+fn tube_watch_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    let w = innertube.parse_tube_watch(tube_sample(dir, "watch").view_of(), "abc") ?? innertube.TubeWatch {}
+    on(mut s, .Tube(.Open(w.video.clone())), mut ui.Cmds.new<Msg>())
+    s.hear_tube(TubeNews { slot: .Watch, turn: s.tube.watch_turn, got: .Watch(w) })
+    let talk = innertube.parse_tube_talk(tube_sample(dir, "talk").view_of()) ?? innertube.TubeTalk {}
+    s.hear_tube(TubeNews { slot: .Talk, turn: s.tube.watch_turn, got: .Talk(talk) })
+    s.core.play.status = .Playing
+}
+
+priv fn sample_film(mut sh: ui.Window, s: State, dir: str) needs { ui.WindowHost, std.sys.Fs } {
+    if s.film.wide == 0 { return sh.clear_external(FILM_SLOT) }
+    let .Some(t) = s.core.lib.tracks.get_view(1) else { return }
+    let .Some(p) = fixture_picture(dir, want_of(t.cover_url, .Still, 2.0)) else { return }
+    let _ = sh.upload_external(FILM_SLOT, p.pixels, p.want.side.to_u64(), p.want.tall().to_u64(), ui.PixelOrder.Rgba8)
+}
+
+priv fn corner_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, "tube", dir)
+    let feed = std.mem.replace(mut s.tube.here, Shown {})
+    tube_watch_scene(mut s, dir)
+    s.core.play.dur_ms = 754_000
+    s.core.play.pos_ms = 251_000
+    if name != "tube-mini-wait" { s.film.wide = 1920; s.film.high = 1080 }
+    if name.starts_with("tube-mini") { s.tube.here = move feed }
+    if name.contains("pip") { on(mut s, .Tube(.Pip), mut ui.Cmds.new<Msg>()) }
+    s.floating.over = name == "pip-over" || name == "pip-tall"
+    if name == "pip-paused" { s.core.play.status = .Paused; s.floating.over = true }
+    if name == "pip-tall" { s.film.wide = 1080; s.film.high = 1920; s.floating.w = 225.0; s.floating.h = 400.0 }
+}
+
+fn tube_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    s.tube.on = true
+    if name.starts_with("tube-watch") || name.starts_with("player") { return player_scene(mut s, name, dir) }
+    let raw = tube_sample(dir, if name == "tube-found" { "search" } else { "channel" })
+    let spot = match name {
+        "tube-found" => Spot { kind: .Found, id: "quiet films" }
+        "tube-channel" => channel_spot("UCx", "Harbor Films")
+        _ => Spot {}
+    }
+    on(mut s, .Tube(.Visit(spot)), mut ui.Cmds.new<Msg>())
+    let head = if name == "tube-channel" { innertube.parse_tube_head(raw.view_of(), "UCx") } else { innertube.TubeHead {} }
+    let feed = innertube.parse_tube_feed(raw.view_of()) ?? innertube.TubeFeed {}
+    s.hear_tube(TubeNews { slot: .Page, turn: s.tube.page_turn, got: .Page { head, feed } })
+}
+
+priv fn give_own(mut s: State, move feed: innertube.TubeFeed) {
+    s.hear_tube(TubeNews { slot: .Own, turn: s.tube.own.turn, got: .Page { head: innertube.TubeHead {}, feed } })
+}
+
+priv fn tube_member(mut s: State, dir: str) needs { std.sys.Fs } {
+    hear(mut s, .AccountChanged(.In))
+    s.core.profile = core.Profile { name: "Sample Listener", handle: "@samplelistener" }
+    s.core.toast = ""
+    give_own(mut s, innertube.parse_tube_guide(tube_sample(dir, "guide").view_of()) ?? innertube.TubeFeed {})
+    let lists = innertube.parse_tube_feed(tube_sample(dir, "lists").view_of()) ?? innertube.TubeFeed {}
+    lists.next = ""
+    give_own(mut s, move lists)
+    let channels = innertube.parse_tube_feed(tube_sample(dir, "channels").view_of()) ?? innertube.TubeFeed {}
+    channels.next = ""
+    give_own(mut s, move channels)
+}
+
+fn tube_guide_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    s.tube.on = true
+    if name.contains("guest") { hear(mut s, .AccountChanged(.Out)) } else { tube_member(mut s, dir) }
+    tube_scene(mut s, "tube", dir)
+    s.core.side_compact = name.contains("small")
+    s.leaving = name.ends_with("leaving")
+    if name == "tube-guide-channels" {
+        s.core.channels = innertube.parse_channels(fixture(dir, "channels.json").view_of())
+        core.on(mut s.core, .OpenChannels)
+    }
+    if name == "tube-guide-waiting" { s.core.account = .Waiting; s.door = .Entering }
+    if name != "tube-guide-end" { return }
+    s.unfold(.Channels)
+    s.roll_guide(330.0)
+}
+
+priv fn tube_look_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, if name.starts_with("tube-watch") { "tube-watch" } else { "tube" }, dir)
+    if name == "tube-small" { s.core.side_compact = true }
+    if name == "tube-watch-pour" { s.flow.age = 0.35; s.flow.time = 0.35 }
+}
+
+priv fn aside_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    if name == "aside" { account_scene(mut s, dir) }
+    if name == "tube-aside" { tube_guide_scene(mut s, "tube-guide", dir) }
+    if name == "tube-aside-mini" { corner_scene(mut s, "tube-mini", dir) }
+    on(mut s, .Fold, mut ui.Cmds.new<Msg>())
+}
+
+priv fn cross_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, "tube", dir)
+    let (left, back): (f32, bool) = match name {
+        "cross1" => (0.75, false)
+        "cross2" => (0.5, false)
+        "cross3" => (0.2, false)
+        _ => (0.5, true)
+    }
+    s.tube.on = !back
+    s.flow.cross.page.x = if back { left } else { -left }
+    s.flow.cross.knob.x = s.flow.cross.page.x
+    if name == "cross-watch" { tube_watch_scene(mut s, dir); s.film.wide = 1920; s.film.high = 1080 }
+}
+
+priv fn reels_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, "tube-channel", dir)
+    let items = [x.clone() for x in s.tube.here.items if x.kind == .Video]
+    for i in 0..items.len() { items[i].kind = .Short }
+    on(mut s, .Tube(.Visit(Spot { kind: .Shorts })), mut ui.Cmds.new<Msg>())
+    s.hear_tube(TubeNews { slot: .Page, turn: s.tube.page_turn, got: .Page { head: innertube.TubeHead {}, feed: innertube.TubeFeed { items } } })
+    on(mut s, .Tube(.Near), mut ui.Cmds.new<Msg>())
+    let w = innertube.parse_tube_watch(tube_sample(dir, "watch").view_of(), "abc") ?? innertube.TubeWatch {}
+    s.hear_tube(TubeNews { slot: .Watch, turn: s.tube.watch_turn, got: .Watch(w) })
+    let talk = innertube.parse_tube_talk(tube_sample(dir, "talk").view_of()) ?? innertube.TubeTalk {}
+    s.hear_tube(TubeNews { slot: .Talk, turn: s.tube.watch_turn, got: .Talk(talk) })
+    s.core.play.status = .Playing
+    s.core.play.dur_ms = 42_000
+    s.core.play.pos_ms = 12_000
+    s.tube.reels.open = name == "reels-narrow"
+}
+
+priv fn list_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, "tube", dir)
+    let items = s.tube.here.items.clone()
+    on(mut s, .Tube(.Visit(Spot { kind: .List, id: "PL1", name: "Harbor evenings" })), mut ui.Cmds.new<Msg>())
+    s.hear_tube(TubeNews { slot: .Page, turn: s.tube.page_turn, got: .Page { head: innertube.TubeHead {}, feed: innertube.TubeFeed { items } } })
+}
+
+priv fn ask_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, "tube-found", dir)
+    s.tube.ask = "quiet films"
+    if name == "tube-hints" {
+        on(mut s, .Ask("harbor"), mut ui.Cmds.new<Msg>())
+        s.hear_hints(HintNews { text: "harbor", list: ["harbor freight", "harbor lights", "harbor seal", "harbor master documentary", "harbor at night 4k", "harbor sounds for sleep"] })
+        on(mut s, .Hint(.Step(1)), mut ui.Cmds.new<Msg>())
+        return
+    }
+    s.tube.here.sift = Sift { on: [0, 8, 13], open: true }
+}
+
+fn over_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_scene(mut s, name, dir)
+    let all = s.plots()
+    let p = all[std.num.min(if name == "tube-found" { 2 } else { 1 }, all.len() - 1)]
+    s.peek.pointer.set((p.x + 30.0, p.y + 30.0))
+}
+
+priv fn peek_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    over_scene(mut s, name, dir)
+    s.peek.on = true
+    s.peek.id = if s.pointed() is .Some(p) { s.video_of(p).id } else { "" }
+    s.peek.done = 0.4
+}
+
+priv fn hang_sample(mut sh: ui.Window, s: State, dir: str) needs { ui.WindowHost, std.sys.Fs } {
+    if !s.peek.on { return }
+    let .Some(m) = read_moving((try std.sys.Fs.read("$dir/tube/moving.webp")).ok() ?? []) else { return }
+    let e = Easel {}
+    for _ in 0u64..2 { let _ = e.develop(m) }
+    let _ = sh.upload_external(PEEK_SLOT, e.pixels.view_of(), m.wide, m.high, .Rgba8)
+}
+
+priv fn search_scene(mut s: State) {
+    s.core.query = "velvet harbor"
+    s.ask = "velvet harbor"
+    s.core.lib.search_ids = s.core.lib.playlists[0].tracks.clone()
+    s.core.page = .Search
+    s.back = [.Page(.Home)]
+}
+
+priv fn lyrics_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    s.core.page = .Playlist { idx: 0 }
+    s.core.drawer = .Lyrics
+    s.back = [.Page(.Home)]
+    demo_lyrics(mut s, dir)
+}
+
+priv fn sung_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    lyrics_scene(mut s, dir)
+    demo_timed(mut s, dir)
+    s.core.play.pos_ms = 18_000
+    s.follow_song(mut ui.Cmds.new<Msg>())
+}
+
+priv fn palette_scene(mut s: State) {
+    core.on(mut s.core, .OpenPalette)
+    core.on(mut s.core, .PaletteInput("sh"))
+}
+
+priv fn account_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read("$dir/library.json")).ok() ?? []
+    s.core.account = .In
+    s.core.plan = .Premium
+    s.core.profile = innertube.parse_profile(fixture(dir, "account_menu.json").view_of()) ?? core.Profile {}
+    s.core.lib.playlists = []
+    s.core.lib.own = innertube.parse_library(raw.view_of()) ?? []
+}
+
+priv fn likes_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read("$dir/likes.json")).ok() ?? []
+    let page = innertube.parse_likes(raw.view_of()) ?? innertube.SongPage {}
+    core.on(mut s.core, .AccountChanged(.In))
+    core.on(mut s.core, .LikesLoaded { tracks: page.tracks.clone(), start: true, done: true })
+    s.core.page = .Liked
+}
+
+fn sample_beat(n: u64) -> audio.Beat {
+    let hit: f32 = if n % 30 < 4 { 1.0 } else { 0.3 }
+    audio.Beat { bands: [std.f32.clamp(0.85 - b.to_f32() * 0.018 + std.f32.sin(b.to_f32() * 1.7) * 0.2, 0.0, 1.0) * (0.6 + hit * 0.4) for b in 0..audio.BANDS], level: 0.6, kick: hit * 0.7 }
+}
+
+priv fn play_beats(mut s: State, count: u64) {
+    s.wet.seen = true
+    for n in 0..count {
+        s.record.beat = sample_beat(n)
+        s.step_flow(0.016)
+    }
+}
+
+priv fn stage_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    demo_timed(mut s, dir)
+    s.core.drawer = .Now
+    s.core.play.pos_ms = 18_000
+    s.follow_song(mut ui.Cmds.new<Msg>())
+    play_beats(mut s, 126)
+}
+
+priv fn door_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    match name {
+        "signin" => s.core.account = .Out
+        "signing-in" => {
+            s.core.account = .Waiting
+            s.door = .Entering
+        }
+        "signout" => {
+            account_scene(mut s, dir)
+            s.leaving = true
+        }
+        "channels" => {
+            account_scene(mut s, dir)
+            s.core.channels = innertube.parse_channels(fixture(dir, "channels.json").view_of())
+            core.on(mut s.core, .OpenChannels)
+        }
+        "account-channels" => {
+            account_scene(mut s, dir)
+            s.core.channels = innertube.parse_channels(fixture(dir, "channels.json").view_of())
+        }
+        "compact-signin" => {
+            s.core.side_compact = true
+            s.core.account = .Out
+        }
+        "compact-account" => {
+            account_scene(mut s, dir)
+            s.core.side_compact = true
+        }
+        _ => {}
+    }
+}
+
+priv fn update_scene(mut s: State, name: str) {
+    s.core.account = .Out
+    s.fresh = "1.1.0"
+    s.restarting = name == "update-restart"
+    s.core.side_compact = name == "update-compact"
+    s.update = match name {
+        "update-current" => .Current
+        "update-fetching" => .Fetching(45)
+        "update-ready" | "update-restart" => .Ready
+        "update-failed" => .FetchFailed
+        _ => .Offered
+    }
+}
+
+priv fn drawer_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    match name {
+        "stage" => stage_scene(mut s, dir)
+        "stage-queue" => {
+            stage_scene(mut s, dir)
+            s.stage_list = true
+        }
+        "spray" => play_beats(mut s, 126)
+        "queue" => s.core.drawer = .Queue
+        "liked" => s.core.page = .Liked
+        "likes" => likes_scene(mut s, dir)
+        "account" => account_scene(mut s, dir)
+        "compact" => s.core.side_compact = true
+        _ => if name.starts_with("update") { update_scene(mut s, name) } else { door_scene(mut s, name, dir) }
+    }
+}
+
+priv fn pour_shot(mut s: State, age: f32, left: f32) {
+    s.flow.spot = "rack/2/${s.shelf_thing(2, 1).key}"
+    s.flow.age = age
+    s.flow.left = left
+    s.flow.time = age
+    if left < 0.0 { s.core.play.status = .Loading }
+}
+
+priv fn slide_shot(mut s: State, at: f32, surge: f32) {
+    s.flow.side_x = at
+    s.flow.surge = surge
+    s.flow.time = 1.3
+}
+
+priv fn tile_shot(mut s: State, age: f32) {
+    s.flow.spot = "rack/0/${s.shelf_thing(0, 1).key}"
+    s.flow.age = age
+    s.flow.time = age
+}
+
+priv fn racks_shot(mut s: State) {
+    s.off = s.main_most()
+    s.turn("1", 1.0)
+    s.flow.gap = -0.4
+    s.turn("2", 5.0)
+    s.flow.gap = -2.3
+}
+
+priv fn racks_scene(mut s: State, name: str) -> bool {
+    if name != "racks" { return false }
+    racks_shot(mut s)
+    true
+}
+
+priv fn hero_shot(mut s: State) {
+    s.core.page = .Playlist { idx: 0 }
+    s.flow.spot = "hero"
+    s.flow.age = 0.35
+    s.flow.time = 0.35
+}
+
+priv fn flow_scene(mut s: State, name: str) -> bool {
+    match name {
+        "pour1" => pour_shot(mut s, 0.16, -1.0)
+        "pour2" => pour_shot(mut s, 0.36, -1.0)
+        "pour3" => pour_shot(mut s, 1.2, -1.0)
+        "pour4" => pour_shot(mut s, 1.6, 0.36)
+        _ => return slide_scene(mut s, name)
+    }
+    true
+}
+
+priv fn slide_scene(mut s: State, name: str) -> bool {
+    match name {
+        "hero" => hero_shot(mut s)
+        "tile" => tile_shot(mut s, 0.4)
+        "slide" => slide_shot(mut s, 180.0, 1.0)
+        "wide" => slide_shot(mut s, 350.0, 0.5)
+        _ => return racks_scene(mut s, name)
+    }
+    true
+}
+
+priv fn saves_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    let songs: Vec<Saved> = [Saved { id: t.id.clone(), title: t.title.clone(), by: t.artist.clone(), art: t.cover_url.clone(), ms: t.duration_ms, size: 4_300_000, got: 4_300_000, step: .Done } for t in s.core.lib.tracks.slice(0, 9)]
+    if name.starts_with("saves-tube") {
+        tube_scene(mut s, "tube", dir)
+        let films = [Saved { side: .Videos, id: x.id.clone(), title: x.title.clone(), by: x.by.clone(), art: x.still(), ms: core.parse_duration_ms(x.length), size: 84_000_000, got: 84_000_000, wide: 1920, high: 1080, step: .Done } for x in playable(s.tube.here.items)]
+        s.tube.here = Shown { spot: Spot { kind: .Saved }, asked: true }
+        songs = films
+    }
+    let last = songs.len() - 1
+    songs[last].step = .Loading
+    songs[last].got = songs[last].size * 43 / 100
+    songs[last - 1].step = .Failed
+    songs[last - 1].trouble = "The connection was lost"
+    let _ = s.saves.add(songs.slice(3, songs.len()))
+    let _ = s.saves.add_pack(Pack { side: songs[0].side, id: "p1", title: "Night drive" }, songs.slice(0, 4))
+    let _ = s.saves.add_pack(Pack { side: songs[0].side, id: "p2", title: "Slow mornings" }, songs.slice(2, 5))
+    s.saves.open = [save_key(songs[0].side, "p1")]
+    s.core.page = .Saved
+}
+
+fn scene(name: str, wide: f32, dir: str) -> State needs { std.sys.Fs } {
+    let s = demo_state(dir)
+    s.w = wide
+    s.wet = Wet { seen: true, ms: 9_400 }
+    demo_playing(mut s, dir)
+    if flow_scene(mut s, name) { return s }
+    if name.starts_with("tube-guide") { tube_guide_scene(mut s, name, dir); return s }
+    if name.starts_with("player") { tube_scene(mut s, name, dir); return s }
+    if name.starts_with("reels") { reels_scene(mut s, name, dir); return s }
+    if name.starts_with("tube-sift") || name == "tube-hints" { ask_scene(mut s, name, dir); return s }
+    if name.starts_with("saves") { saves_scene(mut s, name, dir); return s }
+    if name == "tube-list" { list_scene(mut s, dir); return s }
+    match name {
+        "tube" | "tube-found" | "tube-channel" | "tube-watch" => tube_scene(mut s, name, dir)
+        "tube-small" | "tube-narrow" | "tube-watch-narrow" | "tube-watch-pour" => tube_look_scene(mut s, name, dir)
+        "narrow" => {}
+        "cross1" | "cross2" | "cross3" | "cross-back" | "cross-watch" => cross_scene(mut s, name, dir)
+        "tube-mini" | "tube-mini-wait" | "tube-pip" | "pip" | "pip-over" | "pip-paused" | "pip-tall" => corner_scene(mut s, name, dir)
+        "tube-over" | "tube-found-over" | "tube-watch-over" => over_scene(mut s, name.replace("-over", ""), dir)
+        "tube-peek" | "tube-found-peek" | "tube-watch-peek" => peek_scene(mut s, name.replace("-peek", ""), dir)
+        "aside" | "tube-aside" | "tube-aside-mini" => aside_scene(mut s, name, dir)
+        "search" => search_scene(mut s)
+        "lyrics" => lyrics_scene(mut s, dir)
+        "sung" => sung_scene(mut s, dir)
+        "palette" => palette_scene(mut s)
+        _ => drawer_scene(mut s, name, dir)
+    }
+    s
+}
+
+priv fn shoot_float(mut look: Covers, s: State, dir: str, fonts: str, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let sh = ui.Window.open(s.floating.w, s.floating.h, "BloodyTube", .Dark, .Headless { scale: .Retina2x })
+    defer sh.close()
+    set_type(mut sh, fonts)
+    look.empty()
+    let _ = look.rescale(2.0)
+    sample_film(mut sh, s, dir)
+    let done = shoot(mut sh, mut look, s, .Float, dir, path)
+    look.empty()
+    let _ = look.rescale(1.0)
+    done
+}
+
+priv fn shoot_at(wide: f32, out: str, names: Vec<str>, fixtures: str, fonts: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let sh = ui.Window.open(wide, 820.0, "BloodyTube", .Dark, .Headless { scale: .Scale1x })
+    defer sh.close()
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("no GPU to draw on")
+        return 2
+    }
+    set_type(mut sh, fonts)
+    let look = Covers.new(1.0)
+    defer look.close()
+    for name in names {
+        let s = scene(name.split("@")[0], wide, fixtures)
+        s.wet.ms = 41_300
+        sample_film(mut sh, s, fixtures)
+        let path = "$out/$name.png"
+        let done = if name.starts_with("pip") { shoot_float(mut look, s, fixtures, fonts, path) } else { shoot(mut sh, mut look, s, .Main, fixtures, path) }
+        if !done {
+            std.sys.Stdio.eprintln("no picture: $out/$name.png")
+            return 1
+        }
+        std.sys.Stdio.eprintln("$out/$name.png")
+    }
+    0
+}
+
+priv fn shot_width(name: str) -> f32 {
+    if name.ends_with("@900") { return 900.0 }
+    if name.ends_with("@560") || name.ends_with("narrow") { 560.0 } else { 1280.0 }
+}
+
+pub fn run_shots(out: str, names: Vec<str>, fixtures: str, fonts: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(out) ?? {}
+    for wide in [1280.0f32, 900.0, 560.0] {
+        let mine = [name.clone() for name in names if shot_width(name) == wide]
+        let status = if mine.is_empty() { 0u8 } else { shoot_at(wide, out, mine, fixtures, fonts) }
+        if status != 0 { return status }
+    }
+    0
+}

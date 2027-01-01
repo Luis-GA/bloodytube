@@ -1,0 +1,193 @@
+namespace gui
+
+fn State.done(s: State) -> f32 {
+    if s.held is .Some(at) { at } else { s.part_of(s.core.play.pos_ms) }
+}
+
+priv fn draw_vein_line(mut v: ui.View<Msg>, x: f32, thick: f32) {
+    v.col("line", ui.Box { h: .Fill, justify: .Center }) { v =>
+        v.decorative()
+        v.row("l", fill_v(thick)) { v =>
+            v.rect("on", ui.Box { w: px(x), h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(0x5e0716), to: ink(BRIGHT) }) }) })
+            v.rect("off", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(white(0.10)) }) })
+        }
+    }
+}
+
+fn vein_drag(e: ui.DragEvent) -> Option<Msg> {
+    match e.kind {
+        .Cancel => .Some(.LetGo)
+        .End => .Some(.Drop(e.ratio_x()))
+        _ => .Some(.Slide(e.ratio_x()))
+    }
+}
+
+priv fn draw_vein(mut v: ui.View<Msg>, s: State) {
+    let over = hot(mut v, "vein") || s.held is .Some(_)
+    let (x, skip) = (s.done() * s.w, s.prefs.skip_seconds.to_i64())
+    v.stack("vein", ui.Box { w: px(s.w), h: px(16.0) }) { v =>
+        unseen(mut v, "b", "Place in the song", bare(), .Nothing)
+        v.describe(0, core.format_clock(s.core.play.pos_ms))
+        v.on_drag { e => vein_drag(e) }
+        v.on_key(.Left, ui.Mods {}, .Core(.SeekBy(0 - skip)))
+        v.on_key(.Right, ui.Mods {}, .Core(.SeekBy(skip)))
+        draw_vein_line(mut v, x, if over { 6.0 } else { 3.0 })
+        if s.core.play.track is .None { return }
+        let r: f32 = if over { 14.0 } else { 9.0 }
+        v.row("head", ui.Box { h: .Fill, align: .Center, pad: pad(std.f32.clamp(x - r * 0.5, 0.0, s.w - r), 0.0, 0.0, 0.0) }) { v =>
+            v.decorative()
+            let st = ui.Style { corners: .Circle, bg: .Some(ink(if over { 0xffffff } else { BRIGHT })), shadow_blur: 12.0, shadow_alpha: 0.7 }
+            v.rect("k", ui.Box { w: px(r), h: px(r), style: v.style(st) })
+        }
+    }
+}
+
+priv fn draw_glow(mut v: ui.View<Msg>, s: State) {
+    if s.core.play.track is .None { return }
+    let r: f32 = 22.0
+    let x = std.f32.clamp(s.done() * s.w - r * 0.5, 0.0, s.w - r)
+    v.row("glow", ui.Box { h: px(16.0), align: .Center, pad: pad(x, 0.0, 0.0, 0.0) }) { v =>
+        v.decorative()
+        v.rect("g", ui.Box { w: px(r), h: px(r), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink_a(BRIGHT, 0.09)), shadow_blur: 18.0, shadow_alpha: 0.35 }) })
+    }
+}
+
+priv fn State.bar_sides(s: State) -> (f32, f32) {
+    if s.slim() { return (std.f32.max(s.w - 302.0, 120.0), 142.0) }
+    let side = (s.w - if s.w < 1200.0 { 250.0 } else { 330.0 }) * 0.5
+    (side, side)
+}
+
+fn draw_bar(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let (left, side) = s.bar_sides()
+    v.stack("bar", ui.Box { h: px(BAR_H + 6.0) }) { v =>
+        v.col("back", ui.Box { h: .Fill, pad: pad(0.0, 8.0, 0.0, 0.0) }) { v =>
+            v.rect("b", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BAR)) }) })
+        }
+        draw_spray(mut v, s, BAR_H + 6.0)
+        v.row("parts", ui.Box { h: .Fill, align: .Center, pad: pad(0.0, 12.0, 0.0, 0.0) }) { v =>
+            draw_playing(mut v, look, s, left)
+            v.row("mid", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => draw_transport(mut v, look, s) }
+            draw_more(mut v, look, s, side)
+        }
+        draw_glow(mut v, s)
+        draw_vein(mut v, s)
+    }
+}
+
+priv fn draw_bar_cover(mut v: ui.View<Msg>, look: Covers, s: State, t: core.Track) {
+    let over = hot(mut v, "photo")
+    v.stack("photo", ui.Box { w: px(56.0), h: px(56.0) }) { v =>
+        cover(mut v, look, "c", t.cover_url, t.album, 56.0, 6.0)
+        unseen(mut v, "b", if s.staged() { "Close the big view" } else { "Open the big view" }, ui.Style { radius: 6.0, ..bare() }, .Stage)
+        if !over { return }
+        v.rect("dim", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 6.0, bg: .Some(ink_a(0x000000, 0.5)) }) })
+        v.decorative()
+        sign(mut v, look, "i", if s.staged() { "down" } else { "up" }, 56.0, 26.0, 0xffffff)
+        v.decorative()
+    }
+}
+
+priv fn draw_playing(mut v: ui.View<Msg>, look: Covers, s: State, side: f32) {
+    v.row("now", ui.Box { w: px(side), gap: 14.0, align: .Center, pad: pad(16.0, 0.0, 12.0, 0.0) }) { v =>
+        let .Some(t) = s.core.current_track() else {
+            line(mut v, "none", "Nothing plays yet", .Fill, type_of(14.5, REGULAR, FAINT))
+            return
+        }
+        let bad = s.core.play.status == .Failed
+        let under = if bad { s.core.play.trouble.clone() } else { t.artist.clone() }
+        let most = std.f32.max(side - 194.0, 60.0)
+        let title = type_of(16.0, MEDIUM, TEXT)
+        let note = type_of(14.0, REGULAR, if bad { BRIGHT } else { DIM })
+        let need = std.f32.max(wide(mut v, t.title, title), wide(mut v, under, note))
+        draw_bar_cover(mut v, look, s, t)
+        v.col("w", ui.Box { w: px(std.f32.min(need, most)), gap: 1.0 }) { v =>
+            line(mut v, "t", t.title, .Fill, title)
+            line(mut v, "b", under, .Fill, note)
+        }
+        heart(mut v, look, "like", s.liked_now(), 36.0, 23.0, .Core(.ToggleLikeNow))
+        if s.core.play.track is .Some(idx) && !s.slim() { draw_save_mark(mut v, look, "save", s.save_mark(.Songs, t.id, .Save(.Song(idx))), 36.0, 22.0) }
+    }
+}
+
+priv fn draw_big_play(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let live = s.core.play.status == .Playing
+    let st = ui.Style { corners: .Circle, bg: .Some(ink(TEXT)), hover_bg: .Some(ink(0xffffff)), pressed_bg: .Some(ink(0xd8cfd0)) }
+    v.stack("play", ui.Box { w: px(42.0), h: px(42.0), style: v.style(st) }) { v =>
+        unseen(mut v, "b", if live { "Pause" } else { "Play" }, ui.Style { corners: .Circle, ..bare() }, .Core(.TogglePlay))
+        if s.core.play.status == .Loading { return spinner(mut v, "wait", 42.0, BACK) }
+        sign(mut v, look, "i", if live { "pause" } else { "play" }, 42.0, 20.0, BACK)
+    }
+}
+
+priv fn draw_transport(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let mode = s.core.queue.repeat
+    v.row("transport", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { v =>
+        if !s.slim() { switch(mut v, look, "mix", "shuffle", "Shuffle", s.core.queue.shuffle, .Core(.ToggleShuffle)) }
+        icon(mut v, look, "back", "prev", "Previous", Glyph { box: 40.0, size: 24.0, rgb: TEXT }, .Core(.Prev))
+        draw_big_play(mut v, look, s)
+        icon(mut v, look, "next", "next", "Next", Glyph { box: 40.0, size: 24.0, rgb: TEXT }, .Core(.Next))
+        if s.slim() { return }
+        switch(mut v, look, "again", if mode == .One { "repeat-one" } else { "repeat" }, "Repeat", mode != .Off, .Core(.CycleRepeat))
+    }
+}
+
+fn State.clock(s: State) -> str {
+    if s.core.on_air() { return s.air_clock() }
+    let dur = s.core.play.dur_ms
+    let at = if s.held is .Some(x) { s.ms_at(x) } else { s.core.play.pos_ms }
+    "${long_clock(at)} / ${long_clock(dur)}"
+}
+
+fn loud_sign(s: State) -> str {
+    if s.core.play.muted || s.core.play.volume == 0 { return "mute" }
+    if s.core.play.volume < 50 { "quiet" } else { "loud" }
+}
+
+fn State.words_press(s: State) -> Msg { if s.stage_wide() { .StageList(false) } else { .Core(.ToggleDrawer(.Lyrics)) } }
+
+fn State.list_press(s: State) -> Msg { if s.stage_wide() { .StageList(true) } else { .Core(.ToggleDrawer(.Queue)) } }
+
+priv fn draw_more(mut v: ui.View<Msg>, look: Covers, s: State, side: f32) {
+    v.row("more", ui.Box { w: px(side), gap: 2.0, align: .Center, justify: .End, pad: pad(0.0, 0.0, 18.0, 0.0) }) { v =>
+        draw_time(mut v, s)
+        switch(mut v, look, "words", "lyrics", "Lyrics", s.shows_words(), s.words_press())
+        switch(mut v, look, "line", "queue", "Queue", s.shows_list(), s.list_press())
+        if !s.slim() { draw_loudness(mut v, look, s) }
+    }
+}
+
+priv fn draw_time(mut v: ui.View<Msg>, s: State) {
+    if s.core.play.track is .None || s.w < 940.0 { return }
+    let wide: f32 = if s.core.play.dur_ms >= HOUR_MS { 138.0 } else if s.w < 1200.0 { 92.0 } else { 116.0 }
+    v.text_box("time", s.clock(), px(wide), px(21.0), v.style(digits(14.0, FAINT, .Right)))
+    v.spacer("sp", px(8.0), px(1.0))
+}
+
+priv fn draw_loudness(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.spacer("s2", px(6.0), px(1.0))
+    icon(mut v, look, "mute", loud_sign(s), "Mute", Glyph { box: 32.0, size: 21.0 }, .Core(.ToggleMute))
+    draw_volume(mut v, if s.core.play.muted { 0.0 } else { s.core.play.volume.to_f32() / 100.0 }, if s.w < 1200.0 { 60.0 } else { 92.0 })
+}
+
+priv fn volume_msg(x: f32) -> Msg { .Core(.SetVolume(std.f32.round(std.f32.clamp(x, 0.0, 1.0) * 100.0).to_u8())) }
+
+fn draw_volume(mut v: ui.View<Msg>, at: f32, w: f32) {
+    let over = hot(mut v, "volume")
+    let x = at * w
+    v.stack("volume", ui.Box { w: px(w), h: px(20.0) }) { v =>
+        unseen(mut v, "b", "Volume", bare(), .Nothing)
+        v.describe_u64(0, (at * 100.0).to_u64())
+        v.on_drag { e => if e.kind is .Cancel { .None } else { .Some(volume_msg(e.ratio_x())) } }
+        v.row("t", ui.Box { h: .Fill, align: .Center }) { v =>
+            v.decorative()
+            v.rect("on", ui.Box { w: px(x), h: px(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(if over { BLOOD } else { TEXT })) }) })
+            v.rect("off", ui.Box { h: px(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(white(0.16)) }) })
+        }
+        v.row("h", ui.Box { h: .Fill, align: .Center, pad: pad(std.f32.clamp(x - 5.0, 0.0, w - 10.0), 0.0, 0.0, 0.0) }) { v =>
+            v.decorative()
+            v.rect("k", ui.Box { w: px(10.0), h: px(10.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink(TEXT)) }) })
+        }
+    }
+    v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.Core(.VolumeBy(if dy > 0.0 { -4 } else { 4 }))) } else { .Pass } }
+}

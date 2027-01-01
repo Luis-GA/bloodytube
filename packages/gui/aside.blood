@@ -1,0 +1,28 @@
+namespace gui
+
+priv const COLUMN_ROOM: f32 = 1000.0
+
+pub fn State.narrow(s: State) -> bool { s.w < COLUMN_ROOM }
+
+pub fn State.laid_out(s: State) -> bool { s.aside && s.narrow() && s.head_shown() && !s.staged() }
+
+pub fn State.settle_aside(mut s: State) { if !s.laid_out() { s.aside = false } }
+
+pub fn State.fold_by_name(mut s: State, was: bool) {
+    if !s.narrow() || s.core.side_compact == was { return }
+    s.core.side_compact = was
+    s.aside = true
+}
+
+priv fn is_leaving(m: Msg) -> bool {
+    m is .Go(_) | .Open(_) | .Home | .Back | .Ahead | .FocusAsk | .OpenPalette | .OpenChannels
+}
+
+priv fn is_tube_visit(m: Msg) -> bool { if m is .Tube(told) { told is .Visit(_) | .Open(_) | .Switch | .Show } else { false } }
+
+pub fn State.shut_aside(mut s: State, msg: Msg) -> bool {
+    if !s.aside || s.core.palette is .Some(_) { return false }
+    let escaping = msg is .Escape
+    if escaping || is_leaving(msg) || is_tube_visit(msg) { s.aside = false }
+    escaping
+}

@@ -1,0 +1,90 @@
+namespace gui
+
+pub const SLIDE: f32 = 24.0
+pub const SWITCH_TALL: f32 = 38.0
+pub const DRIP_MS: i64 = 42
+priv const PAGE_PULL: f32 = 430.0
+priv const PAGE_DRAG: f32 = 41.5
+priv const KNOB_PULL: f32 = 420.0
+priv const KNOB_DRAG: f32 = 29.0
+priv const SWITCH_WIDE: f32 = 780.0
+
+@derive(Copy)
+pub struct Lag { pub x: f32 = 0.0, pub v: f32 = 0.0 }
+
+@derive(Copy)
+pub struct Cross { pub page: Lag = Lag {}, pub knob: Lag = Lag {} }
+
+@derive(Copy)
+pub struct Wet { pub ticking: bool = false, pub ms: u64 = 0, pub seen: bool = true }
+
+priv fn Lag.step(mut a: Lag, dt: f32, pull: f32, drag: f32) {
+    a.v -= (a.x * pull + a.v * drag) * dt
+    a.x += a.v * dt
+    if a.x.abs() < 0.002 && a.v.abs() < 0.05 { a = Lag {} }
+}
+
+priv fn Lag.rests(a: Lag) -> bool { a.x == 0.0 && a.v == 0.0 }
+
+pub fn Cross.moving(c: Cross) -> bool { !c.page.rests() || !c.knob.rests() }
+
+pub fn Cross.step(mut c: Cross, dt: f32) {
+    for _ in 0u64..4 {
+        c.page.step(dt * 0.25, PAGE_PULL, PAGE_DRAG)
+        c.knob.step(dt * 0.25, KNOB_PULL, KNOB_DRAG)
+    }
+}
+
+pub fn State.begin_cross(mut s: State) {
+    if s.calm { return }
+    let by: f32 = if s.tube.on { -1.0 } else { 1.0 }
+    s.flow.cross.page.x += by
+    s.flow.cross.knob.x += by
+}
+
+pub fn State.side_at(s: State) -> f32 { std.f32.clamp(flag(s.tube.on).to_f32() + s.flow.cross.page.x, 0.0, 1.0) }
+
+pub fn State.knob_at(s: State) -> f32 { std.f32.clamp(flag(s.tube.on).to_f32() + s.flow.cross.knob.x, -0.04, 1.04) }
+
+pub fn State.music_shown(s: State) -> f32 { std.f32.max(1.0 - s.side_at() * 2.0, 0.0) }
+
+pub fn State.tube_shown(s: State) -> f32 { std.f32.max(s.side_at() * 2.0 - 1.0, 0.0) }
+
+pub fn State.crossed(s: State) -> f32 { 1.0 - std.f32.clamp(s.flow.cross.page.x.abs(), 0.0, 1.0) }
+
+pub fn between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn State.column_w(s: State) -> f32 { between(s.side_w(), s.guide_w(), s.side_at()) }
+
+pub fn State.column_open(s: State) -> f32 { between(s.side_docked(), flag(!s.guide_folded()).to_f32(), s.side_at()) }
+
+pub fn State.tight(s: State) -> bool { s.w < SWITCH_WIDE }
+
+pub fn State.head_shown(s: State) -> bool { !(s.tube.on && s.film.broad) }
+
+pub fn State.drips(s: State) -> bool {
+    s.prefs.blood_effects && !s.prefs.low_memory && !s.calm && s.wet.seen && s.head_shown() && !s.staged()
+}
+
+pub fn State.keep_dripping(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.wet.ticking || !s.drips() { return }
+    s.wet.ticking = true
+    cmds.after(std.time.millis(DRIP_MS), .Drip)
+}
+
+pub fn State.drip(mut s: State) {
+    s.wet.ticking = false
+    s.wet.ms = s.now_ns / 1_000_000
+}
+
+pub fn State.pour(mut s: State, spot: str) { if !s.calm { s.flow.pour(spot) } }
+
+pub fn State.fold(mut s: State) {
+    if s.narrow() { s.aside = !s.aside; return }
+    if s.tube.on && s.tube.here.spot.kind == .Watch { s.tube.here.guide = !s.tube.here.guide; return }
+    tell_core(mut s, .ToggleSidebar)
+}
+
+pub fn State.go_home(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    on(mut s, if s.tube.on { .Tube(.Visit(Spot {})) } else { .Go(.Home) }, mut cmds)
+}

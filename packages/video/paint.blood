@@ -1,0 +1,85 @@
+namespace video
+
+@inline(always)
+priv fn byte_of(x: i32) -> u8 { std.num.clamp(x >> 13, 0, 255).to_u8() }
+
+@inline(always)
+@overflow(wrap)
+priv fn paint_pixel(mut out: [u8], at: u64, y: u8, cb: i32, cr: i32) {
+    let light = (y.to_i32() - 16) * 9539 + 4096
+    out[at] = byte_of(light + 17305 * cb)
+    out[at + 1] = byte_of(light - 1747 * cb - 4366 * cr)
+    out[at + 2] = byte_of(light + 14688 * cr)
+    out[at + 3] = 255
+}
+
+@overflow(wrap)
+fn paint_slowly(mut out: [u8], y: [u8], cb: [u8], cr: [u8], from: u64) {
+    for i in from..y.len() { paint_pixel(mut out, i * 4, y[i], cb[i / 2].to_i32() - 128, cr[i / 2].to_i32() - 128) }
+}
+
+@inline(always)
+priv fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+@inline(always)
+@overflow(wrap)
+priv fn halves(v: simd<u8, 32>) -> (simd<i16, 16>, simd<i16, 16>) {
+    let x = v.to_array()
+    let (even, odd): ([i16; 16], [i16; 16]) = ([0; 16], [0; 16])
+    for i in 0..16 {
+        even[i] = x[2 * i].to_i16()
+        odd[i] = x[2 * i + 1].to_i16()
+    }
+    (std.simd.i16x16.from_array(even), std.simd.i16x16.from_array(odd))
+}
+
+@inline(always)
+priv fn settle(v: simd<i16, 16>) -> simd<i16, 16> { (v >> all(6)).max(all(0)).min(all(255)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn inks(y: simd<i16, 16>, u: simd<i16, 16>, v: simd<i16, 16>) -> ([i16; 16], [i16; 16]) {
+    let l = y - all(16)
+    let light = l * all(74) + (l >> all(1)) + all(32)
+    let blue = settle(light.sat_add(u * all(135)))
+    let green = settle(light - u * all(14) - v * all(34))
+    let red = settle(light.sat_add(v * all(115)))
+    ((blue | (green << all(8))).to_array(), (red | all(-256)).to_array())
+}
+
+@overflow(wrap)
+priv fn paint_32(mut out: [u8], at: u64, y: simd<u8, 32>, u: simd<i16, 16>, v: simd<i16, 16>) {
+    let (even, odd) = halves(y)
+    let (a, b) = inks(even, u, v)
+    let (c, d) = inks(odd, u, v)
+    let line: [i16; 64] = [0; 64]
+    for i in 0..16 {
+        line[4 * i] = a[i]
+        line[4 * i + 1] = b[i]
+        line[4 * i + 2] = c[i]
+        line[4 * i + 3] = d[i]
+    }
+    for k in 0u64..4 { std.simd.i16x16.load_slice(line, k * 16).store(mut out, at + k * 32) }
+}
+
+@overflow(wrap)
+fn paint_row(mut out: [u8], y: [u8], cb: [u8], cr: [u8]) {
+    let at: u64 = 0
+    while at + 32 <= y.len() {
+        let u = std.simd.i16x16.widen_u8(std.simd.u8x16.load(cb, at / 2)) - all(128)
+        let v = std.simd.i16x16.widen_u8(std.simd.u8x16.load(cr, at / 2)) - all(128)
+        paint_32(mut out, at * 4, std.simd.u8x32.load(y, at), u, v)
+        at += 32
+    }
+    paint_slowly(mut out, y, cb, cr, at)
+}
+
+pub fn paint(mut out: Vec<u8>, planes: [u8], w: u64, h: u64) {
+    let half = (w + 1) / 2
+    let blue = w * h
+    let red = blue + half * ((h + 1) / 2)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), w * 4) { y, mut line =>
+        let c = y / 2 * half
+        paint_row(mut line, planes[y * w..(y + 1) * w], planes[blue + c..blue + c + half], planes[red + c..red + c + half])
+    }
+}

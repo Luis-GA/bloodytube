@@ -1,0 +1,128 @@
+namespace gui
+
+fn draw_save_mark(mut v: ui.View<Msg>, look: Covers, key: str, m: SaveMark, box: f32, size: f32) {
+    icon(mut v, look, key, m.sign, m.label, Glyph { box, size, rgb: if m.on { BLOOD } else { DIM } }, m.msg.clone())
+}
+
+fn draw_pack_choice(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let m = s.pack_mark()
+    draw_big_choice(mut v, look, "save", m.sign, m.label, false, m.msg.clone())
+}
+
+priv fn draw_saves_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let side = s.save_side()
+    let all = s.saves.on_side(side)
+    let words = if all.is_empty() { "Songs and videos you download play without the internet" } else { saves_facts(all, side) }
+    v.col("top", ui.Box { h: .Fill, gap: 0.0, justify: .End }) { v =>
+        line(mut v, "t", "Downloads", .Fill, type_of(30.0, BOLD, PALE))
+        v.describe_heading()
+        line(mut v, "f", words, .Fill, type_of(15.0, REGULAR, GREY))
+        v.row("do", ui.Box { h: px(62.0), gap: 10.0, align: .Center }) { v =>
+            if all.is_empty() { return }
+            draw_big_choice(mut v, look, "all", "play", "Play all", true, .Save(.Play { pack: "", at: "", mixed: false }))
+            draw_big_choice(mut v, look, "mix", "shuffle", "Shuffle", false, .Save(.Play { pack: "", at: "", mixed: true }))
+        }
+    }
+}
+
+priv fn draw_removal(mut v: ui.View<Msg>, look: Covers, s: State, key: str, whole: bool) {
+    let msg = Msg.Save(if whole { .DropPack(key.clone()) } else { .Drop(key.clone()) })
+    if s.saves.doubt == key { return draw_chip(mut v, "sure", "Remove?", true, 32.0, msg) }
+    icon(mut v, look, "drop", "bin", if whole { "Remove this list from this computer" } else { "Remove from this computer" }, Glyph { box: 36.0, size: 20.0 }, msg)
+}
+
+priv fn draw_pack_row(mut v: ui.View<Msg>, look: Covers, s: State, k: u64, p: Pack) {
+    let list = s.saves.members(p)
+    let key = p.key()
+    let open = s.saves.open.contains(key)
+    let face = if list.is_empty() { "" } else { s.saves.face(list[0]) }
+    v.row_at("pack", k, ui.Box { h: px(PACK_ROW), pad: ui.Insets.xy(0.0, 2.0) }) { v =>
+        v.row("in", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(choice(false)) }) { v =>
+            v.on_click(.Save(.Fold(key.clone())))
+            v.describe(0, p.title)
+            sign(mut v, look, "o", if open { "up" } else { "down" }, 20.0, 15.0, DIM)
+            cover(mut v, look, "c", face, p.title, 56.0, 7.0)
+            v.col("w", ui.Box { gap: 2.0 }) { v =>
+                line(mut v, "t", p.title, .Fill, type_of(17.0, HALF, TEXT))
+                line(mut v, "f", saves_facts(list, p.side), .Fill, type_of(14.0, REGULAR, DIM))
+            }
+            icon(mut v, look, "play", "play", "Play all", Glyph { box: 36.0, size: 18.0, rgb: TEXT }, .Save(.Play { pack: key.clone(), at: "", mixed: false }))
+            icon(mut v, look, "mix", "shuffle", "Shuffle", Glyph { box: 36.0, size: 20.0 }, .Save(.Play { pack: key.clone(), at: "", mixed: true }))
+            draw_removal(mut v, look, s, key, true)
+        }
+    }
+}
+
+priv fn draw_saved_face(mut v: ui.View<Msg>, look: Covers, s: State, x: Saved) {
+    let face = s.saves.face(x)
+    if x.side == .Songs { cover(mut v, look, "c", face, x.title, 44.0, 5.0) } else { draw_still(mut v, look, "s", x.as_video(face), 110.0, 62.0, .Strip) }
+}
+
+priv fn draw_got(mut v: ui.View<Msg>, x: Saved) {
+    v.stack("got", ui.Box { w: px(180.0), h: px(4.0), style: v.style(ui.Style { radius: 2.0, clip_children: true, bg: .Some(white(0.2)) }) }) { v =>
+        v.rect("g", ui.Box { w: px(1.8 * x.percent().to_f32()), h: px(4.0), style: v.style(ui.Style { bg: .Some(ink(BLOOD)) }) })
+    }
+}
+
+priv fn draw_saved_words(mut v: ui.View<Msg>, x: Saved, lit: bool) {
+    v.col("w", ui.Box { gap: 1.0 }) { v =>
+        line(mut v, "t", x.title, .Fill, type_of(15.5, MEDIUM, if lit { BRIGHT } else { TEXT }))
+        let note = if x.by.is_empty() { x.note() } else { "${x.by}  •  ${x.note()}" }
+        line(mut v, "n", note, .Fill, type_of(13.5, REGULAR, if x.step == .Failed { BRIGHT } else { DIM }))
+        if x.step == .Loading { draw_got(mut v, x) }
+    }
+}
+
+priv fn draw_saved_end(mut v: ui.View<Msg>, x: Saved) {
+    if x.step == .Failed { draw_chip(mut v, "again", "Try again", false, 32.0, .Save(.Again(x.key()))) }
+    if x.ms > 0 && x.side == .Songs { v.text_box("l", core.format_clock(x.ms), px(56.0), px(20.0), v.style(digits(14.0, FAINT, .Right))) }
+}
+
+priv fn draw_saved_row(mut v: ui.View<Msg>, look: Covers, s: State, k: u64, x: Saved, pack: str) {
+    let h = if x.side == .Songs { SONG_ROW } else { FILM_ROW }
+    let inset: f32 = if pack.is_empty() { 0.0 } else { 34.0 }
+    v.row_at("item", k, ui.Box { h: px(h), pad: pad(inset, 1.0, 0.0, 1.0) }) { v =>
+        v.row("in", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(choice(false)) }) { v =>
+            if x.step == .Done { v.on_click(.Save(.Play { pack: pack.clone(), at: x.id.clone(), mixed: false })) }
+            v.describe(0, x.title)
+            draw_saved_face(mut v, look, s, x)
+            draw_saved_words(mut v, x, s.core.now_id() == x.id)
+            draw_saved_end(mut v, x)
+            draw_removal(mut v, look, s, x.key(), false)
+        }
+    }
+}
+
+priv fn draw_save_row(mut v: ui.View<Msg>, look: Covers, s: State, k: u64, r: SaveRow, h: f32) {
+    match r {
+        .Pack(i) => draw_pack_row(mut v, look, s, k, s.saves.packs[i])
+        .Title(name) => v.row_at("title", k, ui.Box { h: px(h), align: .End, pad: pad(10.0, 0.0, 0.0, 8.0) }) { v => line(mut v, "t", name, .Fill, type_of(17.0, HALF, TEXT)) }
+        .Item { key, pack } => if s.saves.find(key) is .Some(x) { draw_saved_row(mut v, look, s, k, x, pack) } else { v.spacer("none$k", .Fill, px(h)) }
+    }
+}
+
+priv fn draw_saves_end(mut v: ui.View<Msg>, look: Covers, h: f32, bare: bool) {
+    v.col("end", ui.Box { h: px(h), gap: 14.0, align: .Center, justify: .Center }) { v =>
+        if !bare { return }
+        sign(mut v, look, "i", "save", 60.0, 48.0, 0x6a5f61)
+        word(mut v, "w", "Nothing downloaded yet", type_of(16.0, MEDIUM, GREY))
+    }
+}
+
+fn draw_saves(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let rows = s.save_rows()
+    let page = s.saves_page()
+    let (off, view, edge) = if s.tube.on { (s.tube.here.off, s.tube_h(), GAP) } else { (s.off, s.main_h(), MARGIN) }
+    let sp = page.span(off, view)
+    let at = ui.ListAt { first: sp.first, end: sp.end, anchor: sp.first, top: sp.top, sticky: .None, count: page.blocks() }
+    v.col("saves", ui.Box { h: .Fill, pad: ui.Insets.xy(edge, 0.0) }) { v =>
+        v.list("list", ui.Box { h: .Fill }, at) { v =>
+            for b in sp.first..sp.end {
+                if b == 0 { v.col("head", fill_v(page.hero)) { v => draw_saves_head(mut v, look, s) }; continue }
+                if b == 1 { v.spacer("none", .Fill, px(0.0)); continue }
+                if b - 2 < rows.len() { draw_save_row(mut v, look, s, b - 2, rows[b - 2], page.racks[b - 2]) } else { draw_saves_end(mut v, look, page.end, rows.is_empty()) }
+            }
+        }
+    }
+    rolls(mut v) { dy => .Scroll(dy) }
+}

@@ -1,0 +1,66 @@
+namespace gui
+
+@derive(std.Json, Eq)
+pub struct Keys {
+    pub search: str = "/"
+    pub next: str = "n"
+    pub previous: str = "p"
+    pub shuffle: str = "s"
+    pub repeat: str = "r"
+    pub mute: str = "m"
+    pub like: str = "f"
+    pub sidebar: str = "b"
+    pub big_view: str = "i"
+    pub lyrics: str = "l"
+    pub queue: str = "q"
+    pub video: str = "v"
+    pub wide_video: str = "w"
+    pub switch_side: str = "y"
+}
+
+@derive(std.Json, Eq)
+pub struct Prefs {
+    pub start_side: str = "youtube"
+    pub start_with_video: bool = false
+    pub tallest_video: u64 = 2160
+    pub download_height: u64 = 1080
+    pub use_video_chip: bool = true
+    pub low_memory: bool = false
+    pub blood_effects: bool = true
+    pub check_updates: bool = false
+    pub hover_previews: bool = true
+    pub skip_seconds: u32 = 5
+    pub window_width: u32 = 1280
+    pub window_height: u32 = 820
+    pub guide_rows: u32 = 7
+    pub mini_width: u32 = 360
+    pub pip_width: u32 = 400
+    pub keys: Keys = Keys {}
+}
+
+fn Prefs.tidy(p: Prefs) -> Prefs {
+    let out = p.clone()
+    out.start_side = if p.start_side == "music" { "music" } else { "youtube" }
+    out.tallest_video = std.num.clamp(p.tallest_video, 144, 2160)
+    out.download_height = std.num.clamp(p.download_height, 144, 2160)
+    out.skip_seconds = std.num.clamp(p.skip_seconds, 1, 600)
+    out.guide_rows = std.num.clamp(p.guide_rows, 1, 500)
+    out.window_width = std.num.clamp(p.window_width, 560, 8000)
+    out.window_height = std.num.clamp(p.window_height, 530, 8000)
+    out.mini_width = std.num.clamp(p.mini_width, 240, 800)
+    out.pip_width = std.num.clamp(p.pip_width, 240, 1600)
+    out
+}
+
+fn read_prefs(text: str) -> Option<Prefs> { if (try std.json.decode<Prefs>(text)).ok() is .Some(p) { .Some(p.tidy()) } else { .None } }
+
+pub fn load_prefs(mut s: State, dir: str) needs { std.sys.Fs } {
+    let path = "$dir/settings.json"
+    if !(std.sys.Fs.exists(path) ?? true) {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode_pretty(s.prefs)).view_of())
+        return
+    }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if read_prefs(text) is .Some(p) { s.prefs = p } else { s.core.toast = "settings.json could not be read. The usual settings are in use" }
+}

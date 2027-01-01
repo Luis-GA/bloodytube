@@ -1,0 +1,286 @@
+/// From coefficients to samples with vectors (8.6.2 and 8.7.2). At 8 bits sixteen rows, then sixteen columns, are done at once.
+///
+/// The 8-bit transforms use 16-bit numbers. Valid streams never leave them: clause 8.7.1 demands it of every step. Others give wrong samples and nothing
+/// worse, since everything wraps and no number becomes a place in memory.
+namespace vp9
+
+/// Even and odd lanes of 32 bits each: the exact results of products.
+@derive(Copy)
+priv struct High { e: simd<i32, 8>, o: simd<i32, 8> }
+
+/// The low halves of the lanes of `a` and the high ones of `b`.
+@inline(always)
+@overflow(wrap)
+priv fn blend(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    narrow((a & std.simd.i32x8.splat(0xFFFF)) | (b & std.simd.i32x8.splat(-65536)))
+}
+
+/// Two factors for each pair of numbers.
+@inline(always)
+@overflow(wrap)
+priv fn factors(c: i32, d: i32) -> simd<i16, 16> { narrow(std.simd.i32x8.splat((c & 0xFFFF) | (d << 16))) }
+
+/// Rounds to 14 bits less and puts the lanes together again.
+@inline(always)
+@overflow(wrap)
+priv fn settled(h: High) -> simd<i16, 16> {
+    let half = std.simd.i32x8.splat(8192)
+    blend((h.e + half) >> std.simd.i32x8.splat(14), (h.o + half) << std.simd.i32x8.splat(2))
+}
+
+/// a * c - b * s and a * s + b * c.
+@inline(always)
+@overflow(wrap)
+priv fn turned_high(a: simd<i16, 16>, b: simd<i16, 16>, c: i32, s: i32) -> (High, High) {
+    let (x, y, half) = (wide(a), wide(b), std.simd.i32x8.splat(16))
+    let (e, o) = (blend(x, y << half), blend((x >> half), y))
+    let (p, q) = (factors(c, 0 - s), factors(s, c))
+    (High { e: e.madd(p), o: o.madd(p) }, High { e: e.madd(q), o: o.madd(q) })
+}
+
+@inline(always)
+priv fn turned(a: simd<i16, 16>, b: simd<i16, 16>, c: i32, s: i32) -> (simd<i16, 16>, simd<i16, 16>) {
+    let (x, y) = turned_high(a, b, c, s)
+    (settled(x), settled(y))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crossed_high(a: High, b: High) -> (simd<i16, 16>, simd<i16, 16>) {
+    (settled(High { e: a.e + b.e, o: a.o + b.o }), settled(High { e: a.e - b.e, o: a.o - b.o }))
+}
+
+/// a * c.
+@inline(always)
+priv fn scaled(a: simd<i16, 16>, c: i32) -> simd<i16, 16> { settled(High { e: a.madd(factors(c, 0)), o: a.madd(factors(0, c)) }) }
+
+@inline(always)
+@overflow(wrap)
+priv fn minus(a: simd<i16, 16>) -> simd<i16, 16> { all(0) - a }
+
+/// Clause 8.7.1.6.
+@inline(always)
+@overflow(wrap)
+priv fn adst_4(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let half = std.simd.i32x8.splat(16)
+    let (a, b, c, d) = (wide(v[0]), wide(v[1]), wide(v[2]), wide(v[3]))
+    let (e, o) = (blend(a, c << half), blend(a >> half, c))
+    let (f, p) = (blend(b, d << half), blend(b >> half, d))
+    let out = v
+    let k = [(5283i32, 15212i32, 13377i32, 9929i32), (9929, -5283, 13377, -15212), (13377, -13377, 0, 13377), (15212, 9929, -13377, -5283)]
+    for i in 0..4 {
+        let (x, y) = (factors(k[i].0, k[i].1), factors(k[i].2, k[i].3))
+        out[i] = settled(High { e: e.madd(x) + f.madd(y), o: o.madd(x) + p.madd(y) })
+    }
+    out
+}
+
+// The one-dimensional transforms by number: which one, and how many of the numbers may be other than zero.
+priv const DCT_4: u64 = 0
+priv const DCT_8: u64 = 1
+priv const DCT_8_OF_4: u64 = 2
+priv const DCT_16: u64 = 3
+priv const DCT_16_OF_8: u64 = 4
+priv const DCT_16_OF_4: u64 = 5
+priv const DCT_32: u64 = 6
+priv const DCT_32_OF_16: u64 = 7
+priv const DCT_32_OF_8: u64 = 8
+priv const ADST_4: u64 = 9
+priv const ADST_8: u64 = 10
+priv const ADST_16: u64 = 11
+
+/// Which transform is the cheapest for `1 << n` numbers if the last one that is not zero has the place `last`.
+@inline
+priv fn choose_wave(n: u64, sine: bool, last: u64) -> u64 {
+    if sine { return [ADST_4, ADST_8, ADST_16][std.num.min(n, 4) - 2] }
+    match n {
+        2 => DCT_4,
+        3 => if last < 4 { DCT_8_OF_4 } else { DCT_8 },
+        4 => if last < 4 { DCT_16_OF_4 } else if last < 8 { DCT_16_OF_8 } else { DCT_16 },
+        _ => if last < 8 { DCT_32_OF_8 } else if last < 16 { DCT_32_OF_16 } else { DCT_32 },
+    }
+}
+
+/// Transforms sixteen rows of numbers. Number `k` of all of them are the sixteen entries from `at + 16 * k` on.
+@inline(never)
+priv fn wave(mut b: [i16], at: u64, which: u64) {
+    match which {
+        0 => wave_of(mut b, at, 4, 4, dct_4),
+        1 => wave_of(mut b, at, 8, 8, dct_8),
+        2 => wave_of(mut b, at, 8, 4, dct_8_of_4),
+        3 => wave_of(mut b, at, 16, 16, dct_16),
+        4 => wave_of(mut b, at, 16, 8, dct_16_of_8),
+        5 => wave_of(mut b, at, 16, 4, dct_16_of_4),
+        6 => wave_of(mut b, at, 32, 32, dct_32),
+        7 => wave_of(mut b, at, 32, 16, dct_32_of_16),
+        8 => wave_of(mut b, at, 32, 8, dct_32_of_8),
+        9 => wave_of(mut b, at, 4, 4, adst_4),
+        10 => wave_of(mut b, at, 8, 8, adst_8),
+        _ => wave_of(mut b, at, 16, 16, adst_16),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave_of(mut b: [i16], at: u64, n: u64, given: u64, f: [simd<i16, 16>; 32] -> [simd<i16, 16>; 32]) {
+    let v: [simd<i16, 16>; 32] = [all(0); 32]
+    for i in 0..given { v[i] = std.simd.i16x16.load_slice(b, at + i * 16) }
+    let out = f(v)
+    for i in 0..n { out[i].store_slice(mut b, at + i * 16) }
+}
+
+/// Turns 8 rows of `b` from `from` on, and 8 more behind them, into columns: the numbers `from + 16 * j` go to the row at `to`, and so on.
+@inline(always)
+@overflow(wrap)
+priv fn turn_half(b: [i16], from: u64, mut out: [i16], to: u64, both: bool) {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for j in 0..8 {
+        let t: [i16; 16] = [0; 16]
+        std.simd.i16x8.load_slice(b, from + j * 16).store_slice(mut t, 0)
+        if both { std.simd.i16x8.load_slice(b, from + (j + 8) * 16).store_slice(mut t, 8) }
+        v[j] = std.simd.i16x16.load_slice(t, 0)
+    }
+    let r = turn_words(v)
+    for i in 0..8 { r[i].store_slice(mut out, to + i * 16) }
+}
+
+/// The memory for one block: the numbers before and after they are turned. Number `j` of row `i` is entry
+/// `(i / 16) * 512 + j * 16 + i % 16`.
+pub struct Waves { a: [i16; 1024], b: [i16; 1024] }
+
+pub fn Waves.new() -> Waves { Waves { a: [0; 1024], b: [0; 1024] } }
+
+/// Adds a block of `1 << n` rows whose coefficients are `list` (see [[Leaf]]) to the samples at `to`. `kind` is the transform type.
+@overflow(wrap)
+pub fn Waves.add(mut w: Waves, list: [u32], n: u64, kind: u64, mut image: [u8], to: u64, stride: u64) {
+    let size = 1u64 << n
+    let mask = size - 1
+    if list.len() == 1 && list[0] & 1023 == 0 && kind == 0 {
+        let dc = scale_one(scale_one(list[0].to_i32() >> 10))
+        add_flat(mut image, to, stride, size, (dc + (1i32 << (shift_of(n) - 1))) >> shift_of(n))
+        return
+    }
+    let seen: u64 = 0
+    for x in list {
+        let at = (x & 1023).to_u64()
+        let (i, j) = (at >> n, at & mask)
+        seen |= at
+        w.a[(((i >> 4) << 9) + (j << 4) + (i & 15)) & 1023] = (x.to_i32() >> 10).to_i16()
+    }
+    // No number has a bit in its place that `seen` does not have.
+    let (last_i, last_j) = (seen >> n, seen & mask)
+    let across_all = choose_wave(n, kind & 2 != 0, last_j)
+    let down_all = choose_wave(n, kind & 1 != 0, last_i)
+    wave(mut w.a, 0, across_all)
+    if n < 4 {
+        turn_half(w.a, 0, mut w.b, 0, false)
+        clear(mut w.a, 0, size)
+        wave(mut w.b, 0, down_all)
+        for i in 0..size { add_short(mut image, to + i * stride, size, std.simd.i16x16.load_slice(w.b, i * 16), shift_of(n)) }
+        return
+    }
+    // Rows below the last one with coefficients are zero. The cosine transforms for few rows do not read them; the sine transform does.
+    let halves: u64 = if n == 5 { 2 } else { 1 }
+    for c in 0..halves {
+        turn_half(w.a, c * 256, mut w.b, c * 512, true)
+        if last_i >= 8 || kind & 1 != 0 { turn_half(w.a, c * 256 + 8, mut w.b, c * 512 + 128, true) }
+    }
+    clear(mut w.a, 0, size)
+    if last_i >= 16 {
+        wave(mut w.a, 512, across_all)
+        for c in 0..2 {
+            turn_half(w.a, 512 + c * 256, mut w.b, c * 512 + 256, true)
+            turn_half(w.a, 512 + c * 256 + 8, mut w.b, c * 512 + 384, true)
+        }
+        clear(mut w.a, 512, size)
+    }
+    for c in 0..halves {
+        wave(mut w.b, c * 512, down_all)
+        for i in 0..size { add_16(mut image, to + c * 16 + i * stride, std.simd.i16x16.load_slice(w.b, c * 512 + i * 16)) }
+    }
+}
+
+@inline(always)
+priv fn shift_of(n: u64) -> i32 { if n == 2 { 4 } else if n == 3 { 5 } else { 6 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn scale_one(x: i32) -> i32 { ((x * 11585 + 8192) >> 14).to_i16().to_i32() }
+
+/// Clears `n` groups of sixteen.
+@inline(always)
+@overflow(wrap)
+priv fn clear(mut b: [i16], at: u64, n: u64) { for i in 0..n { all(0).store_slice(mut b, at + i * 16) } }
+
+/// Adds sixteen numbers, rounded to 6 bits less.
+@inline(always)
+@overflow(wrap)
+priv fn add_16(mut image: [u8], at: u64, v: simd<i16, 16>) {
+    let r = v.sat_add(all(32)) >> all(6)
+    pack(clip_16(load_words(image, at) + r)).store(mut image, at)
+}
+
+/// Adds the first `n` numbers, 4 or 8.
+@inline(always)
+@overflow(wrap)
+priv fn add_short(mut image: [u8], at: u64, n: u64, v: simd<i16, 16>, shift: i32) {
+    let r = v.sat_add(all((1i32 << (shift - 1)).to_i16())) >> all(shift.to_i16())
+    let t: [u8; 16] = [0; 16]
+    if n == 8 {
+        std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, at))
+        pack(clip_16(load_words(t, 0) + r)).store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut image, at, std.bytes.load_u64_le(t, 0))
+    } else {
+        std.bytes.store_u32_le_slice(mut t, 0, std.bytes.load_u32_le(image, at))
+        pack(clip_16(load_words(t, 0) + r)).store(mut t, 0)
+        std.bytes.store_u32_le_slice(mut image, at, std.bytes.load_u32_le(t, 0))
+    }
+}
+
+/// Adds one number to a square.
+@inline
+@overflow(wrap)
+priv fn add_flat(mut image: [u8], to: u64, stride: u64, size: u64, v: i32) {
+    let more = std.num.clamp(v, 0, 255).to_u8()
+    let less = std.num.clamp(0 - v, 0, 255).to_u8()
+    if size >= 16 {
+        for i in 0..size {
+            let at = to + i * stride
+            if size == 32 {
+                std.simd.u8x32.load(image, at).sat_add(all_8(more)).sat_sub(all_8(less)).store(mut image, at)
+            } else {
+                std.simd.u8x16.load(image, at).sat_add(std.simd.u8x16.splat(more)).sat_sub(std.simd.u8x16.splat(less)).store(mut image, at)
+            }
+        }
+        return
+    }
+    for i in 0..size {
+        let at = to + i * stride
+        let t: [u8; 16] = [0; 16]
+        if size == 8 { std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, at)) } else { std.bytes.store_u32_le_slice(mut t, 0, std.bytes.load_u32_le(image, at)) }
+        std.simd.u8x16.load(t, 0).sat_add(std.simd.u8x16.splat(more)).sat_sub(std.simd.u8x16.splat(less)).store(mut t, 0)
+        if size == 8 { std.bytes.store_u64_le_slice(mut image, at, std.bytes.load_u64_le(t, 0)) } else { std.bytes.store_u32_le_slice(mut image, at, std.bytes.load_u32_le(t, 0)) }
+    }
+}
+
+/// A cosine transform with only a DC coefficient adds the same value everywhere. The
+/// high-bit-depth coefficient can exceed 16 bits, so keep both rotations in 64 bits.
+@overflow(wrap)
+priv fn add_deep_dc(mut image: [u8], to: u64, stride: u64, n: u64, depth: u64, dc: i32) {
+    let shift = shift_of(n).to_i64()
+    let scaled = round_14(round_14(dc.to_i64() * 11585) * 11585)
+    let v = (scaled + (1i64 << (shift - 1))) >> shift
+    if v == 0 { return }
+    let top = (1i64 << depth.to_i64()) - 1
+    let delta = all(std.num.clamp(v, 0 - top, top).to_i16())
+    let size = 1u64 << n
+    for i in 0..size {
+        let x: u64 = 0
+        while x < size {
+            let at = to + i * stride + x
+            let row = std.simd.i16x16.load(image, 2 * at)
+            put_deep(mut image, at, size, (row + delta).max(all(0)).min(all(top.to_i16())))
+            x += 16
+        }
+    }
+}

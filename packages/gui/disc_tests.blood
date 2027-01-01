@@ -1,0 +1,98 @@
+namespace gui
+
+priv fn staged_song() -> State {
+    let s = State {}
+    s.w = 1280.0
+    s.h = 800.0
+    s.core.play.track = .Some(1)
+    s.core.drawer = .Now
+    s.core.play.status = .Playing
+    s.wet.seen = true
+    s
+}
+
+priv fn play_for(mut s: State, frames: u64) { for n in 0..frames { s.record.beat = sample_beat(n); s.step_flow(0.016) } }
+
+priv fn far_off(g: Grain) -> f32 { std.f32.sqrt(g.x * g.x + g.y * g.y) }
+
+test "the record spins while the song plays and comes to rest when it stops" {
+    let s = staged_song()
+    play_for(mut s, 120)
+    assert s.record.angle > 90.0 && s.record.arm > 0.95 && s.record_moves()
+    s.core.play.status = .Paused
+    for _ in 0u64..900 { s.step_flow(0.016) }
+    let at = s.record.angle
+    assert !s.record_moves()
+    for _ in 0u64..10 { s.step_flow(0.016) }
+    assert s.record.angle == at && s.record.arm == 0.0
+}
+
+test "nothing ticks for the record when motion is reduced, the window is hidden or the page is another" {
+    let s = staged_song()
+    assert s.record_moves() && s.listens()
+    s.calm = true
+    assert !s.record_moves() && !s.listens()
+    s.calm = false
+    s.wet.seen = false
+    assert !s.record_moves() && !s.listens()
+    s.wet.seen = true
+    s.tube.on = true
+    assert !s.record_moves() && !s.spray_moves() && !s.listens()
+}
+
+test "the grains stay around the record and a hit throws them outwards" {
+    let sand = Sand {}
+    for _ in 0u64..60 { let _ = sand.step(0.016, audio.Beat {}, true) }
+    let before: f32 = 0.0
+    for g in sand.grains { before += far_off(g) }
+    let hit = audio.Beat { bands: [0.8f32 for _ in 0..audio.BANDS], level: 0.8, kick: 1.0 }
+    for _ in 0u64..8 { let _ = sand.step(0.016, hit, true) }
+    let after: f32 = 0.0
+    for g in sand.grains { after += far_off(g) }
+    assert sand.thump > 0.0 && after > before
+    for g in sand.grains { assert far_off(g) > 0.6 && far_off(g) < 3.0 }
+}
+
+test "the grains rest once the song has stopped" {
+    let sand = Sand {}
+    for n in 0u64..60 { let _ = sand.step(0.016, sample_beat(n), true) }
+    let moves = true
+    for _ in 0u64..900 { moves = sand.step(0.016, audio.Beat {}, false) }
+    assert !moves
+}
+
+test "a slow computer gets fewer grains, never none" {
+    let sand = Sand {}
+    sand.wake()
+    for _ in 0u64..40 { sand.lighten() }
+    assert sand.shown >= 1_000 && sand.shown < GRAINS
+    for _ in 0u64..40 { sand.thicken() }
+    assert sand.shown == GRAINS
+}
+
+test "the spray stays inside the bar and goes away with the song" {
+    let p = Spray {}
+    for n in 0u64..90 { let _ = p.step(0.033, sample_beat(n), true) }
+    let specks = p.specks(1_000.0, 90.0)
+    assert !specks.is_empty()
+    for x in specks { assert x.y >= -1.0 && x.y <= 91.0 }
+    for _ in 0u64..200 { let _ = p.step(0.033, audio.Beat {}, false) }
+    assert !p.shows() && p.specks(1_000.0, 90.0).is_empty()
+}
+
+test "a cover turned a full round is the cover again, and a half round is upside down" {
+    let side: u64 = 16
+    let face = [(i / 4 % 251).to_u8() for i in 0u64..side * side * 4]
+    let out = face.clone()
+    turned(face, side, 0.0, mut out)
+    assert out == face
+    turned(face, side, 180.0, mut out)
+    assert out[(8 * 16 + 5) * 4] == face[(8 * 16 + 11) * 4]
+}
+
+test "the arm walks inwards as the song goes on" {
+    let r = Record { arm: 1.0 }
+    let start = r.arm_turn()
+    r.along = 1.0
+    assert (r.arm_turn() - start).abs() > 0.1
+}

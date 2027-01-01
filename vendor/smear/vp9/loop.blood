@@ -1,0 +1,95 @@
+/// The filter across block edges: clause 8.8, one sample after the other as the specification has it.
+namespace vp9
+
+/// Filters the row of superblocks that was just painted.
+@overflow(wrap)
+pub fn Worker.filter_row(mut w: Worker) {
+    for sb in 0..w.h.wide { for c in 0..3 { for pass in 0..2 { w.filter_plain(sb * 8, c, pass) } } }
+}
+
+/// Clause 8.8.2.
+@overflow(wrap)
+pub fn Worker.filter_plain(mut w: Worker, col: u64, c: u64, pass: u64) {
+    let sub: u64 = if c == 0 { 0 } else { 1 }
+    let wide = w.shape.stride / 8
+    let (from, stride) = plane_at(w.shape.stride, c)
+    let row = w.row * 8
+    for edge in 0..16u64 >> sub {
+        for i in 0..64u64 >> sub {
+            let (x, y) = if pass == 0 { (col * 8 + edge * (4 << sub), row * 8 + (i << sub)) } else { (col * 8 + (i << sub), row * 8 + edge * (4 << sub)) }
+            if x >= 8 * w.h.cols || y >= 8 * w.h.rows || (if pass == 0 { x } else { y }) == 0 { continue }
+            let (at_col, at_row) = (x >> 3 >> sub << sub, y >> 3 >> sub << sub)
+            let m = w.marks[(at_row & 7) * wide + at_col]
+            let size = (m & 15).to_u64()
+            let (inter, skip, level) = ((m >> 4) & 1 == 1, (m >> 5) & 1 == 1, ((m >> 8) & 63).to_i32())
+            let tx = ((m >> 6) & 3).to_u64()
+            if c > 0 { tx = if size < BLOCK_8X8 { 0 } else { std.num.min(tx, MOST_TX_UV[size].to_u64()) } }
+            let whole = if sub == 0 { size } else { std.num.max(size, 6) }
+            let block_edge = if pass == 0 { x % (8 * WIDE_8[whole].to_u64()) == 0 } else { y % (8 * HIGH_8[whole].to_u64()) == 0 }
+            let tx_edge = edge % (1 << tx) == 0
+            if pass == 1 && sub == 1 && w.h.cols % 2 == 1 && edge % 2 == 1 && x + 8 >= w.h.cols * 8 { tx_edge = false }
+            if !(block_edge || (tx_edge && (!inter || !skip))) || level == 0 { continue }
+            let kind = if tx == 0 && edge % 8 == 0 { 1 } else { std.num.min(tx, 2) }
+            if kind == 2 && sub == 1 && (if pass == 0 { x >> 3 == w.h.cols - 1 } else { y >> 3 == w.h.rows - 1 }) { kind = 1 }
+            let at = from + ((y >> sub) - ((row * 8) >> sub) + LIFT) * stride + (x >> sub)
+            plain_filter(mut w.band.samples, at, if pass == 0 { 1 } else { stride }, w.shape.depth, kind, level, w.h.sharpness.to_i32())
+        }
+    }
+}
+
+/// Clauses 8.8.4 and 8.8.5 for the samples across one place of an edge: `at` is the first one behind it, `step` the way to the next.
+@overflow(wrap)
+priv fn plain_filter(mut d: [u8], at: u64, step: u64, depth: u64, kind: u64, level: i32, sharpness: i32) {
+    let wide = depth > 8
+    let up = depth.to_i32() - 8
+    let shift: i32 = if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 }
+    let inner = std.num.max(level >> shift, 1)
+    if sharpness > 0 { inner = std.num.clamp(level >> shift, 1, 9 - sharpness) }
+    let outer = 2 * (level + 2) + inner
+    let high = level >> 4
+    // Samples -8 to 7 across the edge, from place 0 on.
+    let s: [i32; 16] = [0; 16]
+    let (lo, hi): (u64, u64) = if kind == 2 { (0, 16) } else { (4, 12) }
+    for k in lo..hi { s[k] = sample(d, at + k * step - 8 * step, wide) }
+    let (p, q) = ([7u64, 6, 5, 4, 3, 2, 1, 0], [8u64, 9, 10, 11, 12, 13, 14, 15])
+    let rough = gap(s, p[1], p[0]) > high << up || gap(s, q[1], q[0]) > high << up
+    let most = inner << up
+    if gap(s, p[3], p[2]) > most || gap(s, p[2], p[1]) > most || gap(s, p[1], p[0]) > most { return }
+    if gap(s, q[1], q[0]) > most || gap(s, q[2], q[1]) > most || gap(s, q[3], q[2]) > most { return }
+    if gap(s, p[0], q[0]) * 2 + gap(s, p[1], q[1]) / 2 > outer << up { return }
+    let flat = kind > 0
+    for k in 1..4 { if gap(s, p[k], p[0]) > 1 << up || gap(s, q[k], q[0]) > 1 << up { flat = false } }
+    let flatter = kind == 2
+    for k in 4..8 { if gap(s, p[k], p[0]) > 1 << up || gap(s, q[k], q[0]) > 1 << up { flatter = false } }
+    if !flat {
+        let mid = 0x80i32 << up
+        let (p1, p0, q0, q1) = (s[6] - mid, s[7] - mid, s[8] - mid, s[9] - mid)
+        let f = if rough { around(mid, p1 - q1) } else { 0 }
+        f = around(mid, f + 3 * (q0 - p0))
+        let f1 = around(mid, f + 4) >> 3
+        let f2 = around(mid, f + 3) >> 3
+        put(mut d, at, wide, around(mid, q0 - f1) + mid)
+        put(mut d, at - step, wide, around(mid, p0 + f2) + mid)
+        if !rough {
+            let g = (f1 + 1) >> 1
+            put(mut d, at + step, wide, around(mid, q1 - g) + mid)
+            put(mut d, at - 2 * step, wide, around(mid, p1 + g) + mid)
+        }
+        return
+    }
+    let log: i64 = if flatter { 4 } else { 3 }
+    let n = (1i64 << (log - 1)) - 1
+    for i in 0 - n..n {
+        let t = s[(i + 8).to_u64()]
+        for j in 0 - n..n + 1 { t += s[(std.num.clamp(i + j, 0 - n - 1, n) + 8).to_u64()] }
+        put(mut d, at + (i + 8).to_u64() * step - 8 * step, wide, (t + (1i32 << (log - 1).to_i32())) >> log.to_i32())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gap(s: [i32; 16], a: u64, b: u64) -> i32 { std.num.max(s[a] - s[b], s[b] - s[a]) }
+
+@inline(always)
+@overflow(wrap)
+priv fn around(mid: i32, v: i32) -> i32 { std.num.clamp(v, 0 - mid, mid - 1) }

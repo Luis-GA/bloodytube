@@ -1,0 +1,76 @@
+namespace gui
+
+pub const SIDE_EDGE: f32 = 10.0
+const NAV_REACH: f32 = 18.0
+
+struct Entry { key: str, sign: str, label: str, on: bool = false, msg: Msg = .Nothing, face: str = "", size: f32 = 21.0 }
+
+fn words(mut v: ui.View<Msg>, key: str, open: f32, body: (mut ui.View<Msg>) -> ()) {
+    if open <= 0.0 { return }
+    v.col(key, ui.Box { gap: 0.0, style: v.style(ui.Style { opacity: open }) }) { v => body(mut v) }
+}
+
+fn choice(on: bool) -> ui.Style {
+    let (rest, over) = if on { (0.1f32, 0.12f32) } else { (0.0f32, 0.06f32) }
+    ui.Style { radius: 8.0, bg: .Some(white(rest)), hover_bg: .Some(white(over)) }
+}
+
+fn blood_choice(on: bool) -> ui.Style { if on { ui.Style { radius: 8.0, bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xc90f29)) } } else { choice(false) } }
+
+fn drip_box(mut v: ui.View<Msg>, w: f32, h: f32, round: f32, seed: f32, ms: u64) { drip_down(mut v, "blood", Roof { w, h, round, reach: NAV_REACH, seed, lanes: std.num.clamp((w / 22.0).to_u64(), 2, 11) }, ms) }
+
+fn draw_entry_mark(mut v: ui.View<Msg>, look: Covers, e: Entry) {
+    v.spacer("s", px(16.0), px(1.0))
+    if e.face.is_empty() { sign(mut v, look, "i", e.sign, 24.0, e.size, if e.on { 0xffffff } else { DIM }) } else { portrait(mut v, look, "f", e.face, e.label, 24.0) }
+    v.spacer("g", px(11.0), px(1.0))
+}
+
+fn draw_entry_words(mut v: ui.View<Msg>, look: Covers, e: Entry, open: f32) {
+    draw_entry_mark(mut v, look, e)
+    words(mut v, "w", open) { v =>
+        line(mut v, "t", e.label, .Fill, if e.on { type_of(16.0, HALF, 0xffffff) } else { type_of(16.0, REGULAR, 0xd3c9cb) })
+    }
+    v.spacer("e", px(8.0), px(1.0))
+}
+
+fn draw_entry(mut v: ui.View<Msg>, look: Covers, e: Entry, open: f32) {
+    press_box(mut v, e.key, ui.Box { h: px(NAV_ROW) }, e.label, blood_choice(e.on), e.msg.clone()) { v =>
+        draw_entry_words(mut v, look, e, open)
+    }
+}
+
+fn draw_column_title(mut v: ui.View<Msg>, title: str, left: f32, open: f32) {
+    v.row("title", ui.Box { h: px(SHELF_H), align: .Center, pad: pad(left, 0.0, 12.0, 0.0) }) { v =>
+        words(mut v, "w", open) { v => line(mut v, "t", title, .Fill, type_of(14.0, HALF, FAINT)) }
+    }
+}
+
+fn draw_tip_words(mut v: ui.View<Msg>, label: str, x: f32, y: f32) {
+    let w = std.f32.min(v.measure_text(label, ui.Font.sized(14.0, MEDIUM)) + 28.0, 300.0)
+    float(mut v, "tip", x + 6.0, y - 17.0, w, 34.0) { v =>
+        v.row("r", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(13.0, 0.0) }) { v => line(mut v, "t", label, .Fill, type_of(14.0, MEDIUM, TEXT)) }
+    }
+}
+
+priv fn draw_aside_column(mut v: ui.View<Msg>, look: Covers, s: State, shown: f32) {
+    let w = s.full_w()
+    v.col("out", ui.Box { w: px(std.f32.round(w * shown)), h: .Fill, gap: 0.0, align: .End, style: v.style(ui.Style { clip_children: true }) }) { v =>
+        v.stack("in", ui.Box { w: px(w), h: .Fill }) { v =>
+            if s.tube.on { draw_guide(mut v, look, s, w) } else { draw_side(mut v, look, s) }
+            draw_nav_blood(mut v, look, s, w)
+            draw_brand(mut v, look, s, 1.0, w)
+        }
+    }
+}
+
+fn draw_aside(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let at = v.spring("aside", if s.laid_out() { 1.0 } else { 0.0 }, motion.SETTLE)
+    if !s.laid_out() { return }
+    let shown = if s.calm { 1.0 } else { std.f32.clamp(at, 0.0, 1.0) }
+    let tall = if s.tube.on { s.h } else { s.main_h() }
+    v.stack("aside", ui.Box { h: px(tall), style: v.style(ui.Style { overlay: true }) }) { v =>
+        unseen(mut v, "shade", "Close the sidebar", ui.Style { bg: .Some(ink_a(0x050304, 0.6 * shown)) }, .Escape)
+        draw_aside_column(mut v, look, s, shown)
+        bind_keys(mut v, s)
+    }
+}

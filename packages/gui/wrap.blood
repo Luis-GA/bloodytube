@@ -1,0 +1,43 @@
+namespace gui
+
+priv const ADVANCES: [u16; 95] = [242, 205, 338, 470, 621, 794, 612, 170, 266, 266, 422, 550, 193, 411, 193, 472, 655, 376, 611, 605, 607, 618, 585, 516, 596, 585, 289, 289, 536, 532, 536, 551, 898, 660, 672, 695, 686, 595, 582, 692, 705, 262, 589, 632, 572, 869, 735, 731, 642, 725, 664, 632, 544, 681, 659, 937, 598, 568, 536, 339, 447, 339, 418, 549, 240, 543, 587, 538, 587, 553, 387, 586, 573, 236, 252, 582, 259, 869, 573, 565, 587, 587, 371, 512, 384, 567, 528, 811, 577, 529, 529, 381, 256, 381, 515]
+
+priv fn advance_of(b: u8) -> f32 {
+    if b >= 0xe0u8 { return 1.05 }
+    if b >= 0xc0u8 { return 0.66 }
+    if b < 32u8 || b >= 127u8 { return 0.0 }
+    ADVANCES[(b - 32u8).to_u64()].to_f32() / 1000.0
+}
+
+pub fn text_w(text: str, size: f32) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..text.len() { w += advance_of(text.byte(i)) }
+    w * size * 1.03
+}
+
+priv fn cut_near(from: u64, gap: u64, at: u64) -> (u64, u64) { if gap > from { (gap, gap + 1) } else { (at, at) } }
+
+priv fn break_at(text: str, from: u64, size: f32, w: f32) -> (u64, u64) {
+    let most = w / (size * 1.03)
+    let (x, gap): (f32, u64) = (0.0, from)
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if b == '\n' { return (i, i + 1) }
+        if b == ' ' { gap = i }
+        x += advance_of(b)
+        if x > most && i > from { return cut_near(from, gap, i) }
+    }
+    (text.len(), text.len())
+}
+
+pub fn wrap(text: str, size: f32, w: f32, most: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() && rows.len() < most {
+        let (end, next) = break_at(text, from, size, w)
+        rows.push(text[from..end].clone())
+        from = next
+    }
+    if from < text.len() && !rows.is_empty() { rows[most - 1] = "${rows[most - 1]}…" }
+    rows
+}

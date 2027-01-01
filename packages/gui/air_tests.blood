@@ -1,0 +1,74 @@
+namespace gui
+
+priv const EDGE_MS: u64 = 3_000 * HOUR_MS
+
+priv fn watching_live(back_ms: u64) -> State {
+    let s = State { now_ns: 1_000_000_000 }
+    s.core.wall_s = 1_000
+    s.tube.on = true
+    on(mut s, .Tube(.Open(core.Video { id: "live1", title: "News", by: "Someone", live: true })), mut ui.Cmds.new<Msg>())
+    let info = core.StreamInfo { url: "http://x", air: core.Air { at_ms: EDGE_MS + 5_000, step_ms: 5_000, back_ms } }
+    tell_core(mut s, .StreamResolved { track_idx: s.core.play.track ?? 0u32, video_id: "live1", info })
+    air_tick(mut s, .Playing, EDGE_MS)
+    s
+}
+
+priv fn air_tick(mut s: State, status: core.PlayStatus, pos_ms: u64) {
+    tell_core(mut s, .AudioTick { take: s.core.play.take, status, pos_ms, dur_ms: 0 })
+}
+
+test "a live stream says live at its newest place and how late it is behind it" {
+    let s = watching_live(HOUR_MS)
+    assert s.clock() == "LIVE" && s.done() == 1.0
+    tell_core(mut s, .SeekTo(EDGE_MS - 42_000))
+    assert s.clock() == "LIVE -0:42" && s.done() > 0.98 && s.done() < 0.99
+    air_tick(mut s, .Playing, EDGE_MS - 20_000)
+    assert s.clock() == "LIVE"
+}
+
+test "the bar of a live stream spans the hours it can be wound back" {
+    let s = watching_live(2 * HOUR_MS)
+    on(mut s, .Tube(.Player(.Jump(0.5))), mut ui.Cmds.new<Msg>())
+    assert s.core.play.pos_ms == EDGE_MS - HOUR_MS && s.done() == 0.5 && s.clock() == "LIVE -1:00:00"
+    s.held = .Some(0.75)
+    assert s.clock() == "-30:00" && s.done() == 0.75
+    s.held = .Some(1.0)
+    assert s.clock() == "LIVE"
+}
+
+test "the live button returns to the newest place and goes on playing" {
+    let s = watching_live(HOUR_MS)
+    tell_core(mut s, .SeekTo(EDGE_MS - HOUR_MS / 2))
+    air_tick(mut s, .Paused, EDGE_MS - HOUR_MS / 2)
+    s.core.wall_s += 600
+    on(mut s, .Tube(.Player(.GoLive)), mut ui.Cmds.new<Msg>())
+    assert s.core.play.pos_ms == EDGE_MS + 600_000 && s.clock() == "LIVE" && s.sounding()
+}
+
+test "a live stream that cannot be wound back shows a full bar that stays put" {
+    let s = watching_live(0)
+    on(mut s, .Tube(.Player(.Jump(0.2))), mut ui.Cmds.new<Msg>())
+    assert s.core.play.pos_ms == EDGE_MS && s.done() == 1.0
+}
+
+test "the system is told that a stream is live and offers no place to seek to" {
+    let s = watching_live(HOUR_MS)
+    assert s.allows() & ON_AIR != 0 && s.allows() & CAN_SEEK == 0
+}
+
+test "the computer is not judged too slow while a jump is being caught up with" {
+    let jump: u64 = 7_000_000_000
+    assert is_settling(jump, 7_000_000) && is_settling(jump, 11_999_999)
+    assert !is_settling(jump, 12_000_000) && !is_settling(0, 1)
+}
+
+test "a stream that is over plays from its start with hours on the clock" {
+    let s = State { now_ns: 1_000_000_000 }
+    s.tube.on = true
+    on(mut s, .Tube(.Open(core.Video { id: "over1", title: "News", by: "Someone" })), mut ui.Cmds.new<Msg>())
+    let info = core.StreamInfo { url: "http://x#air=6984,34920800,5000,1", duration_ms: 34_925_800, air: core.Air { at_ms: 34_920_800, step_ms: 5_000, over: true } }
+    tell_core(mut s, .StreamResolved { track_idx: s.core.play.track ?? 0u32, video_id: "over1", info })
+    assert !s.core.on_air() && s.core.play.pos_ms == 0 && s.clock() == "0:00 / 9:42:05"
+    tell_core(mut s, .SeekTo(3_605_000))
+    assert s.clock() == "1:00:05 / 9:42:05" && s.name_place(59_000) == "0:59"
+}

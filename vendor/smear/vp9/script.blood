@@ -1,0 +1,215 @@
+/// What reading a picture gives: a script by which it is painted, and what later pictures need to be read.
+///
+/// The script is cut into leaves, one for each row of superblocks (64x64) in each column of tiles. So painting can begin before the
+/// picture is read to its end, and several threads can read the columns side by side.
+namespace vp9
+
+/// The blocks of a leaf in decoding order. For each block in `blocks`:
+///
+/// - its place, size and settings, see [[pack_block]];
+/// - for prediction inside the picture: four modes for luma and one for chroma, four bits each;
+/// - otherwise: the two references (two bits each) and the filter, then its vectors: one for each reference, or four for each
+///   when the block is smaller than 8x8.
+///
+/// `coefs` has for each transform block of a block that is not skipped: the number of coefficients up to the last one, and the number
+/// of those that are not zero from bit 16 on; then those, each with its place in the low ten bits and its value above.
+pub struct Leaf {
+    priv blocks: Vec<u32> = []
+    priv coefs: Vec<u32> = []
+    /// Its bytes when they were counted last.
+    priv size: u64 = 0
+}
+
+/// The motion of one column of tiles, for each 8x8 block. A vector has x in its low half and y in the high one.
+pub struct Field {
+    /// Its first column and how many there are, in units of 8 samples.
+    priv first: u64 = 0
+    priv cols: u64 = 0
+    /// The distance of rows: more than `cols`, because eight entries are written at once.
+    priv stride: u64 = 0
+    /// The two references, two bits each; 0 is none.
+    priv refs: Vec<u8> = []
+    priv vectors: [Vec<u32>; 2] = [[], []]
+    /// The segment of each block, if the picture says so.
+    priv segments: Vec<u8> = []
+}
+
+pub struct Script {
+    /// One for each row of superblocks in each column of tiles.
+    priv leaves: Vec<std.sync.Mutex<Option<Leaf>>>
+    priv gates: Vec<std.sync.Latch>
+    /// How many leaves of each column are there.
+    priv ready: Vec<std.sync.Atomic<u64>>
+    priv high: u64
+    /// For each leaf, how many bands of each of the three references its blocks may need, 16 bits each.
+    priv needs: Vec<std.sync.Atomic<u64>>
+    priv fields: Vec<std.sync.Mutex<Option<std.sync.Shared<Field>>>>
+    /// The columns of tiles that are not read to the end.
+    priv left: std.sync.Atomic<u64>
+    /// The probabilities to start the next picture with.
+    priv probs: std.sync.Mutex<Option<Probs>>
+    priv has_probs: std.sync.Atomic<bool>
+    priv counts: std.sync.Mutex<Option<Counts>>
+    /// Whether everything is read.
+    priv whole: std.sync.Atomic<bool>
+    /// What is wrong, and in which column of tiles; the first column counts.
+    priv fault: std.sync.Mutex<Option<(u64, str)>>
+}
+
+/// Memory to use again.
+pub struct Drawer {
+    priv leaves: std.sync.Mutex<Vec<Leaf>>
+    /// How many bytes the leaves in this drawer have, and those that are written and not yet painted.
+    priv kept: std.sync.Atomic<u64>
+    priv out: std.sync.Atomic<u64>
+    priv fields: std.sync.Mutex<Vec<Field>>
+}
+
+pub fn Drawer.new() -> Drawer { Drawer { leaves: std.sync.Mutex.new([]), kept: std.sync.Atomic.new(0u64), out: std.sync.Atomic.new(0u64), fields: std.sync.Mutex.new([]) } }
+
+/// The most bytes of leaves that are kept for later. A stream made for it can fill far more than usual ones do.
+priv const MOST_KEPT: u64 = 64_000_000
+/// While so many bytes wait to be painted, no further picture is read, except the one that is painted next.
+priv const MOST_OUT: u64 = 256_000_000
+
+pub fn Leaf.bytes(x: Leaf) -> u64 { 4 * (x.blocks.len() + x.coefs.len()) }
+
+pub fn Drawer.leaf(s: Drawer) -> Leaf {
+    let old = s.leaves.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(x) {
+        let _ = s.kept.fetch_sub(x.size, .Relaxed)
+        return move x
+    }
+    Leaf {}
+}
+
+/// Takes a leaf back.
+pub fn Drawer.take_leaf(s: Drawer, move x: Leaf) {
+    x.size = x.bytes()
+    if s.kept.load(.Relaxed) + x.size > MOST_KEPT { return }
+    let _ = s.kept.fetch_add(x.size, .Relaxed)
+    s.leaves.with { mut l => l.push(move x) }
+}
+
+/// An empty field for the columns `first` to `last` of a picture with `rows` rows.
+pub fn Drawer.field(s: Drawer, first: u64, last: u64, rows: u64, segments: bool) -> Field {
+    let old = s.fields.with { mut l => (try l.pop()).ok() }
+    let f = Field {}
+    if move old is .Some(x) { f = move x }
+    f.first = first
+    f.cols = last - first
+    // Room for seven more columns, and for the last superblock's rows below the picture.
+    f.stride = (f.cols + 7) / 8 * 8 + 8
+    let n = f.stride * ((rows + 7) / 8 * 8)
+    if f.refs.len() != n {
+        f.refs = Vec.filled(n, 0)
+        f.vectors = [Vec.filled(n, 0), Vec.filled(n, 0)]
+        f.segments = []
+    }
+    if segments && f.segments.len() != n { f.segments = Vec.filled(n, 0) }
+    if !segments { f.segments = [] }
+    move f
+}
+
+pub fn Drawer.take_field(s: Drawer, move x: Field) { s.fields.with { mut l => if l.len() < 64 { l.push(move x) } } }
+
+pub fn Drawer.close(move s: Drawer) {
+    let Drawer { leaves, fields, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move leaves)
+    let _ = std.sync.Mutex.into_inner(move fields)
+}
+
+/// An empty script for a picture with this many rows of superblocks and columns of tiles.
+pub fn Script.new(high: u64, tiles: u64) -> Script {
+    let s = Script {
+        leaves: [], gates: [], ready: [], high, needs: [], fields: [], left: std.sync.Atomic.new(tiles), probs: std.sync.Mutex.new(.None),
+        has_probs: std.sync.Atomic.new(false), counts: std.sync.Mutex.new(.None), whole: std.sync.Atomic.new(false),
+        fault: std.sync.Mutex.new(.None),
+    }
+    for _ in 0..high * tiles {
+        s.leaves.push(std.sync.Mutex.new(.None))
+        s.gates.push(std.sync.Latch.new(1))
+        s.needs.push(std.sync.Atomic.new(0u64))
+    }
+    for _ in 0..tiles {
+        s.ready.push(std.sync.Atomic.new(0u64))
+        s.fields.push(std.sync.Mutex.new(.None))
+    }
+    move s
+}
+
+pub fn Script.close(move s: Script, drawer: Drawer) {
+    let Script { leaves, fields, probs, counts, fault, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move probs)
+    let _ = std.sync.Mutex.into_inner(move counts)
+    let _ = std.sync.Mutex.into_inner(move fault)
+    leaves.drain_with { move m =>
+        let x = std.sync.Mutex.into_inner(move m)
+        if move x is .Some(l) {
+            let _ = drawer.out.fetch_sub(l.size, .Relaxed)
+            drawer.take_leaf(move l)
+        }
+    }
+    fields.drain_with { move m =>
+        let x = std.sync.Mutex.into_inner(move m)
+        if move x is .Some(f) { drawer.drop_field(move f) }
+    }
+}
+
+/// Gives a share of a field back.
+pub fn Drawer.drop_field(s: Drawer, move f: std.sync.Shared<Field>) { f.release_with { move x => s.take_field(move x) } }
+
+pub fn Drawer.drop_script(s: Drawer, move h: std.sync.Shared<Script>) { h.release_with { move x => x.close(s) } }
+
+/// Hands over the leaf of row `row` in column `tile`; they come from top to bottom.
+pub fn Script.publish(s: Script, tile: u64, row: u64, move l: Leaf, needs: u64, drawer: Drawer) {
+    s.needs[tile * s.high + row].store(needs, .Relaxed)
+    l.size = l.bytes()
+    let _ = drawer.out.fetch_add(l.size, .Relaxed)
+    let _ = s.leaves[tile * s.high + row].with { mut v => std.mem.replace(mut v, .Some(move l)) }
+    s.ready[tile].store(row + 1, .Release)
+    s.gates[tile * s.high + row].count_down()
+}
+
+/// Takes the leaf of row `row` in column `tile`, waiting until it is there. None when reading failed.
+pub fn Script.take(s: Script, tile: u64, row: u64, drawer: Drawer) -> Option<Leaf> {
+    let n: u64 = 0
+    while s.ready[tile].load(.Acquire) <= row {
+        n += 1
+        if n == PATIENCE { s.gates[tile * s.high + row].wait() }
+    }
+    let l = s.leaves[tile * s.high + row].with { mut v => std.mem.take(mut v) }
+    if l is .Some(x) { let _ = drawer.out.fetch_sub(x.size, .Relaxed) }
+    move l
+}
+
+/// Says that no more leaves come in this column.
+pub fn Script.stop(s: Script, tile: u64) {
+    let from = s.ready[tile].swap(ALL_BANDS, .AcqRel)
+    if from < s.high { for r in from..s.high { s.gates[tile * s.high + r].count_down() } }
+}
+
+/// Notes a fault in column `tile`.
+pub fn Script.blame(s: Script, tile: u64, why: str) {
+    s.fault.with { mut v =>
+        let first = if v is .Some((k, _)) { tile < k } else { true }
+        if first { v = .Some((tile, why.clone())) }
+    }
+}
+
+/// Leaves probabilities for the next pictures.
+pub fn Script.leave_probs(s: Script, p: Probs) {
+    s.probs.with { mut v => v = .Some(p) }
+    s.has_probs.store(true, .Release)
+}
+
+/// Says that everything is read.
+pub fn Script.end(s: Script) {
+    s.whole.store(true, .Release)
+}
+
+/// The field of column `tile`, once it is there.
+pub fn Script.field(s: Script, tile: u64) -> Option<std.sync.Shared<Field>> {
+    if tile >= s.fields.len() { return .None }
+    s.fields[tile].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}

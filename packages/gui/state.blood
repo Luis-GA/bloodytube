@@ -1,0 +1,284 @@
+namespace gui
+
+pub const LIKED: str = "liked"
+
+@derive(Eq)
+pub enum Msg {
+    Nothing,
+    Pump,
+    Core(core.Msg),
+    Resized { w: f32, h: f32, scale: f32, awake: bool },
+    Go(core.Page),
+    Back,
+    Ahead,
+    Open(core.Card),
+    Press { spot: str, play: Play },
+    GripSide(f32),
+    LetSide(f32),
+    Frame,
+    Drip,
+    Fold,
+    Home,
+    Ask(str),
+    AskSettled(u64),
+    AskNow,
+    FocusAsk,
+    ClearAsk,
+    Scroll(f32),
+    SideScroll(f32),
+    RightScroll(f32),
+    Verse,
+    Sing(u64),
+    Slide(f32),
+    Drop(f32),
+    LetGo,
+    OpenPalette,
+    OpenChannels,
+    Pick(u64),
+    Escape,
+    Stage,
+    StageList(bool),
+    Enqueue(u32),
+    Move(i64),
+    Enter,
+    ToastGone(u64),
+    Account,
+    AccountKept,
+    Update,
+    UpdateKept,
+    Reload,
+    Turn { key: str, to: f32 },
+    Film(bool),
+    Tube(TubeMsg),
+    Broad,
+    FullScreen,
+    Pip(PipMsg),
+    Hint(HintMsg),
+    Save(SaveMsg),
+    Slip { key: str, by: f32, most: f32 },
+}
+
+@derive(Copy, Eq)
+pub enum Door { Idle, Restoring, Entering, Leaving }
+
+pub enum Visit {
+    Page(core.Page),
+    Card(core.Card),
+}
+
+pub struct State {
+    pub core: core.State = core.State {}
+    pub w: f32 = 1280.0
+    pub h: f32 = 820.0
+    pub scale: f32 = 1.0
+    pub ask: str = ""
+    pub ask_rev: u64 = 0
+    pub hints: Hints = Hints {}
+    pub saves: Saves = Saves {}
+    pub back: Vec<Visit> = []
+    pub ahead: Vec<Visit> = []
+    pub off: f32 = 0.0
+    pub side_off: f32 = 0.0
+    pub right_off: f32 = 0.0
+    pub held: Option<f32> = .None
+    pub from: str = ""
+    pub pending: str = ""
+    pub picked: bool = false
+    pub errands: Vec<Errand> = []
+    pub stirs: u64 = 0
+    pub toast_rev: u64 = 0
+    pub leaving: bool = false
+    pub update: Upkeep = .Off
+    pub fresh: str = ""
+    pub restarting: bool = false
+    pub door: Door = .Idle
+    pub now_ns: u64 = 0
+    pub flow: Flow = Flow {}
+    pub record: Record = Record {}
+    pub words: Words = Words {}
+    pub under: core.Drawer = .Hidden
+    pub stage_list: bool = false
+    pub place: u64 = 0
+    pub shifts: u64 = 0
+    pub slid: Map<str, f32> = Map.new()
+    pub slips: u64 = 0
+    pub deck: Deck = Deck {}
+    pub film: Film = Film {}
+    pub prefs: Prefs = Prefs {}
+    pub tube: TubeSide = TubeSide {}
+    pub wet: Wet = Wet {}
+    pub calm: bool = false
+    pub aside: bool = false
+    pub floating: Floating = Floating {}
+    pub peek: Peek = Peek {}
+}
+
+pub struct Thing {
+    pub title: str = ""
+    pub note: str = ""
+    pub cover: str = ""
+    pub key: str = ""
+    pub lit: bool = false
+    pub round: bool = false
+    pub open: Msg = .Nothing
+    pub play: Play = .Nothing
+}
+
+pub fn State.sounding(s: State) -> bool { s.core.play.status == .Playing || s.core.play.status == .Loading }
+
+priv fn State.feed_key(s: State) -> str { if s.core.page == .Home { "home" } else { s.core.lib.mix.card.id.clone() } }
+
+pub fn State.page_key(s: State) -> str {
+    match s.core.page {
+        .Search => "search"
+        .Liked => LIKED
+        .Saved => "saved"
+        .Playlist { idx } => "playlist:$idx"
+        _ => s.feed_key()
+    }
+}
+
+pub fn State.track(s: State, idx: u32) -> Option<view core.Track> from { s } {
+    s.core.lib.tracks.get_view(idx.to_u64())
+}
+
+pub fn State.first_cover(s: State, tracks: Vec<u32>) -> str {
+    for idx in tracks {
+        if s.track(idx) is .Some(t) && !t.cover_url.is_empty() { return t.cover_url.clone() }
+    }
+    ""
+}
+
+pub fn count_songs(n: u64) -> str { if n == 1 { "1 song" } else { "$n songs" } }
+
+pub fn State.total_ms(s: State, tracks: Vec<u32>) -> u64 {
+    let sum: u64 = 0
+    for idx in tracks { if s.track(idx) is .Some(t) { sum += t.duration_ms } }
+    sum
+}
+
+pub fn length(ms: u64) -> str {
+    let mins = ms / 60_000
+    if mins >= 60 { "${mins / 60} h ${mins % 60} min" } else { "$mins min" }
+}
+
+priv fn State.list_thing(s: State, title: str, key: str, cover: str, page: core.Page, tracks: Vec<u32>) -> Thing {
+    Thing {
+        title: title.clone()
+        note: count_songs(tracks.len())
+        cover: cover.clone()
+        key: key.clone()
+        lit: s.from == key
+        open: .Go(page)
+        play: .From { key: key.clone(), tracks: tracks.clone(), at: 0 }
+    }
+}
+
+pub fn State.liked_thing(s: State) -> Thing { s.list_thing("Liked Songs", LIKED, LIKED, .Liked, s.core.lib.liked) }
+
+pub fn State.playlist_thing(s: State, i: u64) -> Thing {
+    let list = s.core.lib.playlists[i]
+    s.list_thing(list.name, "playlist:$i", s.first_cover(list.tracks), .Playlist { idx: i.to_u32() }, list.tracks)
+}
+
+priv fn State.liked_card(s: State, card: core.Card) -> Thing {
+    let mine = s.liked_thing()
+    mine.title = card.title.clone()
+    mine
+}
+
+pub fn State.card_thing(s: State, card: core.Card) -> Thing {
+    if card.id == "LM" && !s.core.lib.liked.is_empty() { return s.liked_card(card) }
+    Thing {
+        title: card.title.clone()
+        note: card.by.clone()
+        cover: card.cover_url.clone()
+        key: card.id.clone()
+        lit: s.from == card.id
+        round: card.id.starts_with("UC")
+        open: .Open(card.clone())
+        play: .Card(card.clone())
+    }
+}
+
+priv fn songs_before(shelf: core.Shelf, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..at { if shelf.items[i] is .Song(_) { n += 1 } }
+    n
+}
+
+priv fn State.song_thing(s: State, i: u64, at: u64, idx: u32) -> Thing {
+    let shelf = s.core.lib.shelves[i]
+    let .Some(t) = s.track(idx) else { return Thing {} }
+    let play = Play.From { key: "shelf:$i:${shelf.title}", tracks: shelf.songs(), at: songs_before(shelf, at) }
+    let note = if shelf.shape == .Songs && !t.album.is_empty() { "${t.artist} • ${t.album}" } else { t.artist.clone() }
+    Thing { title: t.title.clone(), note, cover: t.cover_url.clone(), key: "track:${t.id}", lit: s.core.play.track == .Some(idx), play }
+}
+
+pub fn State.shelf_thing(s: State, i: u64, at: u64) -> Thing {
+    match s.shelf(i).items[at] {
+        .Song(idx) => s.song_thing(i, at, idx)
+        .Card(card) => s.card_thing(card)
+    }
+}
+
+priv fn State.feed_things(s: State) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    for shelf in s.core.lib.shelves {
+        for item in shelf.items { if item is .Card(card) { out.push(s.card_thing(card)) } }
+    }
+    out
+}
+
+pub fn State.library_things(s: State) -> Vec<Thing> {
+    let out: Vec<Thing> = [s.playlist_thing(i) for i in 0..s.core.lib.playlists.len()]
+    for card in s.core.lib.own { out.push(s.card_thing(card)) }
+    if !s.core.lib.own.is_empty() { return out }
+    for x in s.feed_things() { out.push(x.clone()) }
+    out
+}
+
+pub fn State.likes_note(s: State) -> str {
+    match s.core.lib.likes {
+        .Local => "Hearts kept on this computer. Sign in to see your YouTube Music likes"
+        .Loading => "Loading your likes from YouTube Music"
+        .Synced => "Your likes on YouTube Music"
+        .Failed => "Your likes would not load. Open this page again to retry"
+    }
+}
+
+pub struct Hero {
+    pub kind: str = ""
+    pub title: str = ""
+    pub about: str = ""
+    pub cover: str = ""
+}
+
+priv fn State.search_hero(s: State, tracks: Vec<u32>) -> Hero {
+    let title = if s.core.searching { "Looking for “${s.core.query}”" } else { "Results for “${s.core.query}”" }
+    Hero { title, cover: s.first_cover(tracks) }
+}
+
+priv fn kind_of(card: core.Card) -> str {
+    if card.id.starts_with("UC") { return "Artist" }
+    if card.id.starts_with("MPRE") || card.id.starts_with("OLAK") { "Album" } else { "YouTube Music playlist" }
+}
+
+pub fn State.hero(s: State, tracks: Vec<u32>) -> Hero {
+    match s.core.page {
+        .Search => s.search_hero(tracks)
+        .Liked => Hero { kind: "Playlist", title: "Liked Songs", about: s.likes_note(), cover: LIKED }
+        .Mix => Hero { kind: kind_of(s.core.lib.mix.card), title: s.core.lib.mix.card.title.clone(), about: s.core.lib.mix.card.by.clone(), cover: s.core.lib.mix.card.cover_url.clone() }
+        _ => Hero { kind: "Playlist", title: s.core.page_title(), about: "In your library", cover: s.first_cover(tracks) }
+    }
+}
+
+pub fn State.badge(s: State) -> str {
+    let .Some(t) = s.core.current_track() else { return "" }
+    if s.core.files.contains(s.core.sound_of(t.id)) { return "Downloaded" }
+    let .Some(entry) = s.core.stream_cache.get_view(s.core.sound_of(t.id)) else { return "YouTube Music" }
+    let info = entry.info
+    let sort = if info.mime.contains("opus") { "Opus" } else if info.mime.contains("mp4a") { "AAC" } else { "Audio" }
+    let rate = if info.bitrate > 0 { " ${info.bitrate / 1000} kbps" } else { "" }
+    "$sort$rate${if info.from_fallback { " via yt-dlp" } else { "" }}"
+}

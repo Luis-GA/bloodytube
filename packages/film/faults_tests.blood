@@ -1,0 +1,236 @@
+namespace film
+
+@derive(Copy, Eq, Show)
+enum Fault { Clean, Cut, Stall, Busy, Moved, Slow, Denied, Expired, Hung }
+
+priv const FAULTS: [(str, Fault); 9] = [
+    ("clean", .Clean), ("cut", .Cut), ("stall", .Stall), ("busy", .Busy), ("moved", .Moved),
+    ("slow", .Slow), ("denied", .Denied), ("expired", .Expired), ("hung", .Hung),
+]
+priv const PIECE: u64 = 16 * 1024
+priv const CUT_AT: u64 = 100_000
+priv const STALL_FROM: u64 = 300_000
+priv const EXPIRED_FROM: u64 = 480_000
+priv const HUNG_FROM: u64 = 1_000_000
+
+struct Site {
+    body: Vec<u8>
+    asked: std.sync.Atomic<u64>
+    began: u64
+}
+
+@derive(Copy)
+struct Ask {
+    fault: Fault = .Clean
+    from: u64 = 0
+    to: u64 = 0
+}
+
+priv fn fault_in(head: str) -> Fault {
+    for (name, fault) in FAULTS { if head.contains("/googlevideo.com/$name?") { return fault } }
+    .Clean
+}
+
+fn read_ask(head: str, size: u64) -> Ask {
+    let ask = Ask { fault: fault_in(head), to: size - 1 }
+    for line in head.lines() {
+        if !line.starts_with("Range: bytes=") { continue }
+        let ends = line[13..line.len()].trim().split("-")
+        ask.from = (try std.num.parse_u64(ends[0])).ok() ?? 0
+        ask.to = std.num.min((try std.num.parse_u64(ends[1])).ok() ?? ask.to, size - 1)
+    }
+    ask
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str(text).view_of())?
+}
+
+priv fn refusal(ask: Ask, turn: u64) -> str {
+    if ask.fault == .Busy && turn <= 2 { return "503 Service Unavailable" }
+    if ask.fault == .Denied || (ask.fault == .Expired && ask.from >= EXPIRED_FROM) { return "403 Forbidden" }
+    ""
+}
+
+priv fn pace(ask: Ask, sent: u64) needs { std.sys.Clock } {
+    if ask.fault == .Slow { nap(400) }
+    if sent / PIECE != 5 { return }
+    if ask.fault == .Stall && ask.from >= STALL_FROM && ask.from < EXPIRED_FROM { nap(5_500) }
+    if ask.fault == .Hung && ask.from >= HUNG_FROM { nap(6_000) }
+}
+
+priv fn breaks(ask: Ask, turn: u64, sent: u64) -> bool { sent >= CUT_AT && ask.fault == .Cut && turn <= 4 }
+
+priv fn send_body(fd: std.os.Fd, site: Site, ask: Ask, turn: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let at = ask.from
+    while at <= ask.to {
+        if breaks(ask, turn, at - ask.from) { return false }
+        pace(ask, at - ask.from)
+        let end = std.num.min(at + PIECE, ask.to + 1)
+        std.sys.Net.send(fd, site.body.view_of()[at..end])?
+        at = end
+    }
+    true
+}
+
+priv fn reply(fd: std.os.Fd, site: Site, ask: Ask) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let turn = site.asked.fetch_add(1, .AcqRel) + 1
+    let no = refusal(ask, turn)
+    if !no.is_empty() { send_text(fd, "HTTP/1.1 $no\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?; return false }
+    if ask.fault == .Moved {
+        send_text(fd, "HTTP/1.1 302 Found\r\nLocation: /googlevideo.com/clean?clen=${site.body.len()}\r\nContent-Length: 0\r\n\r\n")?
+        return true
+    }
+    let size = site.body.len()
+    send_text(fd, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes ${ask.from}-${ask.to}/$size\r\nContent-Length: ${ask.to + 1 - ask.from}\r\n\r\n")?
+    send_body(fd, site, ask, turn)?
+}
+
+priv fn read_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        if std.sys.Net.recv(fd, mut got)? == 0 { return "" }
+        let text = (try got.to_str()).ok() ?? ""
+        if text.contains("\r\n\r\n") { return text }
+    }
+    ""
+}
+
+priv fn serve_line(fd: std.os.Fd, site: Site) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    while true {
+        let head = read_head(fd)?
+        if !head.is_empty() && air_ask(head) is .Some(ask) { let _ = reply_air(fd, site, ask)?; continue }
+        if head.is_empty() || !reply(fd, site, read_ask(head, site.body.len()))? { return }
+    }
+}
+
+priv fn attend(move fd: std.os.Fd, site: Site) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let _ = try serve_line(fd, site)
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn serve(listener: std.os.Fd, site: Site) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        attend(move fd, site)
+    }
+}
+
+priv const HANDS: u64 = 8
+priv const DECODERS: u64 = 6
+priv const SITE_TTL_NS: u64 = 60_000_000_000
+
+struct Booth {
+    reel: Reel
+    port: u16
+    size: u64
+}
+
+fn Booth.link(b: Booth, fault: str) -> str {
+    if fault.starts_with("/") { return fault.clone() }
+    if fault.starts_with("air") { return air_link(b.port, fault, "v") }
+    "http://127.0.0.1:${b.port}/googlevideo.com/$fault?clen=${b.size}&dur=20"
+}
+
+fn Booth.start(mut b: Booth, d: video.Deck, fault: str, sound: str, at_ms: u64) needs { audio.Native, std.sys.Clock, video.Chip } {
+    let source = Source { picture: b.link(fault), sound: if sound.starts_with("air") { air_link(b.port, sound, "a") } else { sound.clone() } }
+    b.reel.load(d, move source, at_ms)
+}
+
+fn Booth.run(mut b: Booth, d: video.Deck, ms: u64) -> Vec<(i64, i64)> needs { audio.Native, std.sys.Clock, video.Chip } {
+    let seen: Vec<(i64, i64)> = []
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        b.reel.turn(d)
+        if d.take() { seen.push((number_on(d), d.look().clock_us)) }
+        nap(2)
+    }
+    seen
+}
+
+priv fn number_in(pixels: [u8], width: u64) -> i64 {
+    let n: i64 = 0
+    let bit: i64 = 1
+    for i in 0u64..10 {
+        if pixels[(32 * width + i * 32 + 16) * 4 + 1] > 128 { n += bit }
+        bit *= 2
+    }
+    n
+}
+
+fn number_on(d: video.Deck) -> i64 needs { video.Chip } { d.show { pixels, w, _ => number_in(pixels, w) } ?? -1 }
+
+enum Act {
+    Load { fault: str, sound: str, at_ms: u64 },
+    Run { ms: u64 },
+    Seek { ms: u64 },
+    Pause { on: bool },
+    Speed { percent: u32 },
+    Stop,
+}
+
+struct Report {
+    seen: Vec<(i64, i64)> = []
+    look: video.Look = video.Look {}
+    sound: audio.Snapshot = audio.Snapshot {}
+    cue: Cue = Cue {}
+    trouble: Trouble = .None
+    over: bool = false
+}
+
+priv fn Booth.report(b: Booth, move seen: Vec<(i64, i64)>) -> Report {
+    Report { seen: move seen, look: b.reel.look, sound: b.reel.sound, cue: b.reel.cue, trouble: b.reel.trouble(), over: b.reel.is_over() }
+}
+
+priv fn Booth.perform(mut b: Booth, d: video.Deck, act: Act, mut out: Vec<Report>) needs { audio.Native, std.sys.Clock, video.Chip } {
+    match act {
+        .Load { fault, sound, at_ms } => b.start(d, fault, sound, at_ms)
+        .Seek { ms } => b.reel.seek(d, ms)
+        .Pause { on } => b.reel.set_paused(on)
+        .Speed { percent } => b.reel.set_speed(d, percent)
+        .Stop => d.stop()
+        .Run { ms } => {
+            let seen = b.run(d, ms)
+            out.push(b.report(move seen))
+        }
+    }
+}
+
+priv fn run_booth(d: video.Deck, mut b: Booth, listener: std.os.Fd, site: Site, acts: Vec<Act>) -> Vec<Report> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, http.Client, video.Chip, audio.Native } {
+    let out: Vec<Report> = []
+    scope {
+        let hands = [fork { serve(listener, site) } for _ in 0u64..HANDS]
+        let worker = fork { video.run_deck(d, DECODERS) }
+        for act in acts { b.perform(d, act, mut out) }
+        d.hang_up()
+        let _ = worker.join()
+        for h in move hands { std.tasks.Task.cancel(move h) }
+    }
+    out
+}
+
+priv fn play_here(clip: str, acts: Vec<Act>) -> Vec<Report> needs { std.sys.Host, std.tasks.Tasks, http.Client, video.Chip, audio.Native } {
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) else { return [] }
+    defer std.sys.Net.close_quiet(move listener)
+    let site = Site { body: std.sys.Fs.read(clip) ?? [], asked: std.sync.Atomic.new(0u64), began: std.sys.Clock.now() }
+    let d = video.Deck.open(std.sys.Env.var("FILM_BY_HAND") is .Some(_))
+    defer video.Deck.release(move d)
+    let .Some(reel) = Reel.open(false) else { return [] }
+    reel.set_volume(0, true)
+    let b = Booth { reel: move reel, port: std.sys.Net.local_port(listener) ?? 0, size: site.body.len() }
+    let out = run_booth(d, mut b, listener, site, acts)
+    let Booth { reel: r, .. } = move b
+    Reel.close(move r)
+    out
+}
+
+fn play(clip: str, acts: Vec<Act>) -> Vec<Report> needs { std.sys.Host, std.tasks.Tasks, video.Chip, audio.Native } {
+    let key = std.crypto.SipKey.from_bytes([7u8, 1, 6, 2, 5, 3, 4, 4, 3, 5, 2, 6, 1, 7, 0, 8])
+    provide { http.DnsLookup, tls.Disabled } {
+        provide { http.HostLookup.CachedWithKey(key, SITE_TTL_NS) } {
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { play_here(clip, acts) }
+        }
+    }
+}

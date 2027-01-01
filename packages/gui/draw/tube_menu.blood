@@ -1,0 +1,150 @@
+namespace gui
+
+pub const MENU_ROW: f32 = 40.0
+priv const MENU_W: f32 = 270.0
+priv const MENU_EDGE: f32 = 8.0
+
+pub struct MenuRow {
+    pub sign: str = ""
+    pub label: str = ""
+    pub note: str = ""
+    pub deeper: bool = false
+    pub msg: Msg = .Nothing
+}
+
+pub fn height_mark(tall: u64) -> str { if tall >= 2160 { "4K" } else if tall >= 720 { "HD" } else { "" } }
+
+priv fn State.quality_note(s: State) -> str {
+    let tall = s.film.height()
+    if s.film.pick > 0 { return "${tall}p" }
+    if tall > 0 { "Auto (${tall}p)" } else { "Auto" }
+}
+
+priv fn on_off(on: bool) -> str { if on { "On" } else { "Off" } }
+
+fn to_player(move what: PlayerMsg) -> Msg { .Tube(.Player(what)) }
+
+priv fn State.main_rows(s: State) -> Vec<MenuRow> {
+    [
+        MenuRow { sign: "auto", label: "Autoplay", note: on_off(s.tube.kept.autoplay), msg: .Tube(.Autoplay) },
+        MenuRow { sign: "pip", label: "Picture in picture", msg: .Tube(.Pip) },
+        MenuRow { sign: "repeat", label: "Loop", note: on_off(s.loops()), msg: to_player(.Loop) },
+        MenuRow { sign: "captions", label: "Captions", note: s.captions_note(), deeper: true, msg: to_player(.Menu(.Captions)) },
+        MenuRow { sign: "speed", label: "Playback speed", note: speed_name(s.core.play.speed), deeper: true, msg: to_player(.Menu(.Speed)) },
+        MenuRow { sign: "tune", label: "Quality", note: s.quality_note(), deeper: true, msg: to_player(.Menu(.Quality)) },
+    ]
+}
+
+priv fn checked(on: bool) -> str { if on { "tick" } else { "" } }
+
+priv fn State.speed_rows(s: State) -> Vec<MenuRow> { [MenuRow { sign: checked(s.core.play.speed == x), label: speed_name(x), msg: to_player(.Speed(x)) } for x in speeds()] }
+
+priv fn State.quality_rows(s: State) -> Vec<MenuRow> {
+    let on = if s.film.pick == 0 { 0u64 } else { s.film.height() }
+    let out: Vec<MenuRow> = [MenuRow { sign: checked(on == 0), label: if s.film.pick == 0 { s.quality_note() } else { "Auto" }, msg: .Tube(.Height(0)) }]
+    for x in s.film.heights { out.push(MenuRow { sign: checked(on == x), label: "${x}p", note: height_mark(x), msg: .Tube(.Height(x)) }) }
+    out
+}
+
+priv fn State.caption_rows(s: State) -> Vec<MenuRow> {
+    let c = s.tube.player.captions
+    if c.state != .Ready { return [MenuRow { label: if c.state == .Unasked { "Play the video first" } else { s.captions_note() } }] }
+    let out: Vec<MenuRow> = [MenuRow { sign: checked(!s.tube.kept.captions), label: "Off", msg: to_player(.CaptionsOff) }]
+    for i in 0..c.tracks.len() { out.push(MenuRow { sign: checked(s.tube.kept.captions && c.at == i), label: c.tracks[i].name.clone(), msg: to_player(.Track(i)) }) }
+    out
+}
+
+pub fn State.menu_rows(s: State) -> Vec<MenuRow> {
+    match s.tube.player.menu {
+        .Shut => []
+        .Main => s.main_rows()
+        .Speed => s.speed_rows()
+        .Quality => s.quality_rows()
+        .Captions => s.caption_rows()
+    }
+}
+
+priv fn State.menu_title(s: State) -> str {
+    match s.tube.player.menu { .Speed => "Playback speed", .Quality => "Quality", .Captions => "Captions", _ => "" }
+}
+
+priv fn State.menu_head(s: State) -> f32 { if s.menu_title().is_empty() { 0.0 } else { 44.0 } }
+
+priv fn State.menu_room(s: State) -> f32 {
+    let (_, h) = s.player_size()
+    std.f32.max(h - 76.0 - MENU_EDGE * 3.0 - s.menu_head(), MENU_ROW * 2.0)
+}
+
+pub fn State.menu_most(s: State) -> f32 { std.f32.max(s.menu_rows().len().to_f32() * MENU_ROW - s.menu_room(), 0.0) }
+
+pub fn State.menu_rect(s: State) -> ui.Rect {
+    let ((x, y), (w, h)) = (s.player_spot(), s.player_size())
+    let tall = std.f32.min(s.menu_rows().len().to_f32() * MENU_ROW, s.menu_room()) + s.menu_head() + MENU_EDGE * 2.0
+    ui.Rect { x: x + w - MENU_W - 12.0, y: std.f32.max(y + h - 72.0 - tall, 4.0), w: MENU_W, h: tall }
+}
+
+priv fn draw_menu_row(mut v: ui.View<Msg>, look: Covers, i: u64, x: MenuRow) {
+    let over = if x.msg == .Nothing { bare() } else { ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(CHIP_OVER)), pressed_bg: .Some(ink(0x4a383c)) } }
+    v.stack_at("row", i, ui.Box { h: px(MENU_ROW) }) { v =>
+        unseen(mut v, "b", if x.note.is_empty() { x.label } else { "${x.label}, ${x.note}" }, over, x.msg.clone())
+        v.row("in", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { v =>
+            v.decorative()
+            if x.sign.is_empty() { v.spacer("i", px(20.0), px(1.0)) } else { sign(mut v, look, "i", x.sign, 20.0, 18.0, PALE) }
+            line(mut v, "t", x.label, .Fill, type_of(14.0, REGULAR, PALE))
+            if !x.note.is_empty() { word(mut v, "n", x.note, type_of(13.0, REGULAR, GREY)) }
+            if x.deeper { sign(mut v, look, "d", "right", 14.0, 11.0, GREY) }
+        }
+    }
+}
+
+priv fn draw_menu_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let title = s.menu_title()
+    if title.is_empty() { return }
+    v.stack("head", ui.Box { h: px(44.0) }) { v =>
+        unseen(mut v, "b", "Back to settings", ui.Style { hover_bg: .Some(ink(CHIP_OVER)), ..bare() }, to_player(.Menu(.Main)))
+        v.row("in", ui.Box { h: px(43.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { v =>
+            v.decorative()
+            sign(mut v, look, "i", "left", 20.0, 13.0, PALE)
+            line(mut v, "t", title, .Fill, type_of(14.5, MEDIUM, PALE))
+        }
+        v.col("edge", ui.Box { h: .Fill, justify: .End }) { v => v.rect("l", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(ink(0x45353a)) }) }) }
+    }
+}
+
+priv fn draw_menu_rows(mut v: ui.View<Msg>, look: Covers, s: State, room: f32) {
+    let rows = s.menu_rows()
+    let first = (s.tube.player.menu_off / MENU_ROW).to_u64()
+    let end = std.num.min(((s.tube.player.menu_off + room) / MENU_ROW).ceil().to_u64(), rows.len())
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * MENU_ROW - s.tube.player.menu_off, sticky: .None, count: rows.len() }
+    v.list("rows", ui.Box { h: px(room), style: v.style(ui.Style { clip_children: true }) }, at) { v =>
+        for i in first..end { draw_menu_row(mut v, look, i, rows[i]) }
+    }
+}
+
+fn draw_menu(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.tube.player.menu == .Shut { return }
+    let r = s.menu_rect()
+    unseen(mut v, "shade", "Close the settings", bare(), to_player(.Menu(.Shut)))
+    v.col("menu", ui.Box { w: px(r.x + r.w), h: px(r.y + r.h), pad: pad(r.x, r.y, 0.0, 0.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { v =>
+        let st = ui.Style { radius: 12.0, bg: .Some(ink(CHIP)), clip_children: true, shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
+        v.col("panel", ui.Box { w: px(r.w), h: px(r.h), gap: 0.0, pad: ui.Insets.xy(0.0, MENU_EDGE), style: v.style(st) }) { v =>
+            draw_menu_head(mut v, look, s)
+            draw_menu_rows(mut v, look, s, r.h - s.menu_head() - MENU_EDGE * 2.0)
+        }
+        v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(to_player(.MenuRoll(dy))) } else { .Pass } }
+    }
+}
+
+fn draw_catcher(mut v: ui.View<Msg>) {
+    v.col("keys", ui.Box { w: px(1.0), h: px(1.0) }) { _v => }
+    v.on_input { move e => catch_key(e.kind) }
+}
+
+fn catch_key(kind: ui.InputKind) -> ui.Reply<Msg> {
+    match kind {
+        .Key { key: .Space, repeat: true } => .Take
+        .KeyUp { key: .Space } => .Send(to_player(.HoldUp))
+        .Blur | .Cancel => .Send(to_player(.HoldOff))
+        _ => .Pass
+    }
+}

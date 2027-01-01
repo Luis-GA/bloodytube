@@ -1,0 +1,144 @@
+namespace gui
+
+priv const CUTS_MOST: u64 = 200
+priv const SPAN_MOST: u64 = 720
+priv const CUT_HEAD: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub struct Cut {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub ms: u64 = 0
+    pub blend: bool = false
+    pub wipe: bool = false
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+pub struct Moving {
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub cuts: Vec<Cut> = []
+    pub bytes: Vec<u8> = []
+}
+
+pub struct Easel {
+    pub pixels: Vec<u8> = []
+    pub next: u64 = 0
+}
+
+priv fn number_at(b: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..size { n = n | b[at + i].to_u64() << (i * 8) }
+    n
+}
+
+priv fn is_part(b: [u8], at: u64, name: [u8]) -> bool { std.bytes.eq(b[at..at + 4], name) }
+
+priv fn read_cut(b: [u8], at: u64, end: u64) -> Cut {
+    let how = b[at + 15]
+    Cut {
+        x: number_at(b, at, 3) * 2, y: number_at(b, at + 3, 3) * 2, w: number_at(b, at + 6, 3) + 1, h: number_at(b, at + 9, 3) + 1
+        ms: std.num.max(number_at(b, at + 12, 3), 20), blend: how & 2 == 0, wipe: how & 1 != 0, from: at + CUT_HEAD, to: end
+    }
+}
+
+priv fn Moving.holds(m: Moving, c: Cut) -> bool { c.x + c.w <= m.wide && c.y + c.h <= m.high && m.cuts.len() < CUTS_MOST }
+
+priv fn Moving.read_size(mut m: Moving, b: [u8], at: u64, end: u64) -> bool {
+    if end - at < 18 || m.wide > 0 { return false }
+    m.wide = number_at(b, at + 12, 3) + 1
+    m.high = number_at(b, at + 15, 3) + 1
+    m.wide <= SPAN_MOST && m.high <= SPAN_MOST
+}
+
+priv fn Moving.take_cut(mut m: Moving, b: [u8], at: u64, end: u64) -> bool {
+    if end - at < 16 + CUT_HEAD { return false }
+    let cut = read_cut(b, at + 8, end)
+    if !m.holds(cut) { return false }
+    m.cuts.push(cut)
+    true
+}
+
+priv fn Moving.read_part(mut m: Moving, b: [u8], at: u64, end: u64) -> bool {
+    if is_part(b, at, b"VP8X") { return m.read_size(b, at, end) }
+    if is_part(b, at, b"ANMF") { m.take_cut(b, at, end) } else { true }
+}
+
+priv fn Moving.read_parts(mut m: Moving, b: [u8]) -> bool {
+    let at: u64 = 12
+    while at + 8 <= b.len() {
+        let end = at + 8 + number_at(b, at + 4, 4)
+        if end > b.len() || !m.read_part(b, at, end) { return false }
+        at = end + end % 2
+    }
+    m.cuts.len() > 1
+}
+
+pub fn read_moving(move bytes: Vec<u8>) -> Option<Moving> {
+    let m = Moving {}
+    let b = bytes.view_of()
+    if b.len() < 30 || !is_part(b, 0, b"RIFF") || !is_part(b, 8, b"WEBP") { return .None }
+    if !m.read_parts(b) { return .None }
+    m.bytes = move bytes
+    .Some(move m)
+}
+
+priv fn push_number(mut out: Vec<u8>, n: u64, size: u64) { for i in 0..size { out.push((n >> (i * 8) & 255).to_u8()) } }
+
+priv fn wrap_cut(b: [u8], c: Cut) -> Vec<u8> {
+    let clear = is_part(b, c.from, b"ALPH")
+    let out: Vec<u8> = Vec.with_capacity(c.to - c.from + 32)
+    out.push_bytes(b"RIFF")
+    push_number(mut out, c.to - c.from + 4 + if clear { 18 } else { 0 }, 4)
+    out.push_bytes(b"WEBP")
+    if clear {
+        out.push_bytes(b"VP8X")
+        push_number(mut out, 10, 4)
+        push_number(mut out, 16, 4)
+        push_number(mut out, c.w - 1, 3)
+        push_number(mut out, c.h - 1, 3)
+    }
+    out.push_bytes(b[c.from..c.to])
+    out
+}
+
+@overflow(wrap)
+priv fn lay_pixel(mut to: Vec<u8>, at: u64, from: [u8], i: u64) {
+    let a = from[i + 3].to_u32()
+    for k in 0u64..3 { to[at + k] = ((from[i + k].to_u32() * a + to[at + k].to_u32() * (255 - a) + 127) / 255).to_u8() }
+    to[at + 3] = 255
+}
+
+priv fn Easel.lay(mut e: Easel, m: Moving, c: Cut, pixels: [u8]) {
+    for y in 0..c.h {
+        let to = ((c.y + y) * m.wide + c.x) * 4
+        let row = pixels[y * c.w * 4..(y + 1) * c.w * 4]
+        for x in 0..c.w {
+            if c.blend && row[x * 4 + 3] == 0 { continue }
+            lay_pixel(mut e.pixels, to + x * 4, row, x * 4)
+        }
+    }
+}
+
+priv fn Easel.wipe(mut e: Easel, m: Moving, c: Cut) {
+    for y in 0..c.h {
+        let to = ((c.y + y) * m.wide + c.x) * 4
+        for i in to..to + c.w * 4 { e.pixels[i] = if i % 4 == 3 { 255 } else { 0 } }
+    }
+}
+
+pub fn Easel.develop(mut e: Easel, m: Moving) -> bool {
+    let at = e.next % m.cuts.len()
+    if e.pixels.is_empty() { e.pixels = Vec.zeroed_u8(m.wide * m.high * 4) }
+    if e.next > 0 && m.cuts[(at + m.cuts.len() - 1) % m.cuts.len()].wipe { e.wipe(m, m.cuts[(at + m.cuts.len() - 1) % m.cuts.len()]) }
+    let c = m.cuts[at]
+    let made = (try image.decode(wrap_cut(m.bytes.view_of(), c).view_of(), image.Caps.default())).ok()
+    let .Some(img) = move made else { return false }
+    if img.w.to_u64() != c.w || img.h.to_u64() != c.h { return false }
+    e.lay(m, c, img.pixels.view_of())
+    e.next += 1
+    true
+}

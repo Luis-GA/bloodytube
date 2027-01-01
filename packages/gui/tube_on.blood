@@ -1,0 +1,317 @@
+namespace gui
+
+fn close_broad(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.film.broad = false
+    if s.tube.full { cmds.fullscreen() }
+    s.tube.full = false
+}
+
+priv fn switch_side(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    close_broad(mut s, mut cmds)
+    cmds.focus(ui.Id.none())
+    s.tube.on = !s.tube.on
+    s.begin_cross()
+    if !s.tube.on { return s.pick_up_music() }
+    s.rest_music()
+    if s.staged() { s.core.drawer = s.under }
+    if !s.tube.here.asked { s.load_spot() }
+    if s.tube.own.asked { s.hurry_own() } else { s.load_own() }
+}
+
+fn State.put_down_music(mut s: State) { if !s.core.tube.on { s.tube.sang = s.tube.sang || s.sounding() } }
+
+priv fn State.rest_music(mut s: State) {
+    if s.core.tube.on || !s.sounding() { return }
+    s.put_down_music()
+    tell_core(mut s, .Rest)
+}
+
+priv fn State.pick_up_music(mut s: State) {
+    if s.core.tube.on { tell_core(mut s, .TradeSides) }
+    if std.mem.replace(mut s.tube.sang, false) && !s.sounding() { tell_core(mut s, .TogglePlay) }
+}
+
+fn visit_spot(mut s: State, spot: Spot) {
+    let again = spot.kind == .Shorts && s.tube.here.spot.kind == .Shorts
+    if s.tube.here.spot != spot && !again { s.tube.leave(Shown { spot: spot.clone() }) }
+    s.load_spot()
+}
+
+fn State.show_watch(mut s: State, video: core.Video) {
+    let spot = Spot { kind: .Watch, id: video.id.clone() }
+    if s.tube.here.spot == spot { return }
+    s.tube.leave(Shown { spot, video: video.clone(), asked: true })
+}
+
+priv fn Shown.line(x: Shown) -> Vec<core.Video> {
+    if x.spot.kind != .List { return [] }
+    [v.clone() for v in x.items if !v.live]
+}
+
+priv fn State.plays_well(s: State, id: str) -> bool { s.core.tube.on && s.core.now_id() == id && s.core.play.status != .Failed }
+
+priv fn open_video(mut s: State, video: core.Video) {
+    let line = s.tube.here.line()
+    let line_of = if line.is_empty() { "" } else { s.tube.here.spot.id.clone() }
+    start_video(mut s, video, line)
+    s.tube.line_of = line_of
+}
+
+fn start_video(mut s: State, video: core.Video, line: Vec<core.Video>) {
+    s.tube.line = line.clone()
+    s.tube.line_of = ""
+    s.tube.reels.playing = ""
+    if !s.plays_well(video.id) {
+        s.put_down_music()
+        tell_core(mut s, .PlayVideo(video.clone()))
+        s.pour(FILM_SPOT)
+    }
+    s.show_watch(video)
+    s.wake_controls()
+}
+
+priv fn open_item(mut s: State, x: core.Video) {
+    match x.kind {
+        .Channel => visit_spot(mut s, channel_spot(x.id, x.title))
+        .List => visit_spot(mut s, Spot { kind: .List, id: x.id.clone(), name: x.title.clone() })
+        .Short => if s.tube.here.spot.kind == .List { open_video(mut s, x) } else { open_reels(mut s, x) }
+        _ => open_video(mut s, x)
+    }
+}
+
+pub fn State.music_rests(s: State) -> bool { s.tube.on && !s.core.tube.on }
+
+fn wakes_music(msg: core.Msg) -> bool { msg is .TogglePlay | .Next | .Prev | .SeekBy(_) | .SeekTo(_) }
+
+fn State.pass_on(mut s: State, move told: core.Msg) {
+    if s.music_rests() && wakes_music(told) { return }
+    if s.on_shorts() && told is .Next | .Prev { return s.move_reel(if told is .Next { 1 } else { -1 }) }
+    tell_core(mut s, move told)
+}
+
+priv fn State.take_up_video(mut s: State) {
+    if !s.tube.here.is_film() { return }
+    s.put_down_music()
+    tell_core(mut s, .TradeSides)
+}
+
+fn press_play(mut s: State) {
+    if s.music_rests() { s.take_up_video() }
+    if s.music_rests() { return }
+    if !s.sounding() && s.watching() && !s.tube.pip { s.pour(FILM_SPOT) }
+    tell_core(mut s, .TogglePlay)
+}
+
+fn like_video(mut s: State) {
+    let id = s.tube.playing.clone()
+    if id.is_empty() { return }
+    let liked = !s.likes_video(id)
+    s.tube.kept.likes = without(s.tube.kept.likes, id)
+    if liked {
+        put_first(mut s.tube.kept.likes, s.shown_video())
+        s.tube.kept.dislikes = [x.clone() for x in s.tube.kept.dislikes if x != id]
+    }
+    s.tube.owes = true
+    if s.is_member() { s.errands.push(.Core(.Rate { video_id: id, liked })) }
+}
+
+priv fn follow_channel(mut s: State, channel: core.Video) {
+    if channel.id.is_empty() { return }
+    if s.core.account == .Waiting { s.core.toast = "Still signing in. Try again in a moment"; return }
+    let on = !s.follows(channel.id)
+    if s.is_member() { s.tell_follow(channel, on) } else { s.keep_follow(channel, on) }
+}
+
+priv fn show_playing(mut s: State) {
+    if s.core.tube.on { return s.show_watch(s.tube.watch.video.clone()) }
+    s.tube.on = false
+    s.begin_cross()
+    s.pick_up_music()
+    if !s.staged() { s.under = s.core.drawer; tell_core(mut s, .ToggleDrawer(.Now)) }
+}
+
+fn State.wake_controls(mut s: State) {
+    s.tube.near = true
+    s.tube.near_ns = s.now_ns
+}
+
+fn near(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.wake_controls()
+    s.tube.near_rev += 1
+    cmds.after(std.time.millis(NEAR_MS), .Tube(.Far(s.tube.near_rev)))
+}
+
+priv fn flip_autoplay(mut s: State) {
+    s.tube.kept.autoplay = !s.tube.kept.autoplay
+    s.tube.owes = true
+    s.line_up_videos()
+}
+
+priv fn on_tube_page(mut s: State, told: TubeMsg) {
+    match told {
+        .Visit(spot) => visit_spot(mut s, spot)
+        .Open(video) => open_item(mut s, video)
+        .Tab(params) => {
+            s.tube.here.spot.params = params.clone()
+            s.load_spot()
+        }
+        .Retry => {
+            s.load_spot()
+            s.hurry_own()
+        }
+        other => on_tube_look(mut s, other)
+    }
+}
+
+priv fn on_tube_look(mut s: State, told: TubeMsg) {
+    match told {
+        .About => s.tube.open_about = !s.tube.open_about
+        .Guide => s.fold()
+        .Height(tall) => pick_height(mut s, tall)
+        other => on_tube_rest(mut s, other)
+    }
+}
+
+priv fn on_tube_rest(mut s: State, told: TubeMsg) {
+    match told {
+        .Unfold(crew) => s.unfold(crew)
+        .PlayAll(mixed) => play_whole(mut s, mixed)
+        .Sift(by) => on_sift(mut s, by)
+        other => on_reel(mut s, other)
+    }
+}
+
+priv fn on_reel(mut s: State, told: TubeMsg) {
+    match told {
+        .Reel(by) => s.move_reel(by)
+        .Wheel(by) => s.wheel_reel(by)
+        .Beside => s.tube.reels.open = !s.tube.reels.open
+        _ => show_playing(mut s)
+    }
+}
+
+priv fn pick_height(mut s: State, tall: u64) {
+    s.film.pick = tall
+    if s.tube.player.menu == .Quality { s.tube.player.menu = .Main }
+}
+
+priv fn on_watch(mut s: State, told: TubeMsg) {
+    match told {
+        .Like => like_video(mut s)
+        .Follow(channel) => follow_channel(mut s, channel)
+        .Autoplay => flip_autoplay(mut s)
+        other => on_tube_page(mut s, other)
+    }
+}
+
+priv fn go_far(mut s: State, rev: u64) { if rev == s.tube.near_rev { s.tube.near = false } }
+
+priv fn on_near(mut s: State, told: TubeMsg, mut cmds: ui.Cmds<Msg>) {
+    match told {
+        .Press => press_video(mut s, mut cmds)
+        .Far(rev) => go_far(mut s, rev)
+        .CheckOwn => s.tube.own.timer_ns = 0
+        other => on_watch(mut s, other)
+    }
+}
+
+fn on_tube(mut s: State, told: TubeMsg, mut cmds: ui.Cmds<Msg>) {
+    match told {
+        .Switch => switch_side(mut s, mut cmds)
+        .Near => near(mut s, mut cmds)
+        .Pip => flip_pip(mut s, mut cmds)
+        .Player(what) => on_player(mut s, what, mut cmds)
+        other => on_near(mut s, other, mut cmds)
+    }
+}
+
+fn is_tube_turn(m: Msg) -> bool {
+    m is .Ask(_) | .AskSettled(_) | .AskNow | .ClearAsk | .FocusAsk | .Back | .Ahead | .Scroll(_) | .SideScroll(_) | .Escape | .Broad | .FullScreen | .Stage
+}
+
+priv fn ask_tube(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let text = s.tube.ask.trim()
+    if text.is_empty() { return }
+    cmds.focus(ui.Id.none())
+    visit_spot(mut s, Spot { kind: .Found, id: text })
+}
+
+priv fn wander_tube(mut s: State, back: bool, mut cmds: ui.Cmds<Msg>) {
+    close_broad(mut s, mut cmds)
+    let next = if back { (try s.tube.back.pop()).ok() } else { (try s.tube.ahead.pop()).ok() }
+    let .Some(dest) = next else { return }
+    let was = std.mem.replace(mut s.tube.here, move dest)
+    if back { s.tube.ahead.push(move was) } else { s.tube.back.push(move was) }
+    s.tube.page_turn += 1
+    s.settle_here()
+}
+
+priv fn State.settle_list(mut s: State, was_loading: bool) {
+    if s.tube.here.items.is_empty() { return s.load_spot() }
+    if was_loading { s.grow_tube() }
+}
+
+priv fn State.settle_here(mut s: State) {
+    let was_loading = std.mem.replace(mut s.tube.here.loading, false)
+    if s.tube.here.spot.kind == .Found { s.tube.ask = s.tube.here.spot.id.clone() }
+    if s.tube.here.spot.kind == .Shorts { return s.back_to_reels() }
+    if s.tube.here.spot.kind != .Watch { return s.settle_list(was_loading) }
+    if s.tube.here.spot.id == s.tube.playing { return }
+    let video = s.tube.here.video.clone()
+    s.tube.line = []
+    s.put_down_music()
+    tell_core(mut s, .PlayVideo(video))
+}
+
+fn set_tube_broad(mut s: State, mut cmds: ui.Cmds<Msg>, full: bool) {
+    if !s.tube.here.is_film() { return }
+    if s.film.broad && s.tube.full == full { return close_broad(mut s, mut cmds) }
+    if s.tube.full != full { cmds.fullscreen() }
+    s.tube.full = full
+    s.film.broad = true
+}
+
+priv fn on_tube_ask(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Ask(text) => s.tube.ask = move text
+        .AskNow => ask_tube(mut s, mut cmds)
+        .AskSettled(_) => {}
+        .ClearAsk => {
+            s.tube.ask = ""
+            cmds.focus(tube_field())
+        }
+        _ => {
+            close_broad(mut s, mut cmds)
+            cmds.focus(tube_field())
+        }
+    }
+}
+
+fn on_tube_turn(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Back => wander_tube(mut s, true, mut cmds)
+        .Ahead => wander_tube(mut s, false, mut cmds)
+        .Scroll(by) => {
+            s.tube.here.off = roll(s.tube.here.off, by, s.tube_most())
+            s.grow_tube()
+        }
+        .Stage => show_playing(mut s)
+        other => on_tube_size(mut s, move other, mut cmds)
+    }
+}
+
+priv fn escape_tube(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.tube.player.menu != .Shut { s.tube.player.menu = .Shut; return }
+    if s.film.broad { return close_broad(mut s, mut cmds) }
+    cmds.focus(ui.Id.none())
+}
+
+priv fn on_tube_size(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Broad => set_tube_broad(mut s, mut cmds, false)
+        .FullScreen => set_tube_broad(mut s, mut cmds, true)
+        .SideScroll(by) => s.roll_guide(by)
+        .Escape => escape_tube(mut s, mut cmds)
+        other => on_tube_ask(mut s, move other, mut cmds)
+    }
+}

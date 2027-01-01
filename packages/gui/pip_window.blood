@@ -1,0 +1,130 @@
+namespace gui
+
+@repr(C)
+@derive(Copy)
+pub struct FloatFacts {
+    px: f32 = 0.0
+    py: f32 = 0.0
+    held: u32 = 0
+    frame: Frame = Frame {}
+    area: Frame = Frame {}
+}
+
+fn declare_windows(mut sh: ui.app.Shell<Pane, Msg>, s: State, opening: ui.Size, wake: i32) {
+    sh.window_with(Pane.Main, "BloodyTube", ui.app.WindowSpec { kind: .Standard { initial_size: opening, min: .Some(ui.Size.new(560.0, 530.0)) }, capacity: 1024, motion: if s.calm { .Reduced } else { .Full } })
+    sh.on_change { i => .Resized { w: i.w, h: i.h, scale: i.scale, awake: i.focused } }
+    declare_float(mut sh, s)
+    if wake >= 0 { sh.fd(wake, .Pump) }
+}
+
+fn draw_pane(mut v: ui.View<Msg>, look: Covers, small: Covers, s: State, pane: Pane) { if pane == .Float { draw_float(mut v, small, s) } else { draw(mut v, look, s) } }
+
+priv fn declare_float(mut sh: ui.app.Shell<Pane, Msg>, s: State) {
+    if !s.tube.pip || !s.floating.ready { return }
+    let f = s.floating.frame
+    let kind = ui.app.WindowKind.FloatingPanel { size: ui.Size.new(f.w, f.h), origin: .Some(ui.app.Point.new(f.x, f.y)), focus: ui.PanelFocus.NoKey }
+    sh.window_with(Pane.Float, "Picture in picture", ui.app.WindowSpec { kind, capacity: 256 })
+    sh.on_change { i => .Pip(.Sized { w: i.w, h: i.h, scale: i.scale }) }
+}
+
+priv fn screen_area(mut r: ui.app.Runner<Pane, Msg>) -> Frame needs { ui.WindowHost } {
+    let area = Frame { w: 1280.0, h: 800.0 }
+    let _ = r.with_window(Pane.Main) { mut w =>
+        if w.window_display() is .Some(d) {
+            let seen = d.visible_rect()
+            area = Frame { x: seen.x, y: seen.y, w: seen.w, h: seen.h }
+        }
+    }
+    area
+}
+
+priv fn State.ready_float(mut s: State, area: Frame) {
+    let shape = s.film_shape()
+    let f = first_frame(area, s.floating.last, s.prefs.pip_width.to_f32(), shape, on_mac())
+    s.floating = Floating { frame: f, last: .Some(f), shape, w: f.w, h: f.h, scale: s.scale, ready: true, at: s.floating.at }
+}
+
+priv fn retire_float(mut s: State, mut small: Covers) needs { Glass } {
+    s.floating = Floating { last: s.floating.last, at: s.floating.at }
+    s.flow.ticking = false
+    small.empty()
+    Glass.look_again()
+}
+
+priv fn close_float(mut r: ui.app.Runner<Pane, Msg>, mut s: State, mut small: Covers) needs { Glass } {
+    if std.mem.replace(mut s.floating.home, false) { Glass.float_home() }
+    if !s.floating.ready { return }
+    if r.is_open(Pane.Float) { r.wake_now() } else { retire_float(mut s, mut small) }
+}
+
+priv fn place_float(mut s: State, f: Frame) needs { Glass } {
+    Glass.float_place(f.x, f.y, f.w, f.h)
+    s.floating.last = .Some(f)
+}
+
+priv fn FloatFacts.outside(k: FloatFacts) -> bool {
+    let f = k.frame
+    k.px < f.x || k.px > f.x + f.w || k.py < f.y || k.py > f.y + f.h
+}
+
+fn State.let_float_go(mut s: State, facts: FloatFacts) {
+    s.floating.pulling = false
+    if facts.outside() { s.floating.over = false }
+}
+
+priv fn pull_float(mut s: State, facts: FloatFacts) needs { Glass } {
+    if facts.held == 0 { s.floating.pulling = false }
+    if !s.floating.pulling { s.let_float_go(facts); s.floating.grab = .None; return }
+    if s.floating.grab is .Some(g) { return place_float(mut s, g.moved(facts.px, facts.py, facts.area)) }
+    s.floating.grab = .Some(Grab { corner: s.floating.pull, px: facts.px, py: facts.py, frame: facts.frame })
+}
+
+priv fn move_float(mut s: State) needs { Glass } {
+    let held = s.floating.pulling || s.floating.grab is .Some(_)
+    if !held && !s.wants_new_shape() { return }
+    let facts = FloatFacts {}
+    if Glass.float_look(mut facts) == 0 { s.floating.pulling = false; s.floating.grab = .None; return }
+    if held { return pull_float(mut s, facts) }
+    s.floating.shape = s.film_shape()
+    place_float(mut s, reshaped(facts.frame, s.floating.shape, facts.area))
+}
+
+priv fn open_float(mut r: ui.app.Runner<Pane, Msg>, mut s: State) needs { ui.WindowHost } {
+    if r.has_open_error(Pane.Float) {
+        s.tube.pip = false
+        s.core.toast = "The small window did not open"
+        return
+    }
+    if !s.floating.ready { s.ready_float(screen_area(mut r)) }
+    r.wake_now()
+}
+
+priv fn paint_float(mut r: ui.app.Runner<Pane, Msg>, mut small: Covers, scale: f32) needs { ui.WindowHost } {
+    let changed = false
+    let _ = r.with_window(Pane.Float) { mut w =>
+        for id in small.rescale(scale) { w.release_image(id); changed = true }
+        if upload_signs(mut w, mut small) { changed = true }
+        let _ = w.set_cursor(if small.over_edge.get() { .ResizeEW } else { .Default })
+    }
+    if changed { r.invalidate(Pane.Float) }
+}
+
+fn tend_float(mut r: ui.app.Runner<Pane, Msg>, mut s: State, mut small: Covers) needs { ui.WindowHost, Glass } {
+    if !s.tube.pip { return close_float(mut r, mut s, mut small) }
+    if !r.is_open(Pane.Float) { return open_float(mut r, mut s) }
+    if !s.floating.dressed { Glass.float_dress() }
+    s.floating.dressed = true
+    let over = s.floating.over
+    move_float(mut s)
+    if s.floating.over != over { r.invalidate(Pane.Float) }
+    paint_float(mut r, mut small, s.floating.scale)
+}
+
+fn carry_picture(mut r: ui.app.Runner<Pane, Msg>, b: Booth, mut p: Projector, mut s: State) needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip } {
+    let to: Pane = if s.tube.pip && r.is_open(Pane.Float) { .Float } else { .Main }
+    if to == s.floating.at { return }
+    let _ = r.with_window(s.floating.at) { mut w => w.clear_external(FILM_SLOT) }
+    s.floating.at = to
+    let _ = r.with_window(to) { mut w => p.rehang(b, mut w) }
+    r.invalidate(to)
+}

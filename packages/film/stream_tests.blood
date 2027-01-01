@@ -1,0 +1,224 @@
+namespace film
+
+const CLIP: str = "packages/video/fixtures/count.mp4"
+priv const VP9_CLIP: str = "packages/video/fixtures/count.webm"
+priv const HUM: str = "packages/video/fixtures/hum.webm"
+
+priv fn load(fault: str, sound: str, at_ms: u64) -> Act { .Load { fault: fault.clone(), sound: sound.clone(), at_ms } }
+
+priv fn is_near(last: i64, n: i64, off: i64) -> bool { n > last && off >= -20_000 && off <= 200_000 }
+
+priv fn in_step(r: Report) -> bool {
+    let last: i64 = -1
+    let late: u64 = 0
+    for (n, clock_us) in r.seen {
+        let off = clock_us - n * 33_333
+        if !is_near(last, n, off) { dbg((last, n, off)); return false }
+        if off > 100_000 { late += 1 }
+        last = n
+    }
+    !r.seen.is_empty() && late <= 8 * r.look.stalls
+}
+
+priv fn first(r: Report) -> i64 { if r.seen.is_empty() { -1 } else { r.seen[0].0 } }
+
+priv fn last(r: Report) -> i64 { if r.seen.is_empty() { -1 } else { r.seen[r.seen.len() - 1].0 } }
+
+priv fn tell(name: str, r: Report) {
+    dbg((name.clone(), r.seen.len(), first(r), last(r)))
+    let _ = dbg((r.look, r.sound.state, r.sound.pos_ms, r.cue))
+}
+
+priv fn plays_through(fault: str, at_ms: u64, wait_ms: u64) -> video.Look needs { std.sys.Host, std.tasks.Tasks, audio.Native, video.Chip } {
+    let got = play(CLIP, [load(fault, HUM, at_ms), .Run { ms: wait_ms }])
+    tell(fault, got[0])
+    assert got[0].over
+    assert first(got[0]) == (at_ms * 30 / 1000).to_i64() && last(got[0]) == 599
+    assert in_step(got[0])
+    got[0].look
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream clean: every picture in step with the sound to the very end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let look = plays_through("clean", 0, 23_000)
+        assert look.dropped <= 6 && look.stalls == 0
+        assert look.reading.width == 320 && look.reading.height == 192 && look.reading.dur_us == 20_000_000
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream cut: a line dropped three times is picked up without a stall" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let look = plays_through("cut", 0, 25_000)
+        assert look.stalls == 0
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream busy and moved: refusals and redirects are followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let _ = plays_through("busy", 16_000, 12_000)
+        let _ = plays_through("moved", 16_000, 8_000)
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream stall: sound waits with the picture and both go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let look = plays_through("stall", 2_000, 25_000)
+        assert look.stalls >= 1
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream slow: a line slower than the film pauses to refill and still finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let look = plays_through("slow", 14_000, 26_000)
+        assert look.stalls >= 1
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream denied: a refused address is reported as lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [load("denied", HUM, 0), .Run { ms: 4_000 }])
+        tell("denied", got[0])
+        assert got[0].trouble == .Lost && got[0].seen.is_empty() && got[0].cue.holding
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream expired: a fresh address carries on from the same place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [load("expired", HUM, 0), .Run { ms: 9_000 }, load("clean", HUM, 4_000), .Run { ms: 3_000 }])
+        tell("expired", got[0])
+        tell("renewed", got[1])
+        assert got[0].trouble == .Lost && last(got[0]) > 60 && in_step(got[0])
+        assert got[0].cue.holding && got[0].sound.pos_ms < 6_300
+        assert got[1].trouble == .None && first(got[1]) == 120 && last(got[1]) > 180 && in_step(got[1])
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream seek: lands on the exact picture forward, back and in a burst" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [
+            load("clean", HUM, 0), .Run { ms: 1_500 }, .Seek { ms: 15_000 }, .Run { ms: 2_000 }, .Seek { ms: 2_500 }, .Run { ms: 2_000 },
+            .Seek { ms: 5_000 }, .Seek { ms: 9_000 }, .Seek { ms: 1_000 }, .Seek { ms: 12_000 }, .Run { ms: 2_000 },
+        ])
+        for r in got { tell("seek", r); assert in_step(r) && r.trouble == .None }
+        assert first(got[1]) == 450 && first(got[2]) == 75 && first(got[3]) == 360
+        assert last(got[1]) > 480 && last(got[2]) > 105 && last(got[3]) > 390
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream seek past the end finishes and a seek back plays again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [load("clean", HUM, 0), .Run { ms: 1_000 }, .Seek { ms: 30_000 }, .Run { ms: 3_000 }, .Seek { ms: 18_000 }, .Run { ms: 5_000 }])
+        for r in got { tell("ends", r) }
+        assert got[1].over && last(got[1]) == 599
+        assert got[2].over && first(got[2]) == 540 && last(got[2]) == 599 && in_step(got[2])
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream pause: holds one picture, shows a seek while paused and goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [
+            load("clean", HUM, 0), .Run { ms: 2_000 }, .Pause { on: true }, .Run { ms: 300 }, .Run { ms: 1_500 },
+            .Seek { ms: 10_000 }, .Run { ms: 1_000 }, .Pause { on: false }, .Run { ms: 2_000 },
+        ])
+        for r in got { tell("pause", r) }
+        assert got[2].seen.is_empty()
+        assert got[3].seen.len() == 1 && first(got[3]) == 300
+        assert last(got[4]) > 330 && in_step(got[4])
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream hung: seeks, new films and closing never wait for a dead line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [
+            load("hung", HUM, 15_000), .Run { ms: 1_000 }, .Seek { ms: 1_000 }, .Run { ms: 1_500 },
+            load("clean", HUM, 6_000), .Run { ms: 1_500 }, load("hung", HUM, 15_000), .Run { ms: 200 }, .Stop, .Run { ms: 200 },
+        ])
+        for r in got { tell("hung", r) }
+        assert first(got[1]) == 30
+        assert first(got[2]) == 180 && in_step(got[2])
+        assert got[4].look.stage == .Stopped
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream silent: plays on its own clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [load("clean", "", 15_000), .Run { ms: 7_000 }])
+        tell("silent", got[0])
+        assert got[0].over && first(got[0]) == 450 && last(got[0]) == 599 && in_step(got[0])
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream vp9: plays through and seeks as exactly as h264" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(VP9_CLIP, [load("clean", HUM, 0), .Run { ms: 3_000 }, .Seek { ms: 9_100 }, .Run { ms: 3_000 }, .Seek { ms: 15_000 }, .Run { ms: 7_000 }])
+        for r in got { tell("vp9", r); assert in_step(r) && r.trouble == .None }
+        assert first(got[0]) == 0 && last(got[0]) > 70 && first(got[1]) == 273
+        assert got[2].over && first(got[2]) == 450 && last(got[2]) == 599
+    }
+}
+
+priv fn ran_us(r: Report) -> i64 { r.seen[r.seen.len() - 1].1 - r.seen[0].1 }
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream speed: sound and picture stay in step at any speed and over a change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [
+            load("clean", HUM, 0), .Speed { percent: 200 }, .Run { ms: 1_500 }, .Run { ms: 1_500 }, .Speed { percent: 50 }, .Run { ms: 600 }, .Run { ms: 2_000 },
+            .Speed { percent: 100 }, .Run { ms: 600 }, .Run { ms: 1_000 }, .Speed { percent: 200 }, .Run { ms: 8_000 },
+        ])
+        for r in got { tell("speed", r); assert in_step(r) && r.trouble == .None && r.look.stalls == 0 }
+        assert ran_us(got[1]) > 2_600_000 && ran_us(got[1]) < 3_200_000
+        assert ran_us(got[3]) > 850_000 && ran_us(got[3]) < 1_150_000
+        assert ran_us(got[5]) > 850_000 && ran_us(got[5]) < 1_150_000
+        assert got[6].over && last(got[6]) == 599
+    }
+}
+
+@timeout(ms: 60_000)
+test "stream silent at double speed: twenty seconds of film take ten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play(CLIP, [.Speed { percent: 200 }, load("clean", "", 0), .Run { ms: 10_900 }])
+        tell("silent fast", got[0])
+        assert got[0].over && last(got[0]) == 599 && in_step(got[0]) && ran_us(got[0]) > 19_000_000
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "stream from a file: a downloaded video plays, seeks and ends without the network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let .Some(home) = std.sys.Env.var("PWD") else { assert false; return }
+        let path = "$home/$CLIP"
+        let got = play("", [load(path, HUM, 0), .Run { ms: 2_000 }, .Seek { ms: 9_000 }, .Run { ms: 2_000 }, .Seek { ms: 18_000 }, .Run { ms: 5_000 }])
+        for r in got { tell("file", r); assert in_step(r) && r.trouble == .None }
+        assert first(got[0]) == 0 && first(got[1]) == 270
+        assert got[2].over && first(got[2]) == 540 && last(got[2]) == 599
+    }
+}

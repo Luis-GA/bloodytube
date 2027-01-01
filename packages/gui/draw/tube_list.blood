@@ -1,0 +1,24 @@
+namespace gui
+
+fn draw_big_choice(mut v: ui.View<Msg>, look: Covers, key: str, name: str, label: str, strong: bool, move msg: Msg) {
+    let st = if strong { capsule(BLOOD, 0xc90f29) } else { capsule(CHIP, CHIP_OVER) }
+    press_box(mut v, key, ui.Box { w: px(text_w(label, 15.0) + 64.0), h: px(40.0) }, label, st, msg) { v =>
+        v.spacer("s", px(17.0), px(1.0))
+        sign(mut v, look, "i", name, 20.0, 18.0, if strong { 0xffffff } else { PALE })
+        v.spacer("g", px(8.0), px(1.0))
+        line(mut v, "t", label, .Fill, type_of(14.5, HALF, if strong { 0xffffff } else { PALE }))
+    }
+}
+
+fn draw_list_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.col("whole", ui.Box { h: .Fill, gap: 0.0, justify: .Center }) { v =>
+        line(mut v, "t", s.spot_title(), .Fill, type_of(28.0, BOLD, PALE))
+        v.describe_heading()
+        line(mut v, "f", s.tube.here.list_facts(), .Fill, type_of(15.0, REGULAR, GREY))
+        v.row("do", ui.Box { h: px(58.0), gap: 10.0, align: .Center }) { v =>
+            draw_big_choice(mut v, look, "all", "play", "Play all", true, .Tube(.PlayAll(false)))
+            draw_big_choice(mut v, look, "mix", "shuffle", "Shuffle", false, .Tube(.PlayAll(true)))
+            draw_pack_choice(mut v, look, s)
+        }
+    }
+}

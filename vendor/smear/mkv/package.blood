@@ -1,0 +1,9 @@
+/// Reads MKV and WebM, remuxes to MP4, and writes WebM headers, clusters and cues.
+Package {
+    name: "mkv"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "subs", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

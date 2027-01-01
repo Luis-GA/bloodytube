@@ -1,0 +1,204 @@
+namespace gui
+
+priv const MS: u64 = 1_000_000
+
+priv fn peek_side(ids: Vec<str>) -> State {
+    let s = State {}
+    s.tube.on = true
+    s.tube.here.asked = true
+    s.tube.here.items = [core.Video { id: id.clone(), title: "Video $id", length: "2:00", moving: "https://i.ytimg.com/an_webp/$id/m.webp" } for id in ids]
+    s
+}
+
+priv fn rest_on(s: State, i: u64) {
+    let p = s.plots()[i]
+    s.peek.pointer.set((p.x + 10.0, p.y + 10.0))
+}
+
+priv fn sample_reel() -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read("fixtures/tube/moving.webp")).ok() ?? [] }
+
+priv fn asked(mut look: Covers) -> Vec<str> { [w.url.clone() for w in look.take_wanted() if w.grade == .Moving] }
+
+priv fn play_first(mut p: Peeker, mut look: Covers, mut s: State) needs { std.sys.Fs } {
+    rest_on(s, 0)
+    p.turn(mut look, mut s, true, 0)
+    p.turn(mut look, mut s, true, 500 * MS)
+    for w in look.take_wanted() { look.bring(w.clone(), sample_reel()) }
+    p.turn(mut look, mut s, true, 600 * MS)
+    s.peek.on = p.step(mut s, 600 * MS)
+}
+
+test "sweeping over cards asks for nothing, and half a second of rest asks once" {
+    let s = peek_side(["a", "b", "c"])
+    let look = Covers.new(1.0)
+    defer look.close()
+    let p = Peeker {}
+    for i in 0u64..30 {
+        rest_on(s, i % 3)
+        p.turn(mut look, mut s, true, i * 400 * MS)
+    }
+    assert asked(mut look).is_empty()
+    let since = 29 * 400 * MS
+    p.turn(mut look, mut s, true, since + 499 * MS)
+    assert asked(mut look).is_empty() && p.nap_ms(since + 499 * MS) <= 2
+    p.turn(mut look, mut s, true, since + 500 * MS)
+    assert asked(mut look) == ["https://i.ytimg.com/an_webp/c/m.webp"]
+    p.turn(mut look, mut s, true, since + 900 * MS)
+    assert asked(mut look).is_empty()
+}
+
+test "live videos, lists, channels and videos without a moving picture never preview" {
+    let good = core.Video { id: "a", moving: "https://x" }
+    assert can_preview(good)
+    for kind in [core.VideoKind.List, core.VideoKind.Channel, core.VideoKind.Short] { assert !can_preview(core.Video { id: "a", kind, moving: "https://x" }) }
+    assert !can_preview(core.Video { id: "a", live: true, moving: "https://x" }) && !can_preview(core.Video { id: "a" })
+}
+
+test "previews are on at first, and the setting or low memory turns them off" {
+    let s = peek_side(["a"])
+    rest_on(s, 0)
+    assert s.peek_wish().0 == "a"
+    s.prefs.hover_previews = false
+    assert s.peek_wish().0.is_empty() && s.pointed() is .Some(_)
+    s.prefs.hover_previews = true
+    s.prefs.low_memory = true
+    assert s.peek_wish().0.is_empty()
+}
+
+test "a preview plays its pictures in turn and rests after its rounds" {
+    provide { std.sys.Host } {
+        let s = peek_side(["a", "b"])
+        let look = Covers.new(1.0)
+        defer look.close()
+        let p = Peeker {}
+        play_first(mut p, mut look, mut s)
+        assert s.peek.on && s.peek.id == "a" && s.peek.done > 0.1 && s.peek.done < 0.2
+        assert !p.step(mut s, 700 * MS) && p.step(mut s, 725 * MS)
+        let now = 725 * MS
+        for _ in 0u64..100 { now += 125 * MS; let _ = p.step(mut s, now) }
+        assert !s.peek.on && p.reel is .None && p.easel.pixels.is_empty() && p.nap_ms(now) == 60_000
+    }
+}
+
+test "leaving, scrolling, opening a page or hiding the window stops the preview at once and frees it" {
+    provide { std.sys.Host } {
+        for way in 0u64..4 {
+            let s = peek_side(["a", "b"])
+            let look = Covers.new(1.0)
+            defer look.close()
+            let p = Peeker {}
+            play_first(mut p, mut look, mut s)
+            assert s.peek.on
+            if way == 0 { s.peek.pointer.set(NOWHERE) }
+            if way == 1 { s.tube.here.off = 1.0 }
+            if way == 2 { s.tube.page_turn += 1 }
+            p.turn(mut look, mut s, way != 3, 610 * MS)
+            assert !s.peek.on && p.reel is .None && p.easel.pixels.is_empty()
+            assert look.moving("https://i.ytimg.com/an_webp/a/m.webp") is .None || way == 1 || way == 2
+        }
+    }
+}
+
+test "a picture that does not arrive or is broken leaves the still one, and is not asked for again" {
+    let s = peek_side(["a"])
+    let look = Covers.new(1.0)
+    defer look.close()
+    let p = Peeker {}
+    rest_on(s, 0)
+    p.turn(mut look, mut s, true, 0)
+    p.turn(mut look, mut s, true, 500 * MS)
+    for w in look.take_wanted() { look.bring(w.clone(), []) }
+    p.turn(mut look, mut s, true, 600 * MS)
+    assert !s.peek.on && p.over && p.nap_ms(600 * MS) == 60_000
+    p.turn(mut look, mut s, true, 5_000 * MS)
+    assert look.take_wanted().is_empty()
+}
+
+test "only a few moving pictures are kept" {
+    let look = Covers.new(1.0)
+    defer look.close()
+    for i in 0u64..6 { look.bring(look.want("u$i", .Moving), [1u8]) }
+    assert look.moving("u2") is .None && look.moving("u3") is .Some(_) && look.moving("u5") is .Some(_)
+    look.ask_moving("u5")
+    assert look.take_wanted().is_empty()
+    look.forget_reels()
+    assert look.moving("u5") is .None
+}
+
+test "a moving picture is laid piece by piece, and broken ones are refused" {
+    provide { std.sys.Host } {
+        let whole = sample_reel()
+        let .Some(m) = read_moving(whole.clone()) else { assert false; return }
+        assert m.wide == 320 && m.high == 180 && m.cuts.len() == 6
+        assert m.cuts[1] == Cut { x: 40, y: 30, w: 80, h: 80, ms: 125, blend: true, wipe: false, from: m.cuts[1].from, to: m.cuts[1].to }
+        let e = Easel {}
+        assert e.develop(m)
+        let corner = (30 * 320 + 40) * 4
+        let middle = (70 * 320 + 80) * 4
+        let (was_corner, was_middle) = (e.pixels[corner], e.pixels[middle])
+        assert e.develop(m)
+        assert e.pixels[corner] == was_corner && e.pixels[middle] != was_middle && e.pixels[middle] > 240
+        assert read_moving(whole.slice(0, whole.len() - 9)) is .None && read_moving(whole.slice(0, 20)) is .None && read_moving([]) is .None
+        for cut in [i for i in 0..whole.len() if i % 97 == 0] {
+            let .Some(part) = read_moving(whole.slice(0, cut)) else { continue }
+            let short = Easel {}
+            for _ in 0..part.cuts.len() + 1 { assert short.develop(part) }
+        }
+        for at in [i for i in 12..whole.len() if i < 80 || i % 97 == 0] {
+            let odd = whole.clone()
+            odd[at] = 255
+            let .Some(wild) = read_moving(move odd) else { continue }
+            let messy = Easel {}
+            for _ in 0..wild.cuts.len() { if !messy.develop(wild) { break } }
+        }
+    }
+}
+
+priv fn turn_scene(mut scene: ui.Scene<Msg>, mut s: State, look: Covers, input: ui.Input) {
+    scene.input_with(mut s, input, { s, mut v => draw(mut v, look, s) }) { mut s, move m, move c =>
+        on(mut s, move m, mut c)
+        c
+    }
+    scene.invalidate()
+    let _ = scene.step_with(s, mut ui.FakeShell {}, ui.OutlineText { advance: 7.0 }, { s, mut v => draw(mut v, look, s) })
+}
+
+test "a real pointer lights the card under it, and wheel and click still reach the card" {
+    provide { std.sys.Host } {
+        let s = State {}
+        over_scene(mut s, "tube", "fixtures")
+        let look = Covers.new(1.0)
+        defer look.close()
+        s.peek.pointer.set(NOWHERE)
+        let scene = ui.Scene.open<Msg>(1024, s.w, s.h)
+        turn_scene(mut scene, mut s, look, .Tick { now_ns: 1 })
+        let p = s.plots()[1]
+        let (x, y) = (s.guide_w() + p.x + 40.0, TUBE_TOP + p.y + 40.0)
+        turn_scene(mut scene, mut s, look, .Move { x, y })
+        assert s.pointed() == .Some(p)
+        turn_scene(mut scene, mut s, look, .Tick { now_ns: 900_000_000 })
+        turn_scene(mut scene, mut s, look, .Wheel { x, y, dy: 30.0 })
+        assert s.tube.here.off == 30.0 && s.pointed() is .Some(_)
+        turn_scene(mut scene, mut s, look, .Move { x: 20.0, y: 300.0 })
+        assert s.pointed() is .None
+        turn_scene(mut scene, mut s, look, .Move { x, y })
+        turn_scene(mut scene, mut s, look, .Down { x, y })
+        turn_scene(mut scene, mut s, look, .Up { x, y })
+        assert s.tube.here.spot.kind == .Watch && s.tube.here.spot.id == s.core.now_id()
+    }
+}
+
+test "the pointer over the header or the small player lights no card" {
+    let s = peek_side(["a", "b"])
+    s.w = 1280.0
+    s.h = 820.0
+    assert s.page_spot(400.0, 300.0) == (400.0, 300.0)
+    assert s.page_spot(400.0, 0.0 - 5.0) == NOWHERE
+    let low = (s.tube_w() - 40.0, s.tube_h() - 40.0)
+    assert s.page_spot(low.0, low.1) == low
+    on(mut s, .Tube(.Open(core.Video { id: "v1", title: "Video v1" })), mut ui.Cmds.new<Msg>())
+    on(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })), mut ui.Cmds.new<Msg>())
+    assert s.screen() == .Mini && s.page_spot(low.0, low.1) == NOWHERE
+    s.tube.pip = true
+    assert s.screen() == .Float && s.page_spot(low.0, low.1) == low
+}

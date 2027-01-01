@@ -1,0 +1,62 @@
+namespace video
+
+const SMOOTH: Effort = Effort { shown: 120, late: 5, busy_us: 400_000 }
+const ROUGH: Effort = Effort { shown: 90, late: 30 }
+const FAR: Effort = Effort { shown: 30, late: 90 }
+
+priv fn judged(mut p: Pace, height: u64, efforts: Vec<Effort>) -> Vec<u64> {
+    let sum = Effort {}
+    let out: Vec<u64> = []
+    for i in 0..efforts.len() {
+        let e = efforts[i]
+        sum = Effort { shown: sum.shown + e.shown, late: sum.late + e.late, busy_us: sum.busy_us + e.busy_us, skipped: sum.skipped + e.skipped }
+        out.push(p.judge(sum, height, (i.to_i64() + 1) * 2_000_000))
+    }
+    out
+}
+
+test "a computer that keeps up is left alone" { assert judged(mut Pace {}, 1080, [SMOOTH, SMOOTH, SMOOTH]) == [0, 0, 0] }
+
+test "bad moments are forgiven and lasting trouble is not" {
+    assert judged(mut Pace {}, 1080, [ROUGH, ROUGH, SMOOTH, SMOOTH, FAR, SMOOTH]) == [0, 0, 0, 0, 0, 0]
+    assert judged(mut Pace {}, 1080, [ROUGH, ROUGH, ROUGH, ROUGH, SMOOTH]) == [0, 0, 0, 720, 0]
+}
+
+test "a decoder far behind goes down two steps, slow drawing one" {
+    assert judged(mut Pace {}, 2160, [FAR, FAR]) == [0, 1080]
+    let drawing = Effort { shown: 60, busy_us: 1_900_000 }
+    assert judged(mut Pace {}, 1080, [drawing, drawing]) == [0, 720]
+}
+
+test "stalls that never let the film run are enough by themselves" {
+    let p = Pace {}
+    p.note_stall()
+    p.restart(Effort {}, 300_000)
+    assert p.judge(Effort {}, 2160, 300_000) == 0
+    p.note_stall()
+    p.restart(Effort {}, 600_000)
+    assert p.judge(Effort {}, 2160, 600_000) == 1440
+}
+
+test "stalls of the decoder add up" {
+    let p = Pace {}
+    p.note_stall()
+    assert judged(mut p, 534, [ROUGH, ROUGH]) == [0, 480]
+}
+
+test "the smallest picture is the end of it" {
+    assert judged(mut Pace {}, 360, [FAR, FAR]) == [0, 240]
+    assert judged(mut Pace {}, 240, [FAR, FAR, FAR]) == [0, 0, 0]
+}
+
+test "the picture is no larger than the window and the computer need" {
+    assert fitting_height(574, 8, false) == 720 && fitting_height(1148, 8, false) == 1080 && fitting_height(300, 8, false) == 360
+    assert fitting_height(1148, 2, false) == 720 && fitting_height(400, 2, false) == 480
+}
+
+test "pictures skipped because the film runs fast are no strain by themselves" {
+    let fast = Effort { shown: 60, skipped: 58, late: 12 }
+    assert judged(mut Pace {}, 1080, [fast, fast, fast, fast, fast]) == [0, 0, 0, 0, 0]
+    let behind = Effort { shown: 20, skipped: 10, late: 90 }
+    assert judged(mut Pace {}, 1080, [behind, behind]) == [0, 480]
+}

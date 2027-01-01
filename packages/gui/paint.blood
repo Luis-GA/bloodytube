@@ -1,0 +1,274 @@
+namespace gui
+
+priv const HUES: u64 = 12
+
+@derive(Copy)
+pub struct NoPicture {}
+
+pub struct CoverGate {
+    priv active: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>
+}
+
+pub fn CoverGate.new() -> CoverGate {
+    CoverGate { active: std.sync.Shared.new_mutex<Map<str, bool>>(Map.new()) }
+}
+
+pub fn CoverGate.share(g: CoverGate) -> CoverGate {
+    CoverGate { active: g.active.share() }
+}
+
+pub fn CoverGate.release(move g: CoverGate) {
+    let CoverGate { active } = move g
+    std.sync.Shared.release_with(move active) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+pub fn CoverGate.claim(g: CoverGate, key: str) -> bool {
+    std.sync.Shared.with_mutex<Map<str, bool>, bool>(g.active, { (mut m: Map<str, bool>) -> bool =>
+        if m.contains(key) { return false }
+        m.insert(key.clone(), true)
+        true
+    })
+}
+
+pub fn CoverGate.done(g: CoverGate, key: str) {
+    std.sync.Shared.with_mutex<Map<str, bool>, ()>(g.active, { (mut m: Map<str, bool>) -> () =>
+        let _ = m.remove(key)
+    })
+}
+
+@derive(Copy)
+priv struct Tally { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0, w: f32 = 0.0 }
+
+pub fn cover_key(url: str) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(base_url(url)))
+    hex[0..16].clone()
+}
+
+pub fn sized_url(url: str, side: u32) -> str {
+    if url.contains("googleusercontent.com") || url.contains("ggpht.com") { return "$url=w$side-h$side-l90-rj" }
+    if !url.contains("i.ytimg.com/vi/") || side > 110 { return url.clone() }
+    let id = url.split("/vi/")[1].split("/")[0]
+    "https://i.ytimg.com/vi/$id/mqdefault.jpg"
+}
+
+priv const STRAP: str = "fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj"
+
+pub fn sources_of(want: Want) -> Vec<str> {
+    if want.grade == .Banner { return ["${want.url}=w1060-$STRAP"] }
+    if want.grade == .Strip { return [sized_url(want.url, 0)] }
+    if !want.url.ends_with("/hq720.jpg") { return [sized_url(want.url, want.side)] }
+    [sized_url(want.url, want.side), want.url.replace("/hq720.jpg", "/hqdefault.jpg")]
+}
+
+fn fetch_want(want: Want) -> Vec<u8> needs { http.Client } fails { NoPicture } {
+    for url in sources_of(want) {
+        if (try fetch_picture(url)).ok() is .Some(bytes) { return bytes }
+    }
+    fail NoPicture {}
+}
+
+priv fn fetch_picture(url: str) -> Vec<u8> needs { http.Client } fails { NoPicture } {
+    if !url.starts_with("https://") { fail NoPicture {} }
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 12_000 })
+        .with_max_response_bytes(3 * 1024 * 1024)
+    let resp = try { http.Client.execute(req)?.filter_status_ok()? } catch { _ => fail NoPicture {} }
+    resp.body
+}
+
+priv fn cut_to(move img: image.Image, wide: u32, tall: u32) -> image.Image {
+    if img.w.to_u64() * tall.to_u64() == img.h.to_u64() * wide.to_u64() { return img }
+    let w = std.num.min(img.w, std.num.max(img.h * wide / tall, 1))
+    let h = std.num.min(img.h, std.num.max(img.w * tall / wide, 1))
+    let x0 = ((img.w - w) / 2).to_u64()
+    let y0 = ((img.h - h) / 2).to_u64()
+    let row = w.to_u64() * 4
+    let cut: Vec<u8> = Vec.with_capacity(row * h.to_u64())
+    for y in 0..h.to_u64() {
+        let at = ((y0 + y) * img.w.to_u64() + x0) * 4
+        cut.push_bytes(img.pixels[at..at + row])
+    }
+    image.Image { w, h, pixels: cut }
+}
+
+priv fn hue_of(r: f32, g: f32, b: f32, top: f32, span: f32) -> f32 {
+    if top == r { return (g - b) / span + 6.0 }
+    if top == g { (b - r) / span + 8.0 } else { (r - g) / span + 10.0 }
+}
+
+priv fn tally_pixel(mut bins: Vec<Tally>, r: f32, g: f32, b: f32) {
+    let top = std.f32.max(r, std.f32.max(g, b))
+    let span = top - std.f32.min(r, std.f32.min(g, b))
+    if span < 28.0 { return }
+    let at = (hue_of(r, g, b, top, span) * 2.0).to_u64() % HUES
+    let w = span / 255.0 * (span / top)
+    let old = bins[at]
+    bins[at] = Tally { r: old.r + r * w, g: old.g + g * w, b: old.b + b * w, w: old.w + w }
+}
+
+pub fn tint_of(pixels: [u8]) -> u32 {
+    let bins: Vec<Tally> = Vec.filled(HUES, Tally {})
+    let count = pixels.len() / 4
+    let step = std.num.max(count / 2304, 1)
+    let i: u64 = 0
+    while i < count {
+        tally_pixel(mut bins, pixels[i * 4].to_f32(), pixels[i * 4 + 1].to_f32(), pixels[i * 4 + 2].to_f32())
+        i += step
+    }
+    let best = Tally {}
+    for t in bins { if t.w > best.w { best = t } }
+    if best.w < 8.0 { return DEFAULT_TINT }
+    deepen(best.r / best.w, best.g / best.w, best.b / best.w)
+}
+
+fn deepen(r: f32, g: f32, b: f32) -> u32 {
+    let grey = std.f32.min(r, std.f32.min(g, b)) * 0.8
+    let k = 150.0 / std.f32.max(std.f32.max(r, std.f32.max(g, b)) - grey, 1.0)
+    ((r - grey) * k).to_u32() << 16 | ((g - grey) * k).to_u32() << 8 | ((b - grey) * k).to_u32()
+}
+
+priv fn fit_side(move cut: image.Image, wide: u32, tall: u32) -> image.Image fails { NoPicture } {
+    if cut.w == wide && cut.h == tall { return cut }
+    try { image.resample(cut, wide, tall, .Lanczos)? } catch { _ => fail NoPicture {} }
+}
+
+pub fn paint_bytes(bytes: [u8], want: Want) -> Painted fails { NoPicture } {
+    let img = try { image.decode(bytes, image.Caps.default())? } catch { _ => fail NoPicture {} }
+    let small = fit_side(cut_to(move img, want.side, want.tall()), want.side, want.tall())?
+    Painted { want: want.clone(), tint: tint_of(small.pixels), pixels: small.pixels }
+}
+
+fn fixture_picture(dir: str, want: Want) -> Option<Painted> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let .Some(bytes) = (try std.sys.Fs.read("$dir/covers/${cover_key(want.url)}.jpg")).ok() else { return .None }
+    (try paint_bytes(bytes.view_of(), want)).ok()
+}
+
+pub fn kept_path(cache: str, want: Want) -> str { "$cache/${cover_key(want.url)}-${want.side}${if want.tall() == want.side { "" } else { "x${want.tall()}" }}.cover" }
+
+priv fn saved_picture(want: Want) -> Option<Painted> needs { std.sys.Fs } {
+    if !want.url.starts_with("/") || !want.url.ends_with(".art") { return .None }
+    let .Some(bytes) = (try std.sys.Fs.read(want.url)).ok() else { return .None }
+    (try paint_bytes(bytes.view_of(), want)).ok()
+}
+
+priv fn kept_picture(cache: str, want: Want) -> Option<Painted> needs { std.sys.Fs } {
+    if cache.is_empty() { return .None }
+    let .Some(bytes) = (try std.sys.Fs.read(kept_path(cache, want))).ok() else { return .None }
+    (try paint_bytes(bytes.view_of(), want)).ok()
+}
+
+pub fn keep_picture(cache: str, want: Want, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+    if cache.is_empty() { return }
+    let path = kept_path(cache, want)
+    let fresh = "$path.${std.sys.Clock.now()}"
+    if (try std.sys.Fs.write(fresh, bytes)).ok() is .None { return }
+    let _ = std.sys.Fs.rename(fresh, path) ?? {}
+}
+
+pub fn paint_cover(dir: str, cache: str, want: Want) -> Painted needs { http.Client, std.sys.Fs, std.sys.Clock } fails { NoPicture } {
+    if fixture_picture(dir, want) is .Some(p) { return p }
+    if saved_picture(want) is .Some(p) { return p }
+    if kept_picture(cache, want) is .Some(p) { return p }
+    let bytes = fetch_want(want)?
+    let made = paint_bytes(bytes.view_of(), want)?
+    keep_picture(cache, want, bytes)
+    made
+}
+
+priv fn is_jpeg_or_png(b: [u8]) -> bool {
+    (b[0] == 0xffu8 && b[1] == 0xd8u8) || (b[0] == 0x89u8 && b[1] == 0x50u8)
+}
+
+priv fn is_webp(b: [u8]) -> bool {
+    b[0] == 0x52u8 && b[1] == 0x49u8 && b[8] == 0x57u8 && b[9] == 0x45u8
+}
+
+priv fn looks_like_image(b: [u8]) -> bool {
+    b.len() >= 12 && (is_jpeg_or_png(b) || is_webp(b))
+}
+
+priv fn paint_cover_gated(dir: str, cache: str, want: Want, gate: CoverGate) -> Painted needs { http.Client, std.sys.Fs, std.sys.Clock } fails { NoPicture } {
+    if want.grade == .Moving { return Painted { want: want.clone(), pixels: fetch_picture(want.url)? } }
+    let key = kept_path(cache, want)
+    let mine = !cache.is_empty() && gate.claim(key)
+    defer { if mine { gate.done(key) } }
+    paint_cover(dir, cache, want)?
+}
+
+pub fn cover_worker(dir: str, cache: str, wants: std.sync.Channel<Want>, out: std.sync.Channel<Painted>, wake: Wake, gate: CoverGate) needs { http.Client, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    while (try wants.recv()).ok() is .Some(want) {
+        let made = try { paint_cover_gated(dir, cache, want, gate)? } catch { NoPicture {} => Painted { want: want.clone() } }
+        let _ = out.try_send(move made)
+        wake.ring()
+    }
+}
+
+priv fn stock_one(cache: str, want: Want, gate: CoverGate) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let path = kept_path(cache, want)
+    if (std.sys.Fs.exists(path) ?? false) || !gate.claim(path) { return }
+    defer gate.done(path)
+    let .Some(bytes) = (try fetch_want(want)).ok() else { return }
+    if looks_like_image(bytes.view_of()) { keep_picture(cache, want, bytes) }
+}
+
+pub fn stock_worker(cache: str, stock: std.sync.Channel<Want>, gate: CoverGate) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    while (try stock.recv()).ok() is .Some(want) {
+        if !cache.is_empty() { stock_one(cache, want, gate) }
+    }
+}
+
+pub fn tidy_covers(cache: str, most: u64) needs { std.sys.Fs } {
+    if cache.is_empty() { return }
+    let _ = std.sys.Fs.make_dir_all(cache) ?? {}
+    let kept = [x.name.clone() for x in std.sys.Fs.list(cache) ?? [] if x.name.contains(".cover")]
+    if kept.len() <= most { return }
+    let aged: Vec<(i64, str)> = []
+    for name in move kept {
+        if (try std.sys.Fs.stat("$cache/$name")).ok() is .Some(st) { aged.push((st.modified.ns, name)) }
+    }
+    aged.sort_by({ a, b => a.0.cmp(b.0) })
+    for i in 0..aged.len() - most * 3 / 4 { let _ = std.sys.Fs.remove("$cache/${aged[i].1}") ?? {} }
+}
+
+priv fn faces(tracks: Vec<core.Track>) -> Vec<str> { [t.cover_url.clone() for t in tracks] }
+
+priv fn feed_faces(shelves: Vec<core.Feed>) -> Vec<(Grade, str)> {
+    let out: Vec<(Grade, str)> = []
+    for x in shelves {
+        let grade: Grade = if x.shape == .Cards { .Big } else { .Small }
+        for pick in x.picks {
+            out.push((grade, match pick { .Song(t) => t.cover_url.clone(), .Card(c) => c.cover_url.clone() }))
+        }
+    }
+    out
+}
+
+priv fn song_faces(msg: core.Msg) -> Vec<str> {
+    match msg {
+        .MixLoaded { tracks, .. } => faces(tracks)
+        .MixMore { tracks, .. } => faces(tracks)
+        .SearchLoaded { tracks, .. } => faces(tracks)
+        .NextLoaded { tracks, .. } => faces(tracks)
+        _ => []
+    }
+}
+
+priv fn small_faces(msg: core.Msg) -> Vec<str> {
+    if msg is .LibraryLoaded { cards } { [c.cover_url.clone() for c in cards] } else { song_faces(msg) }
+}
+
+priv fn faces_ahead(msg: core.Msg) -> Vec<(Grade, str)> {
+    match msg {
+        .HomeLoaded { shelves, .. } => feed_faces(shelves)
+        .HomeMore { shelves, .. } => feed_faces(shelves)
+        .SearchFound { shelves, .. } => feed_faces(shelves)
+        other => [(Grade.Small, url.clone()) for url in small_faces(other)]
+    }
+}
+
+pub fn covers_ahead(msg: core.Msg, scale: f32) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for (grade, url) in faces_ahead(msg) { if !url.is_empty() && out.len() < 80 { out.push(want_of(url, grade, scale)) } }
+    out
+}

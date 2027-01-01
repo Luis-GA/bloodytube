@@ -1,0 +1,61 @@
+namespace gui
+
+fn fixture(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    (try std.sys.Fs.read("$dir/$name")).ok() ?? []
+}
+
+priv fn intern_all(mut s: State, tracks: Vec<core.Track>) -> Vec<u32> {
+    [s.core.lib.intern(t.clone()) for t in tracks]
+}
+
+priv fn every_other(ids: Vec<u32>, from: u64, step: u64) -> Vec<u32> {
+    [ids[i] for i in from..ids.len() if (i - from) % step == 0]
+}
+
+pub fn demo_state(dir: str) -> State needs { std.sys.Fs } {
+    let s = State {}
+    let songs = innertube.parse_search(fixture(dir, "search.json").view_of()) ?? []
+    let page = lanes.home_from_fixture(dir)
+    core.on(mut s.core, .HomeLoaded { mood: "", moods: page.moods.clone(), shelves: page.shelves.clone() })
+    let quick = intern_all(mut s, songs)
+    let mix = intern_all(mut s, lanes.mix_from_fixture(dir))
+    s.core.lib.playlists = [
+        core.Playlist { name: "Velvet Hours", tracks: quick.clone() },
+        core.Playlist { name: "Night Shift", tracks: every_other(mix, 0, 2) },
+        core.Playlist { name: "Slow Sunday", tracks: every_other(mix, 1, 3) },
+    ]
+    s.core.lib.liked = every_other(mix, 0, 3)
+    if quick.len() > 0 { s.core.lib.liked.push(quick[0]) }
+    s.core.drawer = .Hidden
+    s.core.queue.start(quick, 0)
+    rest_on_first(mut s)
+    s
+}
+
+priv fn rest_on_first(mut s: State) {
+    let .Some(idx) = s.core.queue.current() else { return }
+    let dur = if s.track(idx) is .Some(t) { t.duration_ms } else { 0 }
+    s.core.play.track = .Some(idx)
+    s.core.play.dur_ms = dur
+}
+
+pub fn demo_lyrics(mut s: State, dir: str) needs { std.sys.Fs } {
+    let id = if s.core.current_track() is .Some(t) { t.id.clone() } else { "" }
+    let text = innertube.parse_lyrics(fixture(dir, "lyrics.json").view_of()) ?? ""
+    core.on(mut s.core, .LyricsLoaded { result: core.LyricsResult { video_id: id, text, source: "YouTube Music" } })
+}
+
+pub fn demo_timed(mut s: State, dir: str) needs { std.sys.Fs } {
+    let result = innertube.parse_timed_lyrics(fixture(dir, "lyrics_timed.json").view_of()) ?? core.LyricsResult {}
+    result.video_id = if s.core.current_track() is .Some(t) { t.id.clone() } else { "" }
+    core.on(mut s.core, .LyricsLoaded { result })
+}
+
+pub fn demo_playing(mut s: State, dir: str) needs { std.sys.Fs } {
+    s.core.play.status = .Playing
+    s.core.play.pos_ms = 48_000
+    s.from = "playlist:0"
+    let id = if s.core.current_track() is .Some(t) { t.id.clone() } else { "" }
+    let .Some(info) = innertube.parse_player(fixture(dir, "player.json").view_of(), "") else { return }
+    s.core.cache_stream(id, move info)
+}

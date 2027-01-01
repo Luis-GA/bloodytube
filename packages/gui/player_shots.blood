@@ -1,0 +1,106 @@
+namespace gui
+
+priv fn tell_player(mut s: State, move what: PlayerMsg) { on(mut s, to_player(move what), mut ui.Cmds.new<Msg>()) }
+
+priv fn film_scene(mut s: State) {
+    s.film.heights = [2160, 1440, 1080, 720, 480, 360]
+    s.film.wide = 1920
+    s.film.high = 1080
+    s.core.play.dur_ms = 754_000
+    s.core.play.pos_ms = 252_000
+    s.tube.kept.autoplay = true
+    s.tube.near = true
+}
+
+priv fn captions_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    tell_player(mut s, .Captions)
+    let tracks = innertube.parse_caption_tracks(tube_sample(dir, "tracks").view_of()) ?? []
+    s.hear_tube(TubeNews { slot: .Words, turn: s.tube.watch_turn, got: .Tracks(tracks) })
+    let cues = innertube.parse_cues(tube_sample(dir, "cues").view_of()) ?? []
+    let url = s.tube.player.captions.tracks[s.tube.player.captions.at].url.clone()
+    s.hear_tube(TubeNews { slot: .Words, turn: s.tube.watch_turn, got: .Cues { url, cues } })
+    s.core.play.pos_ms = 4_000
+    tell_player(mut s, .Cue)
+}
+
+priv fn replies_scene(mut s: State, dir: str) needs { std.sys.Fs } {
+    tell_player(mut s, .Replies(1))
+    let talk = innertube.parse_tube_talk(tube_sample(dir, "replies").view_of())
+    s.hear_tube(TubeNews { slot: .Replies, turn: s.tube.watch_turn, got: .Replies { id: "c2", talk } })
+    s.tube.here.off = 640.0
+}
+
+priv fn hold_scene(mut s: State) {
+    tell_player(mut s, .HoldDown)
+    tell_player(mut s, .Ripe(s.tube.player.hold_rev))
+    s.tube.near = false
+}
+
+priv fn live_scene(mut s: State, late_ms: u64) {
+    s.core.play.dur_ms = 0
+    s.core.play.air = core.Air { at_ms: 90_000_000, step_ms: 5_000, back_ms: 14_400_000 }
+    s.core.play.air_wall_s = s.core.wall_s
+    s.core.play.pos_ms = s.core.air_edge() - late_ms
+    if late_ms > 0 { tell_player(mut s, .Aim(0.62)) }
+}
+
+priv fn small_scene(mut s: State) {
+    s.w = 600.0
+    s.h = 560.0
+    tell_player(mut s, .Menu(.Speed))
+    tell_player(mut s, .MenuRoll(70.0))
+}
+
+priv fn about_scene(mut s: State) {
+    s.tube.open_about = true
+    s.tube.here.off = 260.0
+}
+
+priv fn start_scene(mut s: State) {
+    on(mut s, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+    on(mut s, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+    on(mut s, .Tube(.Press), mut ui.Cmds.new<Msg>())
+    s.flow.age = 0.3
+    s.flow.time = 0.3
+}
+
+priv fn menu_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    let menu: Menu = match name {
+        "player-speed" => .Speed
+        "player-quality" => .Quality
+        "player-languages" => .Captions
+        _ => .Main
+    }
+    if menu == .Captions { captions_scene(mut s, dir) }
+    tell_player(mut s, .Menu(menu))
+}
+
+priv fn press_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    match name {
+        "player-hold" => hold_scene(mut s)
+        "player-live" => live_scene(mut s, 0)
+        "player-live-late" => live_scene(mut s, 2_535_000)
+        "player-small" => small_scene(mut s)
+        "player-about" => about_scene(mut s)
+        "player-flash" => tell_player(mut s, .Step(1))
+        "player-start" => start_scene(mut s)
+        "player-hover" => tell_player(mut s, .Aim(0.62))
+        _ => menu_scene(mut s, name, dir)
+    }
+}
+
+fn player_scene(mut s: State, name: str, dir: str) needs { std.sys.Fs } {
+    tube_watch_scene(mut s, dir)
+    if name.starts_with("tube-watch") { return }
+    film_scene(mut s)
+    match name {
+        "player" => {}
+        "player-captions" => captions_scene(mut s, dir)
+        "player-replies" => replies_scene(mut s, dir)
+        "player-theatre" => {
+            captions_scene(mut s, dir)
+            s.film.broad = true
+        }
+        _ => press_scene(mut s, name, dir)
+    }
+}

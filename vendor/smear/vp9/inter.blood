@@ -1,0 +1,313 @@
+/// Prediction from other pictures with vectors, for references of the same size (8.5.2.4).
+///
+/// At 8 bits, 32 samples are filtered at once. Their even and odd ones are kept apart as numbers of 16 bits, so nothing has to be shuffled: the
+/// odd samples from place p on are the even ones from place p + 1 on.
+///
+/// At 8 bits the sum of eight products is at least -56 * 255 and at most 184 * 255: the taps of a filter add up to 128, and those below zero
+/// to -56 at most. With 128 * 128 added it fits into 16 bits without a sign, so sums may wrap on the way.
+namespace vp9
+
+/// The even bytes as numbers.
+@inline(always)
+priv fn evens(v: simd<u8, 32>) -> simd<i16, 16> { words(v) & all(255) }
+
+/// Rounds a sum to 7 bits less and keeps it from 0 to 255.
+@inline(always)
+@overflow(wrap)
+priv fn to_sample(sum: simd<i16, 16>) -> simd<i16, 16> {
+    let v = (unsigned(sum + all(64 + 16384)) >> std.simd.u16x16.splat(7)).sat_sub(std.simd.u16x16.splat(128))
+    signed(v).min(all(255))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn join(even: simd<i16, 16>, odd: simd<i16, 16>) -> simd<u8, 32> { bytes(even | (odd << all(8))) }
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_of(v: [simd<i16, 16>; 9], from: u64, c: [simd<i16, 16>; 8]) -> simd<i16, 16> {
+    v[from] * c[0] + v[from + 1] * c[1] + v[from + 2] * c[2] + v[from + 3] * c[3] + v[from + 4] * c[4] + v[from + 5] * c[5] + v[from + 6] * c[6] + v[from + 7] * c[7]
+}
+
+/// Filters 32 samples; tap `k` belongs to the samples at `at + k * step`.
+@inline(always)
+@overflow(wrap)
+priv fn filter_32(s: [u8], at: u64, step: u64, c: [simd<i16, 16>; 8]) -> simd<u8, 32> {
+    let v: [simd<i16, 16>; 9] = [all(0); 9]
+    if step == 1 {
+        for k in 0..9 { v[k] = evens(std.simd.u8x32.load(s, at + k)) }
+        return join(to_sample(sum_of(v, 0, c)), to_sample(sum_of(v, 1, c)))
+    }
+    for k in 0..8 { v[k] = evens(std.simd.u8x32.load(s, at + k * step)) }
+    let even = to_sample(sum_of(v, 0, c))
+    for k in 0..8 { v[k] = evens(std.simd.u8x32.load(s, at + k * step + 1)) }
+    join(even, to_sample(sum_of(v, 0, c)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn filter_16(s: [u8], at: u64, step: u64, c: [simd<i16, 16>; 8]) -> simd<u8, 16> {
+    let v: [simd<i16, 16>; 9] = [all(0); 9]
+    for k in 0..8 { v[k] = load_words(s, at + k * step) }
+    pack(to_sample(sum_of(v, 0, c)))
+}
+
+/// Writes the first `w` of sixteen samples, or their mean with what is there.
+@inline(always)
+@overflow(wrap)
+priv fn put_16(mut d: [u8], to: u64, w: u64, v: simd<u8, 16>, mix: bool) {
+    if w == 16 {
+        (if mix { mean_16(v, std.simd.u8x16.load(d, to)) } else { v }).store(mut d, to)
+        return
+    }
+    let t: [u8; 16] = [0; 16]
+    if w == 8 {
+        if mix { std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(d, to)) }
+        (if mix { mean_16(v, std.simd.u8x16.load(t, 0)) } else { v }).store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(t, 0))
+    } else {
+        if mix { std.bytes.store_u32_le_slice(mut t, 0, std.bytes.load_u32_le(d, to)) }
+        (if mix { mean_16(v, std.simd.u8x16.load(t, 0)) } else { v }).store(mut t, 0)
+        std.bytes.store_u32_le_slice(mut d, to, std.bytes.load_u32_le(t, 0))
+    }
+}
+
+@inline(always)
+priv fn taps_of(taps: u64, f: u64) -> [simd<i16, 16>; 8] {
+    let c: [simd<i16, 16>; 8] = [all(0); 8]
+    for k in 0..8 { c[k] = all(TAPS[((taps & 3) * 16 + (f & 15)) * 8 + k]) }
+    c
+}
+
+/// Filters `w` x `n` samples in one direction. `at` is the first tap of the first sample, `step` the distance of taps.
+@inline(always)
+@overflow(wrap)
+priv fn filter_block(s: [u8], at: u64, line: u64, step: u64, taps: u64, f: u64, mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool) {
+    let c = taps_of(taps, f)
+    for y in 0..n {
+        let (from, out) = (at + y * line, to + y * stride)
+        if w >= 32 {
+            let x: u64 = 0
+            while x < w {
+                let v = filter_32(s, from + x, step, c)
+                (if mix { mean_32(v, std.simd.u8x32.load(d, out + x)) } else { v }).store(mut d, out + x)
+                x += 32
+            }
+        } else {
+            put_16(mut d, out, w, filter_16(s, from, step, c), mix)
+        }
+    }
+}
+
+@inline(never)
+priv fn filter_across(s: [u8], at: u64, line: u64, taps: u64, f: u64, mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool, depth: u64) {
+    if depth > 8 { return deep_block(s, at, line, 1, taps, f, mut d, to, stride, w, n, mix, depth) }
+    if mix { filter_block(s, at, line, 1, taps, f, mut d, to, stride, w, n, true) } else { filter_block(s, at, line, 1, taps, f, mut d, to, stride, w, n, false) }
+}
+
+@inline(never)
+priv fn filter_down(s: [u8], at: u64, line: u64, taps: u64, f: u64, mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool, depth: u64) {
+    if depth > 8 { return deep_block(s, at, line, line, taps, f, mut d, to, stride, w, n, mix, depth) }
+    if mix { filter_block(s, at, line, line, taps, f, mut d, to, stride, w, n, true) } else { filter_block(s, at, line, line, taps, f, mut d, to, stride, w, n, false) }
+}
+
+/// Copies `w` x `n` samples, or takes the mean with what is there.
+@inline
+@overflow(wrap)
+priv fn copy_block(s: [u8], at: u64, line: u64, mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool, depth: u64) {
+    if depth > 8 && mix { return deep_block(s, at, line, 0, 0, 0, mut d, to, stride, w, n, true, depth) }
+    let unit: u64 = if depth == 8 { 1 } else { 2 }
+    let (at, line, to, stride, w) = (at * unit, line * unit, to * unit, stride * unit, w * unit)
+    for y in 0..n {
+        let (from, out) = (at + y * line, to + y * stride)
+        if w >= 32 {
+            let x: u64 = 0
+            while x < w {
+                let v = std.simd.u8x32.load(s, from + x)
+                (if mix { mean_32(v, std.simd.u8x32.load(d, out + x)) } else { v }).store(mut d, out + x)
+                x += 32
+            }
+        } else {
+            put_16(mut d, out, w, std.simd.u8x16.load(s, from), mix)
+        }
+    }
+}
+
+/// The rows of the buffer for samples on their way, and how many there can be: 64 and 7 for the taps.
+pub const ROOM_LINE: u64 = 96
+pub const ROOM_ROWS: u64 = 72
+
+/// `w` x `n` samples from the place `at` in `s`, moved by `fx` and `fy` sixteenths. `half` is memory for the step in between.
+@inline
+@overflow(wrap)
+pub fn interpolate(s: [u8], at: u64, line: u64, taps: u64, fx: u64, fy: u64, mut half: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool) {
+    interpolate_at(s, at, line, taps, fx, fy, mut half, mut d, to, stride, w, n, mix, 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn interpolate_at(s: [u8], at: u64, line: u64, taps: u64, fx: u64, fy: u64, mut half: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool, depth: u64) {
+    if fx | fy == 0 {
+        copy_block(s, at, line, mut d, to, stride, w, n, mix, depth)
+    } else if fy == 0 {
+        filter_across(s, at - 3, line, taps, fx, mut d, to, stride, w, n, mix, depth)
+    } else if fx == 0 {
+        filter_down(s, at - 3 * line, line, taps, fy, mut d, to, stride, w, n, mix, depth)
+    } else {
+        filter_across(s, at - 3 * line - 3, line, taps, fx, mut half, 0, ROOM_LINE, w, n + 7, false, depth)
+        filter_down(half, 0, ROOM_LINE, taps, fy, mut d, to, stride, w, n, mix, depth)
+    }
+}
+
+/// Where a block of a plane comes from and goes to.
+@derive(Copy)
+priv struct Move {
+    /// The first sample in the reference, and the sixteenths behind it.
+    x: i64
+    y: i64
+    fx: u64
+    fy: u64
+    taps: u64
+    w: u64
+    n: u64
+    /// The last column and row of the reference.
+    last_x: i64
+    last_y: i64
+    /// Where the plane begins in a band, its stride, and the rows of a band.
+    plane: u64
+    stride: u64
+    rows: u64
+    high: u64
+    depth: u64
+    /// The place in the band that is painted.
+    to: u64
+    mix: bool
+}
+
+/// The band that has row `y`.
+@inline(always)
+@overflow(wrap)
+priv fn band_of(m: Move, y: u64) -> u64 { std.num.min((y + LIFT) / m.rows, m.high - 1) }
+
+/// Paints a block from a reference whose bands are `from`; the ones that it needs are there.
+@inline(never)
+@overflow(wrap)
+priv fn paint_move(from: [Option<std.sync.Shared<Band>>], m: Move, mut room: Vec<u8>, mut half: [u8], mut d: [u8]) {
+    let (w, n) = (m.w.to_i64(), m.n.to_i64())
+    // The samples that the taps reach, from the first to the last.
+    let (x0, x1) = if m.fx == 0 { (m.x, m.x + w - 1) } else { (m.x - 3, m.x + w + 3) }
+    let (y0, y1) = if m.fy == 0 { (m.y, m.y + n - 1) } else { (m.y - 3, m.y + n + 3) }
+    let inside = x0 >= 0 && x1 <= m.last_x
+    if inside && y0 >= 0 && y1 <= m.last_y {
+        let k = band_of(m, y0.to_u64())
+        if k == band_of(m, y1.to_u64()) {
+            let at = m.plane + (m.y.to_u64() + LIFT - k * m.rows) * m.stride + m.x.to_u64()
+            if from[k] is .Some(h) { h.with { b => interpolate_at(b.samples, at, m.stride, m.taps, m.fx, m.fy, mut half, mut d, m.to, m.stride, m.w, m.n, m.mix, m.depth) } }
+            return
+        }
+        // Rows from several bands. Whatever works row by row goes straight from each of them.
+        let (first, many) = (y0.to_u64(), (y1 - y0 + 1).to_u64())
+        let done: u64 = 0
+        while done < many {
+            let k = band_of(m, first + done)
+            let own = first + done + LIFT - k * m.rows
+            let count = if k + 1 == m.high { many - done } else { std.num.min(m.rows - own, many - done) }
+            let at = m.plane + own * m.stride + x0.to_u64()
+            if from[k] is .Some(h) {
+                h.with { b =>
+                    if m.fy != 0 {
+                        if m.fx != 0 {
+                            filter_across(b.samples, at, m.stride, m.taps, m.fx, mut half, done * ROOM_LINE, ROOM_LINE, m.w, count, false, m.depth)
+                        } else {
+                            copy_block(b.samples, at, m.stride, mut half, done * ROOM_LINE, ROOM_LINE, m.w, count, false, m.depth)
+                        }
+                    } else if m.fx != 0 {
+                        filter_across(b.samples, at, m.stride, m.taps, m.fx, mut d, m.to + done * m.stride, m.stride, m.w, count, m.mix, m.depth)
+                    } else {
+                        copy_block(b.samples, at, m.stride, mut d, m.to + done * m.stride, m.stride, m.w, count, m.mix, m.depth)
+                    }
+                }
+            }
+            done += count
+        }
+        if m.fy != 0 { filter_down(half, 0, ROOM_LINE, m.taps, m.fy, mut d, m.to, m.stride, m.w, m.n, m.mix, m.depth) }
+        return
+    }
+    // Samples outside the picture: everything is gathered first.
+    let many = (x1 - x0 + 1).to_u64()
+    let y = y0
+    let r: u64 = 0
+    while y <= y1 {
+        let row = keep_64(y, 0, m.last_y).to_u64()
+        let k = band_of(m, row)
+        if from[k] is .Some(h) {
+            h.with { b =>
+                let at = m.plane + (row + LIFT - k * m.rows) * m.stride
+                let unit: u64 = if m.depth == 8 { 1 } else { 2 }
+                if inside {
+                    gather_row(b.samples, (at + x0.to_u64()) * unit, many * unit, mut room, r * ROOM_LINE * unit)
+                } else {
+                    gather_edge(b.samples, at, x0, m.last_x, many, mut room, r * ROOM_LINE, unit)
+                }
+            }
+        }
+        y += 1
+        r += 1
+    }
+    let at = (if m.fy == 0 { 0 } else { 3 * ROOM_LINE }) + (if m.fx == 0 { 0u64 } else { 3 })
+    interpolate_at(room, at, ROOM_LINE, m.taps, m.fx, m.fy, mut half, mut d, m.to, m.stride, m.w, m.n, m.mix, m.depth)
+}
+
+/// Copies `n` bytes, rounded up to a full vector. Both band and scratch rows have spare space at the end of the buffer.
+@inline(always)
+@overflow(wrap)
+priv fn gather_row(s: [u8], at: u64, n: u64, mut out: [u8], to: u64) {
+    let x: u64 = 0
+    while x < n {
+        std.simd.u8x32.load(s, at + x).store(mut out, to + x)
+        x += 32
+    }
+}
+
+/// Copies `n` samples of the row at `at` from place `x` on; places outside have the nearest sample inside.
+@overflow(wrap)
+priv fn gather_edge(s: [u8], at: u64, x: i64, last: i64, n: u64, mut out: Vec<u8>, to: u64, unit: u64) {
+    let left = keep_64(0 - x, 0, n.to_i64()).to_u64()
+    let right = keep_64(last + 1 - x, 0, n.to_i64()).to_u64()
+    if unit == 2 {
+        for i in 0..left { put(mut out, to + i, true, sample(s, at, true)) }
+        if right > left {
+            let from = at + (x + left.to_i64()).to_u64()
+            let _ = std.slice.copy_from(mut out.slice_mut(2 * (to + left), 2 * (to + right)), s[2 * from..2 * (from + right - left)])
+        }
+        for i in right..n { put(mut out, to + i, true, sample(s, at + last.to_u64(), true)) }
+        return
+    }
+    if left > 0 { std.slice.fill(mut out.slice_mut(to, to + left), s[at]) }
+    if right > left {
+        let from = at + (x + left.to_i64()).to_u64()
+        let _ = std.slice.copy_from(mut out.slice_mut(to + left, to + right), s[from..from + right - left])
+    }
+    if right < n { std.slice.fill(mut out.slice_mut(to + right, to + n), s[at + last.to_u64()]) }
+}
+
+/// Paints one part of a block from reference `r` (8.5.2.2 to 8.5.2.4); `x`, `y`, `pw` and `pn` are its place and size in plane `c`. False when
+/// the reference is not there.
+@overflow(wrap)
+pub fn Worker.move_part(mut w: Worker, b: Block, refs: Refs, r: u64, c: u64, x: u64, y: u64, pw: u64, pn: u64, v: u32, taps: u64, mix: bool) -> bool {
+    let sub: i64 = if c == 0 { 0 } else { 1 }
+    let (mx, my) = w.kept_vector(b, sub, v)
+    let (plane, stride) = plane_at(w.shape.stride, c)
+    let m = Move {
+        x: x.to_i64() + (mx >> 4), y: y.to_i64() + (my >> 4), fx: (mx & 15).to_u64(), fy: (my & 15).to_u64(), taps, w: pw, n: pn,
+        last_x: ((w.shape.width.to_i64() + sub) >> sub) - 1, last_y: ((w.shape.height.to_i64() + sub) >> sub) - 1, plane, stride,
+        rows: 64u64 >> sub.to_u64(), high: w.shape.high, depth: w.shape.depth, to: plane + (LIFT + y - ((w.row * 64) >> sub.to_u64())) * stride + x, mix,
+    }
+    // Rows outside the picture come from its first or last band.
+    let first = band_of(m, keep_64(m.y - 3, 0, m.last_y).to_u64())
+    let last = band_of(m, keep_64(m.y + pn.to_i64() + 3, 0, m.last_y).to_u64())
+    for k in first..last + 1 { if !w.reach(refs, r, k) { return false } }
+    let from = r * MOST_BANDS
+    paint_move(w.near_bands.view_of()[from..from + last + 1], m, mut w.room, mut w.half, mut w.band.samples)
+    true
+}

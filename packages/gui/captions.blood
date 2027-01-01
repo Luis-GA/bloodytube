@@ -1,0 +1,161 @@
+namespace gui
+
+@derive(Copy, Eq)
+pub enum Told { Unasked, Asking, Ready, Missing, Failed }
+
+pub struct Captions {
+    pub state: Told = .Unasked
+    pub tracks: Vec<innertube.CaptionTrack> = []
+    pub at: u64 = 0
+    pub cues: Vec<innertube.Cue> = []
+    pub cue: Option<u64> = .None
+    pub due_ns: u64 = 0
+}
+
+priv fn track_score(x: innertube.CaptionTrack, lang: str) -> u64 {
+    if x.lang != lang && x.lang.split("-")[0] != lang.split("-")[0] { return 0 }
+    if x.made { return 1 }
+    if x.lang == lang { 3 } else { 2 }
+}
+
+pub fn best_track(tracks: Vec<innertube.CaptionTrack>, lang: str) -> u64 {
+    let (best, rank): (u64, u64) = (0, 0)
+    for i in 0..tracks.len() {
+        let score = track_score(tracks[i], lang)
+        if score > rank { best = i; rank = score }
+    }
+    best
+}
+
+priv fn cues_begun(cues: Vec<innertube.Cue>, ms: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, cues.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if cues[mid].at_ms <= ms { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+pub fn cue_at(cues: Vec<innertube.Cue>, ms: u64) -> (Option<u64>, u64) {
+    let low = cues_begun(cues, ms)
+    let next = if low < cues.len() { cues[low].at_ms } else { 0 }
+    if low == 0 || cues[low - 1].end_ms <= ms { return (.None, next) }
+    let end = cues[low - 1].end_ms
+    (.Some(low - 1), if next > 0 && next < end { next } else { end })
+}
+
+priv fn State.push_words(mut s: State, move want: TubeWant) { s.tube.asks.push(TubeAsk { slot: .Words, turn: s.tube.watch_turn, want }) }
+
+fn State.want_captions(mut s: State) {
+    let c = s.tube.player.captions.state
+    if c is .Asking | .Ready | .Missing || !s.is_live_page() { return }
+    s.tube.player.captions.state = .Asking
+    s.push_words(.Tracks(s.tube.playing.clone()))
+}
+
+priv fn State.load_track(mut s: State, i: u64) {
+    if i >= s.tube.player.captions.tracks.len() { return }
+    s.tube.player.captions.at = i
+    s.tube.player.captions.cues = []
+    s.tube.player.captions.cue = .None
+    s.push_words(.Cues(s.tube.player.captions.tracks[i].url.clone()))
+}
+
+fn State.take_tracks(mut s: State, move tracks: Vec<innertube.CaptionTrack>) {
+    s.tube.player.captions.state = if tracks.is_empty() { .Missing } else { .Ready }
+    s.tube.player.captions.tracks = move tracks
+    if !s.tube.kept.captions { return }
+    if s.tube.player.captions.state == .Missing { s.core.toast = "No captions"; return }
+    s.load_track(best_track(s.tube.player.captions.tracks, s.tube.kept.caption_lang))
+}
+
+fn State.take_cues(mut s: State, url: str, move cues: Vec<innertube.Cue>) {
+    let c = s.tube.player.captions
+    if c.at >= c.tracks.len() || c.tracks[c.at].url != url { return }
+    if cues.is_empty() { s.core.toast = "No captions" }
+    s.tube.player.captions.cues = move cues
+}
+
+fn State.miss_captions(mut s: State) {
+    s.tube.player.captions.state = .Failed
+    if s.tube.kept.captions { s.core.toast = "Captions would not load" }
+}
+
+priv fn turn_captions(mut s: State, on: bool) {
+    s.tube.kept.captions = on
+    s.tube.owes = true
+    if !on { return }
+    match s.tube.player.captions.state {
+        .Missing => s.core.toast = "No captions"
+        .Ready => if s.tube.player.captions.cues.is_empty() { s.load_track(best_track(s.tube.player.captions.tracks, s.tube.kept.caption_lang)) }
+        _ => s.want_captions()
+    }
+}
+
+priv fn pick_track(mut s: State, i: u64) {
+    if i >= s.tube.player.captions.tracks.len() { return }
+    s.tube.kept.captions = true
+    s.tube.kept.caption_lang = s.tube.player.captions.tracks[i].lang.clone()
+    s.tube.owes = true
+    s.load_track(i)
+}
+
+fn on_captions(mut s: State, told: PlayerMsg) {
+    match told {
+        .Captions => turn_captions(mut s, !s.tube.kept.captions)
+        .CaptionsOff => {
+            turn_captions(mut s, false)
+            s.tube.player.menu = .Main
+        }
+        .Track(i) => {
+            pick_track(mut s, i)
+            s.tube.player.menu = .Main
+        }
+        .Cue => s.tube.player.captions.due_ns = 0
+        other => on_page_player(mut s, other)
+    }
+}
+
+pub fn State.captions_note(s: State) -> str {
+    match s.tube.player.captions.state {
+        .Missing => "No captions"
+        .Failed => "Would not load"
+        .Asking => "Loading"
+        _ => if s.tube.kept.captions { s.track_name() } else { "Off" }
+    }
+}
+
+priv fn State.track_name(s: State) -> str {
+    let c = s.tube.player.captions
+    if c.at < c.tracks.len() { c.tracks[c.at].name.clone() } else { "On" }
+}
+
+pub fn State.caption(s: State) -> str {
+    let c = s.tube.player.captions
+    if !s.tube.kept.captions || !s.is_live_page() { return "" }
+    if c.cue is .Some(i) && i < c.cues.len() { c.cues[i].text.clone() } else { "" }
+}
+
+priv fn State.wants_captions(s: State) -> bool { s.tube.kept.captions && s.watching() && s.is_live_page() }
+
+fn State.follow_captions(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.wants_captions() { return }
+    if s.tube.player.captions.state == .Unasked { s.want_captions() }
+    if s.tube.player.captions.cues.is_empty() { return }
+    let now = s.sung_ms()
+    let (cue, next) = cue_at(s.tube.player.captions.cues, now)
+    s.tube.player.captions.cue = cue
+    if s.core.play.status == .Playing && next > now { s.await_cue(next - now, mut cmds) }
+}
+
+priv const CUE_MOST_MS: u64 = 1_200
+
+priv fn State.await_cue(mut s: State, gap: u64, mut cmds: ui.Cmds<Msg>) {
+    if gap > CUE_MOST_MS { return }
+    let wait = gap * 100 / std.num.max(s.core.play.speed, 25).to_u64() + 4
+    let due = s.now_ns + wait * 1_000_000
+    let was = s.tube.player.captions.due_ns
+    if was > s.now_ns && was <= due + 5_000_000 { return }
+    s.tube.player.captions.due_ns = due
+    cmds.after(std.time.millis(wait.to_i64()), .Tube(.Player(.Cue)))
+}

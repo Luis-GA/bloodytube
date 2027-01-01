@@ -1,0 +1,49 @@
+namespace video
+
+priv const CARRY_MOST_US: i64 = 150_000
+
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    pub heard_us: i64 = 0
+    pub at_us: i64 = 0
+    pub running: bool = false
+    pub moving: bool = false
+    pub alone: bool = false
+    pub speed: i64 = 100
+}
+
+pub fn Clock.song_us(c: Clock, real_us: i64) -> i64 { real_us * c.speed / 100 }
+
+pub fn Clock.real_us(c: Clock, song_us: i64) -> i64 { song_us * 100 / c.speed }
+
+pub fn Clock.now(c: Clock, at_us: i64) -> i64 {
+    if !c.running || !c.moving { return c.heard_us }
+    let carried = at_us - c.at_us
+    c.heard_us + c.song_us(if c.alone { carried } else { std.num.min(carried, CARRY_MOST_US) })
+}
+
+priv fn Clock.has_moved(c: Clock, us: i64) -> bool { us != c.heard_us || c.alone }
+
+pub fn Clock.hear(mut c: Clock, us: i64, running: bool, at_us: i64) {
+    let moved = c.has_moved(us)
+    if !moved && running == c.running { return }
+    let went_on = running && c.running
+    c = Clock { heard_us: us, at_us, running, moving: went_on && (moved || c.moving), speed: c.speed }
+}
+
+pub fn Clock.run_alone(mut c: Clock, running: bool, at_us: i64) {
+    if c.alone && c.running == running { return }
+    c = Clock { heard_us: c.now(at_us), at_us, running, moving: running, alone: true, speed: c.speed }
+}
+
+pub fn Clock.jump(mut c: Clock, us: i64, at_us: i64) {
+    c = Clock { heard_us: us, at_us, speed: c.speed }
+}
+
+pub fn Clock.turn_speed(mut c: Clock, percent: u32, at_us: i64) {
+    let speed = std.num.clamp(percent, 25, 200).to_i64()
+    if speed == c.speed { return }
+    c.heard_us = c.now(at_us)
+    c.at_us = at_us
+    c.speed = speed
+}

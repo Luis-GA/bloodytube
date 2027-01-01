@@ -1,0 +1,153 @@
+namespace gui
+
+priv const FACE: f32 = 40.0
+
+struct Standing { title: str, note: str }
+
+priv fn waiting_standing(door: Door) -> Standing {
+    match door {
+        .Entering => Standing { title: "Signing in", note: "Finish in the sign-in window" }
+        .Leaving => Standing { title: "Signing out", note: "One moment" }
+        _ => Standing { title: "One moment", note: "Looking for your account" }
+    }
+}
+
+priv fn member_standing(s: State) -> Standing {
+    let who = s.core.profile
+    Standing {
+        title: if who.name.is_empty() { "Signed in" } else { who.name.clone() }
+        note: if who.handle.is_empty() { "YouTube Music" } else { who.handle.clone() }
+    }
+}
+
+fn standing(s: State) -> Standing {
+    match s.core.account {
+        .Off => Standing { title: "", note: "" }
+        .Out => Standing { title: "Guest", note: "Likes stay on this computer" }
+        .Waiting => waiting_standing(s.door)
+        .In => member_standing(s)
+    }
+}
+
+fn plan_label(plan: core.Plan) -> str {
+    match plan {
+        .Unknown => "—"
+        .Free => "Free"
+        .Premium => "Premium"
+    }
+}
+
+fn likes_label(s: State) -> str {
+    let n = s.core.lib.liked.len()
+    if s.core.lib.likes == .Failed || (s.core.lib.likes == .Loading && n == 0) { "—" } else { "$n" }
+}
+
+fn account_tip(s: State) -> str {
+    if s.core.account == .Out { return "Sign in" }
+    if s.leaving { return "Click again to sign out" }
+    let title = standing(s).title
+    if s.core.account == .In && s.core.plan != .Unknown { "$title, ${plan_label(s.core.plan)}" } else { title }
+}
+
+priv fn draw_guest_face(mut v: ui.View<Msg>, look: Covers, key: str, rgb: u32, size: f32) {
+    v.stack(key, ui.Box { w: px(size), h: px(size), style: v.style(ui.Style { corners: .Circle, bg: .Some(white(0.14)) }) }) { v =>
+        v.decorative()
+        sign(mut v, look, "i", "person", size, std.f32.round(size * 0.52), rgb)
+    }
+}
+
+fn draw_face(mut v: ui.View<Msg>, look: Covers, s: State, size: f32) {
+    if s.core.account == .Waiting { return spinner(mut v, "face", size, BLOOD) }
+    let who = s.core.profile
+    if s.core.account == .Out || who.name.is_empty() { return draw_guest_face(mut v, look, "face", if s.core.account == .In { BRIGHT } else { DIM }, size) }
+    portrait(mut v, look, "face", who.photo_url, who.name, size)
+}
+
+priv fn draw_who(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let now = standing(s)
+    v.row("who", ui.Box { h: px(FACE), gap: 10.0, align: .Center }) { v =>
+        draw_face(mut v, look, s, FACE)
+        v.col("w", ui.Box { gap: 0.0 }) { v =>
+            line(mut v, "n", now.title, .Fill, type_of(15.5, HALF, TEXT))
+            line(mut v, "b", now.note, .Fill, type_of(13.0, REGULAR, DIM))
+        }
+        if s.core.can_switch() && !s.leaving { icon(mut v, look, "switch", "person", "Switch channel", Glyph { box: 32.0, size: 17.0 }, .OpenChannels) }
+        if s.core.account == .In && !s.leaving { icon(mut v, look, "exit", "exit", "Sign out", Glyph { box: 32.0, size: 17.0 }, .Account) }
+    }
+}
+
+fn strong() -> ui.Style { ui.Style { corners: .Capsule, bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xc80f29)), pressed_bg: .Some(ink(0xa80c22)) } }
+
+fn quiet() -> ui.Style { ui.Style { corners: .Capsule, bg: .Some(white(0.14)), hover_bg: .Some(white(0.2)), pressed_bg: .Some(white(0.25)) } }
+
+fn draw_press(mut v: ui.View<Msg>, key: str, label: str, st: ui.Style, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(st) }) { v =>
+        v.on_click(msg)
+        v.describe(0, label)
+        word(mut v, "t", label, type_of(14.0, HALF, 0xffffff))
+    }
+}
+
+priv fn draw_wait(mut v: ui.View<Msg>) {
+    v.row("wait", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(white(0.06)) }) }) { v =>
+        word(mut v, "t", "Waiting…", type_of(14.0, HALF, DIM))
+    }
+}
+
+priv fn draw_fact(mut v: ui.View<Msg>, key: str, name: str, value: str, rgb: u32) {
+    v.col(key, ui.Box { gap: 0.0 }) { v =>
+        line(mut v, "v", value, .Fill, type_of(14.0, HALF, rgb))
+        line(mut v, "n", name, .Fill, type_of(12.0, REGULAR, DIM))
+    }
+}
+
+priv fn draw_facts(mut v: ui.View<Msg>, s: State) {
+    draw_fact(mut v, "likes", "Liked songs", likes_label(s), TEXT)
+    draw_fact(mut v, "plan", "Plan", plan_label(s.core.plan), if s.core.plan == .Premium { BRIGHT } else { TEXT })
+}
+
+priv fn draw_foot(mut v: ui.View<Msg>, s: State) {
+    if s.leaving {
+        draw_press(mut v, "stay", "Stay", quiet(), .AccountKept)
+        return draw_press(mut v, "leave", "Sign out", strong(), .Account)
+    }
+    match s.core.account {
+        .In => draw_facts(mut v, s)
+        .Out => draw_press(mut v, "enter", "Sign in", strong(), .Account)
+        _ => draw_wait(mut v)
+    }
+}
+
+fn draw_folded(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.core.account == .Waiting { return draw_face(mut v, look, s, FACE) }
+    if s.core.account == .Out { return draw_folded_guest(mut v, look) }
+    if s.leaving { return icon(mut v, look, "me", "exit", "Sign out", Glyph { box: FACE, size: 21.0, rgb: BRIGHT }, .Account) }
+    v.stack("me", ui.Box { w: px(FACE), h: px(FACE) }) { v =>
+        unseen(mut v, "b", account_tip(s), ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()) }, .Account)
+        draw_face(mut v, look, s, FACE)
+    }
+}
+
+priv fn draw_folded_guest(mut v: ui.View<Msg>, look: Covers) {
+    press_box(mut v, "me", ui.Box { w: px(60.0), h: px(56.0) }, "Sign in", ui.Style { radius: 12.0, bg: .Some(ink(BLOOD)), hover_bg: .Some(ink(0xc80f29)), pressed_bg: .Some(ink(0xa80c22)) }, .Account) { v =>
+        v.col("c", ui.Box { h: .Fill, gap: 1.0, align: .Center, justify: .Center }) { v =>
+            sign(mut v, look, "i", "person", 24.0, 20.0, 0xffffff)
+            word(mut v, "t", "Sign in", type_of(12.0, HALF, 0xffffff))
+        }
+    }
+}
+
+fn draw_account(mut v: ui.View<Msg>, look: Covers, s: State, open: f32) {
+    if s.core.account == .Off { return }
+    if open <= 0.0 {
+        v.row("account", ui.Box { h: px(s.account_h()), align: .Center, justify: .Center }) { v => draw_folded(mut v, look, s) }
+        return
+    }
+    let card = ui.Style { radius: 12.0, bg: .Some(white(0.09)), clip_children: true }
+    v.col("account", ui.Box { h: px(s.account_h()), pad: pad(10.0, 8.0, 10.0, 10.0), style: v.style(ui.Style { opacity: open }) }) { v =>
+        v.col("card", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(10.0, 10.0), style: v.style(card) }) { v =>
+            draw_who(mut v, look, s)
+            v.row("foot", ui.Box { h: px(36.0), gap: 8.0, align: .Center }) { v => draw_foot(mut v, s) }
+        }
+    }
+}

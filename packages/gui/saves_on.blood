@@ -1,0 +1,185 @@
+namespace gui
+
+@derive(Eq)
+pub enum SaveMsg {
+    Song(u32),
+    Page,
+    Video(core.Video),
+    List,
+    Show,
+    Fold(str),
+    Play { pack: str, at: str, mixed: bool },
+    Again(str),
+    Drop(str),
+    DropPack(str),
+}
+
+pub fn State.save_side(s: State) -> SaveSide { if s.tube.on { .Videos } else { .Songs } }
+
+priv fn State.saved_song(s: State, idx: u32) -> Saved {
+    let .Some(t) = s.track(idx) else { return Saved {} }
+    Saved { id: t.id.clone(), title: t.title.clone(), by: t.artist.clone(), album: t.album.clone(), art: t.cover_url.clone(), ms: t.duration_ms }
+}
+
+priv fn State.save_height(s: State, x: core.Video) -> u64 {
+    if s.film.pick > 0 && s.watched_id() == x.id { s.film.pick } else { std.num.min(s.prefs.download_height, s.prefs.tallest_video) }
+}
+
+priv fn State.saved_video(s: State, x: core.Video) -> Saved {
+    let ms = core.parse_duration_ms(x.length)
+    Saved { side: .Videos, id: x.id.clone(), title: x.title.clone(), by: x.by.clone(), by_id: x.by_id.clone(), art: x.still(), ms, tallest: s.save_height(x) }
+}
+
+pub fn Saved.as_track(x: Saved, face: str) -> core.Track { core.Track { id: x.id.clone(), title: x.title.clone(), artist: x.by.clone(), album: x.album.clone(), duration_ms: x.ms, cover_url: face.clone() } }
+
+pub fn Saved.as_video(x: Saved, face: str) -> core.Video { core.Video { id: x.id.clone(), title: x.title.clone(), by: x.by.clone(), by_id: x.by_id.clone(), length: if x.ms > 0 { core.format_clock(x.ms) } else { "" }, art: if face.starts_with("/") { face.clone() } else { "" } } }
+
+pub fn State.page_pack(s: State) -> Pack {
+    if s.tube.on { return Pack { side: .Videos, id: if s.tube.here.spot.kind == .Likes { "likes" } else { s.tube.here.spot.id.clone() }, title: s.spot_title() } }
+    let hero = s.hero([])
+    let id = if s.core.page is .Playlist { .. } { "playlist:${hero.title}" } else { s.page_key() }
+    Pack { id, title: hero.title.clone(), by: hero.about.clone() }
+}
+
+priv fn State.page_saves(s: State) -> Vec<Saved> {
+    if s.tube.on { return [s.saved_video(x) for x in playable(s.tube.here.items)] }
+    [s.saved_song(idx) for idx in s.rows()]
+}
+
+priv fn State.page_grows(s: State) -> bool {
+    if s.tube.on { return s.tube.here.gathers() && (s.tube.here.loading || !s.tube.here.next.is_empty()) }
+    s.core.page is .Mix | .Liked
+}
+
+priv fn save_page(mut s: State) {
+    let p = s.page_pack()
+    let list = s.page_saves()
+    if list.is_empty() || p.id.is_empty() { return s.core.toast = "There is nothing to download in here" }
+    s.saves.grown = list.len()
+    s.saves.grows = p.key()
+    let n = s.saves.add_pack(p, list)
+    let more = s.tube.on && s.page_grows()
+    s.core.toast = if more { "Downloading. Stay on this page until the whole list has loaded" } else if n == 0 { "Everything in here is downloaded or on its way" } else { "Downloading “${p.title}”" }
+}
+
+priv fn State.page_count(s: State) -> u64 { if s.tube.on { playable(s.tube.here.items).len() } else { s.rows().len() } }
+
+priv fn Saves.still_grows(b: Saves, key: str) -> bool { b.grows == key && b.pack_at(key) is .Some(_) }
+
+pub fn State.grow_saves(mut s: State) {
+    if s.saves.grows.is_empty() || !s.page_grows_on() { return }
+    let p = s.page_pack()
+    let n = s.page_count()
+    if n <= s.saves.grown || !s.saves.still_grows(p.key()) { return }
+    s.saves.grown = n
+    let _ = s.saves.add_pack(p, s.page_saves())
+}
+
+priv fn State.page_grows_on(s: State) -> bool { if s.tube.on { s.tube.here.plays_whole() } else { s.core.page is .Mix | .Liked } }
+
+priv fn save_one(mut s: State, x: Saved) {
+    let n = s.saves.add([x.clone()])
+    s.core.toast = if n > 0 { "Downloading “${x.title}”" } else { "This is already in Downloads" }
+}
+
+priv fn save_video(mut s: State, x: core.Video) {
+    if x.live { return s.core.toast = "Live streams cannot be downloaded" }
+    save_one(mut s, s.saved_video(x))
+}
+
+priv fn show_saves(mut s: State) { if s.tube.on { visit_spot(mut s, Spot { kind: .Saved }) } else { go(mut s, .Saved) } }
+
+priv fn place_of(list: Vec<Saved>, id: str) -> u64 {
+    for i in 0..list.len() { if list[i].id == id { return i } }
+    0
+}
+
+priv fn play_saved(mut s: State, pack: str, at: str, mixed: bool) {
+    let side = s.save_side()
+    let list = s.saves.ready(side, pack)
+    if list.is_empty() { return s.core.toast = "Nothing in here has finished downloading yet" }
+    if mixed { list = [list[i].clone() for i in mixed_order(list.len(), s.now_ns)] }
+    start_saved(mut s, list, pack, place_of(list, at))
+}
+
+priv fn start_saved(mut s: State, list: Vec<Saved>, pack: str, first: u64) {
+    if list[first].side == .Videos {
+        let line = [x.as_video(s.saves.face(x)) for x in list]
+        return start_video(mut s, line[first].clone(), line)
+    }
+    let ids = [s.core.lib.intern(x.as_track(s.saves.face(x))) for x in list]
+    play_from(mut s, "saved:$pack", ids, first)
+}
+
+priv fn fold_pack(mut s: State, key: str) {
+    s.saves.rev += 1
+    if s.saves.open.contains(key) { s.saves.open = [x.clone() for x in s.saves.open if x != key] } else { s.saves.open.push(key.clone()) }
+}
+
+priv fn drop_saved(mut s: State, told: SaveMsg, sure: str) {
+    if told is .Drop(key) { if sure == key { s.saves.drop_one(key) } else { s.saves.doubt = key.clone() } }
+    if told is .DropPack(key) { if sure == key { s.saves.drop_pack(key) } else { s.saves.doubt = key.clone() } }
+    s.core.files = s.saves.sounds()
+}
+
+priv fn on_saved_list(mut s: State, told: SaveMsg, sure: str) {
+    match told {
+        .Fold(key) => fold_pack(mut s, key)
+        .Play { pack, at, mixed } => play_saved(mut s, pack, at, mixed)
+        .Again(key) => s.saves.again(key)
+        other => drop_saved(mut s, other, sure)
+    }
+}
+
+fn on_save(mut s: State, told: SaveMsg) {
+    let sure = std.mem.replace(mut s.saves.doubt, "")
+    match told {
+        .Song(idx) => save_one(mut s, s.saved_song(idx))
+        .Page | .List => save_page(mut s)
+        .Video(x) => save_video(mut s, x)
+        .Show => show_saves(mut s)
+        other => on_saved_list(mut s, other, sure)
+    }
+    s.settle_saves()
+}
+
+fn State.tend_saves(mut s: State) {
+    s.grow_saves()
+    s.saves.start_next()
+}
+
+fn State.settle_saves(mut s: State) {
+    s.saves.start_next()
+    if s.save_side() == .Songs { s.off = roll(s.off, 0.0, s.main_most()) } else { s.tube.here.off = roll(s.tube.here.off, 0.0, s.tube_most()) }
+}
+
+pub fn State.hear_saves(mut s: State, news: SaveNews) {
+    let done = s.saves.hear(news)
+    s.stirs += 1
+    if !done { return }
+    s.core.files = s.saves.sounds()
+    s.saves.start_next()
+}
+
+pub struct SaveMark { pub sign: str, pub label: str, pub msg: Msg, pub on: bool }
+
+pub fn State.save_mark(s: State, side: SaveSide, id: str, move ask: Msg) -> SaveMark {
+    let .Some(x) = s.saves.find(save_key(side, id)) else { return SaveMark { sign: "save", label: "Download", msg: ask, on: false } }
+    match x.step {
+        .Done => SaveMark { sign: "saved", label: "Downloaded", msg: .Save(.Show), on: true }
+        .Failed => SaveMark { sign: "save", label: "Try the download again", msg: .Save(.Again(x.key())), on: false }
+        .Loading => SaveMark { sign: "saving", label: "Downloading ${x.percent()}%", msg: .Save(.Show), on: true }
+        .Waiting => SaveMark { sign: "saving", label: "Waiting to download", msg: .Save(.Show), on: true }
+    }
+}
+
+pub fn Saved.percent(x: Saved) -> u64 { if x.size == 0 { 0 } else { std.num.min(x.got * 100 / x.size, 100) } }
+
+pub fn State.pack_mark(s: State) -> SaveMark {
+    let p = s.page_pack()
+    let .Some(i) = s.saves.pack_at(p.key()) else { return SaveMark { sign: "save", label: "Download all", msg: .Save(.Page), on: false } }
+    let all = s.saves.members(s.saves.packs[i])
+    let done = [x.id.clone() for x in all if x.step == .Done].len()
+    if done == all.len() { return SaveMark { sign: "saved", label: "Downloaded", msg: .Save(.Show), on: true } }
+    SaveMark { sign: "saving", label: "$done of ${all.len()} downloaded", msg: .Save(.Show), on: true }
+}

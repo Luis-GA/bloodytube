@@ -1,0 +1,109 @@
+namespace gui
+
+@derive(Copy, Eq)
+pub enum Slot { Page, Watch, More, Talk, Act, Own, Words, Replies }
+
+pub enum TubeWant {
+    Session(innertube.Account),
+    Guide,
+    Load(Source),
+    Watch(str),
+    Talk(str),
+    Replies { id: str, token: str },
+    Tracks(str),
+    Cues(str),
+    Follow { id: str, on: bool },
+}
+
+pub struct TubeAsk { pub slot: Slot, pub turn: u64, pub want: TubeWant }
+
+pub enum TubeGot {
+    Page { head: innertube.TubeHead, feed: innertube.TubeFeed },
+    Watch(innertube.TubeWatch),
+    Talk(innertube.TubeTalk),
+    Replies { id: str, talk: Option<innertube.TubeTalk> },
+    Tracks(Vec<innertube.CaptionTrack>),
+    Cues { url: str, cues: Vec<innertube.Cue> },
+    Failed(str),
+    Done,
+}
+
+pub struct TubeNews { pub slot: Slot, pub turn: u64, pub got: TubeGot }
+
+priv fn counted_by(slot: Slot) -> Slot { if slot is .More | .Talk { .Watch } else { slot } }
+
+fn is_stale(line: Vec<TubeAsk>, ask: TubeAsk) -> bool {
+    if ask.slot == .Act { return false }
+    for x in line { if counted_by(x.slot) == counted_by(ask.slot) && x.turn > ask.turn { return true } }
+    false
+}
+
+priv fn only(move feed: innertube.TubeFeed) -> TubeGot { .Page { head: innertube.TubeHead {}, feed } }
+
+priv fn load(account: innertube.Account, source: Source) -> TubeGot needs { http.Client, std.sys.Clock } fails { innertube.Error } {
+    match source {
+        .Token(next) => only(innertube.tube_more(account, next)?)
+        .Reels(next) => only(innertube.tube_shorts(account, next)?)
+        .Seed(id) => {
+            let w = innertube.tube_watch(account, id)?
+            only(w.ahead.clone())
+        }
+        .Look { query, params } => only(innertube.tube_search(account, query, params)?)
+        .Page { id, params } => {
+            let (head, feed) = innertube.tube_page(account, id, params)?
+            .Page { head, feed }
+        }
+    }
+}
+
+priv fn answer(account: innertube.Account, want: TubeWant) -> TubeGot needs { http.Client, std.sys.Clock } fails { innertube.Error } {
+    match want {
+        .Load(source) => load(account, source)?
+        .Guide => only(innertube.tube_guide(account)?)
+        .Watch(id) => .Watch(innertube.tube_watch(account, id)?)
+        .Talk(token) => .Talk(innertube.tube_talk(account, token)?)
+        .Follow { id, on } => {
+            innertube.tube_follow(account, id, on)?
+            .Done
+        }
+        other => answer_words(account, other)?
+    }
+}
+
+priv fn answer_words(account: innertube.Account, want: TubeWant) -> TubeGot needs { http.Client, std.sys.Clock } fails { innertube.Error } {
+    match want {
+        .Replies { id, token } => .Replies { id: id.clone(), talk: (try innertube.tube_talk(account, token)).ok() }
+        .Tracks(id) => .Tracks(innertube.fetch_caption_tracks(id)?)
+        .Cues(url) => .Cues { url: url.clone(), cues: innertube.fetch_cues(url)? }
+        _ => .Done
+    }
+}
+
+priv fn trouble_for(slot: Slot, e: innertube.Error) -> str {
+    e.explain(if slot == .Act { "YouTube did not take the change" } else { "This page would not load" })
+}
+
+priv fn do_ask(account: innertube.Account, ask: TubeAsk) -> TubeNews needs { http.Client, std.sys.Clock } {
+    let got: TubeGot = match try answer(account, ask.want) {
+        .Ok(got) => got
+        .Err(e) => .Failed(trouble_for(ask.slot, e))
+    }
+    TubeNews { slot: ask.slot, turn: ask.turn, got }
+}
+
+pub fn tube_worker(asks: std.sync.Channel<TubeAsk>, news: std.sync.Channel<TubeNews>, wake: Wake) needs { http.Client, std.sys.Clock, std.os.Libc } {
+    let account = innertube.Account {}
+    let line: Vec<TubeAsk> = []
+    while true {
+        if line.is_empty() {
+            let .Some(first) = (try asks.recv()).ok() else { break }
+            line.push(move first)
+        }
+        let _ = asks.drain(mut line)
+        let .Some(ask) = (try line.remove(0)).ok() else { break }
+        if ask.want is .Session(known) { account = known.clone(); continue }
+        if is_stale(line, ask) { continue }
+        let _ = news.try_send(do_ask(account, ask))
+        wake.ring()
+    }
+}

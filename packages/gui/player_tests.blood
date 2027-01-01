@@ -1,0 +1,579 @@
+namespace gui
+
+priv fn seen_video(id: str) -> core.Video { core.Video { id: id.clone(), title: "Video $id", by: "Someone", by_id: "UCsome", length: "2:00" } }
+
+priv fn playing_video() -> State {
+    let s = State { calm: true }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Tube(.Switch), mut cmds)
+    on(mut s, .Tube(.Open(seen_video("v1"))), mut cmds)
+    let about = "A film\n0:00 Start\n0:40 The lake\n(1:20) - The end"
+    let w = innertube.TubeWatch { video: core.Video { about, ..seen_video("v1") }, talk: "tok" }
+    s.hear_tube(TubeNews { slot: .Watch, turn: s.tube.watch_turn, got: .Watch(w) })
+    s.core.play.status = .Playing
+    s.core.play.dur_ms = 120_000
+    s
+}
+
+priv fn say(mut s: State, move what: PlayerMsg) { on(mut s, to_player(move what), mut ui.Cmds.new<Msg>()) }
+
+priv linear struct Desk { look: Covers, scene: ui.Scene<Msg>, state: State }
+
+priv fn Desk.open(move s: State) -> Desk {
+    let d = Desk { look: Covers.new(1.0), scene: ui.Scene.open<Msg>(1024, 1280.0, 820.0), state: move s }
+    d.rest()
+    d
+}
+
+priv fn Desk.close(move d: Desk) {
+    let Desk { look, .. } = move d
+    look.close()
+}
+
+priv fn look_again(mut scene: ui.Scene<Msg>, state: State, look: Covers) {
+    scene.invalidate()
+    let _ = scene.step_with(state, mut ui.FakeShell {}, ui.OutlineText { advance: 7.0 }, { s, mut v => draw(mut v, look, s) })
+}
+
+priv fn hand_event(mut scene: ui.Scene<Msg>, mut state: State, look: Covers, ev: ui.engine.HostEvent) {
+    let _ = ui.engine.dispatch_host_event_with(ev, mut scene, mut state, { s, mut v => draw(mut v, look, s) }) { mut s, move m, move c =>
+        on(mut s, move m, mut c)
+        c
+    }
+    look_again(mut scene, state, look)
+}
+
+priv fn hand_input(mut scene: ui.Scene<Msg>, mut state: State, look: Covers, input: ui.Input) {
+    scene.input_with(mut state, input, { s, mut v => draw(mut v, look, s) }) { mut s, move m, move c =>
+        on(mut s, move m, mut c)
+        c
+    }
+    look_again(mut scene, state, look)
+}
+
+priv fn Desk.rest(mut d: Desk) { look_again(mut d.scene, d.state, d.look) }
+
+priv fn Desk.host(mut d: Desk, kind: u32, key: i32, mods: u32) {
+    hand_event(mut d.scene, mut d.state, d.look, ui.engine.HostEvent { kind, mods, a: key, b: key, t_ns: 0 })
+}
+
+priv fn Desk.input(mut d: Desk, input: ui.Input) { hand_input(mut d.scene, mut d.state, d.look, input) }
+
+priv fn Desk.space(mut d: Desk, again: bool) { d.host(ui.engine.EV_KEY, 32, if again { ui.engine.MOD_REPEAT } else { 0 }) }
+
+priv fn Desk.lift_space(mut d: Desk) { d.host(ui.engine.EV_KEY_UP, 32, 0) }
+
+priv fn Desk.wait_hold(mut d: Desk) { say(mut d.state, .Ripe(d.state.tube.player.hold_rev)) }
+
+test "a tap of space pauses and a second tap plays" {
+    let d = Desk.open(playing_video())
+    defer d.close()
+    d.space(false)
+    assert d.state.sounding()
+    d.lift_space()
+    assert d.state.core.play.status == .Paused && d.state.tube.player.flash == "pause"
+    d.space(false)
+    d.lift_space()
+    assert d.state.sounding() && d.state.tube.player.flash == "play" && d.state.tube.player.hold == .Up
+}
+
+test "holding space plays twice as fast through key repeat and lets go to the earlier speed" {
+    let d = Desk.open(playing_video())
+    defer d.close()
+    say(mut d.state, .Speed(125))
+    d.space(false)
+    for _ in 0u64..5 { d.space(true) }
+    assert d.state.core.play.speed == 125
+    d.wait_hold()
+    for _ in 0u64..5 { d.space(true) }
+    assert d.state.core.play.speed == 200 && d.state.sounding()
+    d.lift_space()
+    assert d.state.core.play.speed == 125 && d.state.sounding() && d.state.tube.player.hold == .Up
+}
+
+test "the hold works in the theatre and ends when the window loses the keyboard" {
+    let s = playing_video()
+    on(mut s, .Broad, mut ui.Cmds.new<Msg>())
+    let d = Desk.open(move s)
+    defer d.close()
+    d.space(false)
+    d.wait_hold()
+    assert d.state.core.play.speed == 200
+    on(mut d.state, .Resized { w: 1280.0, h: 820.0, scale: 1.0, awake: false }, mut ui.Cmds.new<Msg>())
+    assert d.state.core.play.speed == 100 && d.state.sounding() && d.state.tube.player.hold == .Up
+    d.lift_space()
+    assert d.state.sounding()
+}
+
+test "space in the search field stays with the field" {
+    let d = Desk.open(playing_video())
+    defer d.close()
+    on(mut d.state, .FocusAsk, mut ui.Cmds.new<Msg>())
+    let (x, y) = d.middle(tube_field())
+    d.input(.Move { x, y })
+    d.input(.Down { x, y })
+    d.input(.Up { x, y })
+    assert d.scene.focused() == tube_field()
+    d.space(false)
+    d.lift_space()
+    assert d.state.tube.player.hold == .Up && d.state.sounding()
+}
+
+priv fn Desk.middle(d: Desk, id: ui.Id) -> (f32, f32) {
+    let .Some(r) = d.scene.rect_of(id) else { return (0.0, 0.0) }
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn Desk.picture(d: Desk) -> (f32, f32) {
+    let ((x, y), (w, h)) = (d.state.player_spot(), d.state.player_size())
+    (x + w * 0.5, y + h * 0.3)
+}
+
+test "a click on the picture pauses and a held button speeds up" {
+    let d = Desk.open(playing_video())
+    defer d.close()
+    let (x, y) = d.picture()
+    d.input(.Move { x, y })
+    d.input(.Down { x, y })
+    d.wait_hold()
+    assert d.state.core.play.speed == 200
+    d.input(.Up { x, y })
+    assert d.state.core.play.speed == 100 && d.state.sounding()
+    d.input(.Down { x, y })
+    d.input(.Up { x, y })
+    assert d.state.core.play.status == .Paused
+}
+
+test "leaving the video while space is held brings the speed back" {
+    let s = playing_video()
+    say(mut s, .HoldDown)
+    say(mut s, .Ripe(s.tube.player.hold_rev))
+    assert s.core.play.speed == 200
+    on(mut s, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+    assert s.core.play.speed == 100 && s.tube.player.hold == .Up
+}
+
+test "a speed picked during a hold starts from the earlier speed and stays after it" {
+    for (pick, speed) in [(PlayerMsg.Step(1), 125u32), (PlayerMsg.Step(-1), 75), (PlayerMsg.Speed(150), 150)] {
+        let s = playing_video()
+        say(mut s, .HoldDown)
+        say(mut s, .Ripe(s.tube.player.hold_rev))
+        assert s.core.play.speed == 200
+        say(mut s, pick.clone())
+        assert s.core.play.speed == speed
+        say(mut s, .HoldDown)
+        say(mut s, .Ripe(s.tube.player.hold_rev))
+        assert s.core.play.speed == speed
+        say(mut s, .HoldUp)
+        assert s.core.play.speed == speed && s.sounding() && s.tube.player.hold == .Up
+    }
+}
+
+test "a speed chosen for a video is not carried to the songs" {
+    let s = playing_video()
+    say(mut s, .Speed(175))
+    let id = s.core.lib.intern(core.Track { id: "song", title: "Song" })
+    on(mut s, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+    assert s.core.sound_speed() == 100
+    tell_core(mut s, .PlayTrack(id))
+    on(mut s, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+    on(mut s, .Tube(.Press), mut ui.Cmds.new<Msg>())
+    assert s.core.sound_speed() == 175
+}
+
+test "speed keys walk the list and stop at its ends" {
+    let s = playing_video()
+    say(mut s, .Step(1))
+    assert s.core.play.speed == 125 && s.tube.player.flash == "1.25x"
+    for _ in 0u64..9 { say(mut s, .Step(1)) }
+    assert s.core.play.speed == 200
+    for _ in 0u64..12 { say(mut s, .Step(-1)) }
+    assert s.core.play.speed == 25
+    assert [speed_name(x) for x in speeds()] == ["0.25", "0.5", "0.75", "Normal", "1.25", "1.5", "1.75", "2"]
+}
+
+test "the settings open in two levels and close with escape before the theatre does" {
+    let s = playing_video()
+    s.film.heights = [2160, 1080, 720]
+    on(mut s, .Broad, mut ui.Cmds.new<Msg>())
+    s.tube.near = false
+    assert !s.show_controls()
+    say(mut s, .Menu(.Main))
+    assert s.show_controls() && s.menu_rows().len() == 6
+    say(mut s, .Menu(.Quality))
+    assert [r.note.clone() for r in s.menu_rows()] == ["", "4K", "HD", "HD"]
+    on(mut s, .Tube(.Height(1080)), mut ui.Cmds.new<Msg>())
+    assert s.film_pick() == 1080 && height_for(360, s.film_pick(), 2160, 10, true) == 1080
+    on(mut s, .Escape, mut ui.Cmds.new<Msg>())
+    assert s.tube.player.menu == .Shut && s.film.broad
+    on(mut s, .Escape, mut ui.Cmds.new<Msg>())
+    assert !s.film.broad
+}
+
+test "quality names the height that plays, not the one that was wished for" {
+    let s = playing_video()
+    s.film.heights = [480, 360, 240]
+    s.film.pick = 1080
+    say(mut s, .Menu(.Quality))
+    assert s.film.height() == 480 && height_mark(s.film.height()).is_empty()
+    assert [r.label.clone() for r in s.menu_rows() if r.sign == "tick"] == ["480p"]
+    s.film.pick = 144
+    assert s.film.height() == 240
+    s.film.heights = []
+    assert s.film.height() == 144
+    s.film.pick = 0
+    s.film.wide = 1080
+    s.film.high = 1920
+    assert s.film.height() == 1080 && s.menu_rows()[0].label == "Auto (1080p)"
+    s.film.wide = 480
+    s.film.high = 854
+    assert height_mark(s.film.height()).is_empty()
+    s.film.tall = 720
+    assert s.menu_rows()[0].label == "Auto (720p)" && height_mark(s.film.height()) == "HD"
+}
+
+test "the settings open picture in picture and close with it" {
+    let s = playing_video()
+    say(mut s, .Menu(.Main))
+    let rows = [r.msg.clone() for r in s.menu_rows() if r.label == "Picture in picture"]
+    assert rows == [Msg.Tube(.Pip)]
+    on(mut s, rows[0].clone(), mut ui.Cmds.new<Msg>())
+    assert s.tube.pip && s.tube.player.menu == .Shut
+}
+
+test "a click outside closes the settings and does not pause" {
+    let s = playing_video()
+    say(mut s, .Menu(.Main))
+    let d = Desk.open(move s)
+    defer d.close()
+    let (x, y) = d.picture()
+    d.input(.Move { x: 300.0, y })
+    d.input(.Down { x: 300.0, y })
+    d.input(.Up { x: 300.0, y })
+    assert d.state.tube.player.menu == .Shut && d.state.sounding() && x > 300.0
+}
+
+test "loop repeats this video only" {
+    let s = playing_video()
+    say(mut s, .Loop)
+    assert s.loops() && s.core.queue.peek() == s.core.play.track
+    on(mut s, .Tube(.Open(seen_video("v2"))), mut ui.Cmds.new<Msg>())
+    assert !s.loops()
+}
+
+test "chapters are read from the description and cut the line" {
+    let s = playing_video()
+    let list = s.tube.player.chapters
+    assert list == [Chapter { at_ms: 0, name: "Start" }, Chapter { at_ms: 40_000, name: "The lake" }, Chapter { at_ms: 80_000, name: "The end" }]
+    assert chapter_at(list, 41_000) == "The lake"
+    assert pieces(list, 120_000, 300.0, 2.0) == [(0.0, 98.0), (100.0, 198.0), (200.0, 300.0)]
+    assert chapters_of("see 1:20 and 2:30").is_empty() && chapters_of("0:00 one\n0:10 two").is_empty()
+    assert [x.ms for x in stamps_in("at 1:02:03 or 4:10, not 16:9:1 or 1234:56")] == [3_723_000, 250_000]
+}
+
+test "number keys, times in words and the hover place" {
+    let s = playing_video()
+    say(mut s, .Jump(0.5))
+    assert s.core.play.pos_ms == 60_000
+    s.tube.here.off = 90.0
+    say(mut s, .Seek(40_000))
+    assert s.core.play.pos_ms == 40_000 && s.tube.here.off == 0.0
+    say(mut s, .Aim(0.25))
+    assert s.tube.player.aim == .Some(0.25) && s.tube.near
+    say(mut s, .AimOff)
+    assert s.tube.player.aim is .None
+}
+
+priv fn a_track(name: str, lang: str, made: bool) -> innertube.CaptionTrack { innertube.CaptionTrack { name: name.clone(), lang: lang.clone(), made, url: "https://u/$name" } }
+
+priv fn hear_words(mut s: State, move got: TubeGot) { s.hear_tube(TubeNews { slot: .Words, turn: s.tube.watch_turn, got }) }
+
+test "captions are asked for only when wanted and follow the sound" {
+    let s = playing_video()
+    assert [x.turn for x in s.tube.asks if x.slot == .Words].is_empty()
+    say(mut s, .Captions)
+    hear_words(mut s, .Tracks([a_track("made", "en", true), a_track("German", "de", false), a_track("English", "en", false)]))
+    assert s.tube.player.captions.at == 2 && s.tube.asks[s.tube.asks.len() - 1].want is .Cues(url) && url == "https://u/English"
+    let cues: Vec<innertube.Cue> = [innertube.Cue { at_ms: 1000, end_ms: 2000, text: "one" }, innertube.Cue { at_ms: 2000, end_ms: 3000, text: "two" }]
+    hear_words(mut s, .Cues { url: "https://u/made", cues: cues.clone() })
+    assert s.tube.player.captions.cues.is_empty()
+    hear_words(mut s, .Cues { url: "https://u/English", cues })
+    s.core.play.pos_ms = 2100
+    say(mut s, .Cue)
+    assert s.caption() == "two"
+    say(mut s, .Captions)
+    assert s.caption().is_empty() && !s.tube.kept.captions
+}
+
+test "captions at slow speeds change on time and not at the next tick" {
+    for (percent, place, real_ms) in [(25u32, 10_400u64, 1_600u64), (50, 10_650, 1_300)] {
+        let s = playing_video()
+        s.tube.kept.captions = true
+        s.tube.player.captions.state = .Ready
+        s.tube.player.captions.cues = [innertube.Cue { at_ms: place, end_ms: 20_000, text: "late" }]
+        say(mut s, .Speed(percent))
+        s.now_ns = 5_000_000_000
+        hear(mut s, .AudioTick { take: s.core.play.take, status: .Playing, pos_ms: 10_000, dur_ms: 120_000 })
+        s.carry_on(mut ui.Cmds.new<Msg>())
+        assert s.caption().is_empty() && s.tube.player.captions.due_ns == s.now_ns + (real_ms + 4) * 1_000_000
+        s.now_ns = s.tube.player.captions.due_ns
+        say(mut s, .Cue)
+        assert s.caption() == "late"
+    }
+}
+
+test "a video without captions says so" {
+    let s = playing_video()
+    say(mut s, .Captions)
+    hear_words(mut s, .Tracks([]))
+    assert s.core.toast == "No captions" && s.captions_note() == "No captions"
+    say(mut s, .Menu(.Captions))
+    assert s.menu_rows().len() == 1 && s.menu_rows()[0].msg == .Nothing
+}
+
+test "the right caption line is found with the time of the next change" {
+    let cues: Vec<innertube.Cue> = [innertube.Cue { at_ms: 1000, end_ms: 1500, text: "a" }, innertube.Cue { at_ms: 2000, end_ms: 3000, text: "b" }]
+    assert cue_at(cues, 0) == (.None, 1000) && cue_at(cues, 1000) == (.Some(0), 1500)
+    assert cue_at(cues, 1500) == (.None, 2000) && cue_at(cues, 2999) == (.Some(1), 3000) && cue_at(cues, 3000) == (.None, 0)
+}
+
+priv fn talk_with(ids: Vec<str>, next: str) -> innertube.TubeTalk {
+    innertube.TubeTalk {
+        remarks: [innertube.Remark { id: id.clone(), by: "@a", text: "Words", replies: "2", thread: "th-$id" } for id in ids]
+        next: next.clone()
+        count: "9 Comments"
+        orders: [innertube.TalkOrder { name: "Top", token: "t", on: true }, innertube.TalkOrder { name: "Newest", token: "n" }]
+    }
+}
+
+priv fn answer_talk(mut s: State, slot: Slot, move got: TubeGot) { s.hear_tube(TubeNews { slot, turn: s.tube.watch_turn, got }) }
+
+test "replies open on demand, once, and close again" {
+    let s = playing_video()
+    answer_talk(mut s, .Talk, .Talk(talk_with(["a", "b"], "")))
+    s.tube.asks = []
+    let before = s.watch_parts().len()
+    say(mut s, .Replies(0))
+    assert s.tube.asks.len() == 1 && s.tube.asks[0].want is .Replies { id, token } && id == "a" && token == "th-a"
+    answer_talk(mut s, .Replies, .Replies { id: "a", talk: .Some(talk_with(["r1", "r2"], "on")) })
+    assert s.watch_parts().len() == before + 3
+    say(mut s, .MoreReplies(0))
+    answer_talk(mut s, .Replies, .Replies { id: "a", talk: .Some(talk_with(["r3"], "")) })
+    assert s.watch_parts().len() == before + 3
+    say(mut s, .Replies(0))
+    say(mut s, .Replies(0))
+    assert s.tube.asks.len() == 2 && s.watch_parts().len() == before + 3
+}
+
+test "replies that fail can be asked for again" {
+    let s = playing_video()
+    answer_talk(mut s, .Talk, .Talk(talk_with(["a"], "")))
+    say(mut s, .Replies(0))
+    answer_talk(mut s, .Replies, .Replies { id: "a", talk: .None })
+    say(mut s, .Replies(0))
+    s.tube.asks = []
+    say(mut s, .Replies(0))
+    assert s.tube.asks.len() == 1
+}
+
+test "another order brings a fresh list of comments" {
+    let s = playing_video()
+    answer_talk(mut s, .Talk, .Talk(talk_with(["a", "b"], "")))
+    say(mut s, .Order(1))
+    assert s.tube.talk.remarks.is_empty() && s.tube.talk.orders[1].on && s.tube.talk_state == .Loading
+    answer_talk(mut s, .Talk, .Talk(talk_with(["c"], "")))
+    assert s.tube.talk.remarks.len() == 1
+}
+
+test "like and dislike take turns and share copies the link" {
+    let s = playing_video()
+    on(mut s, .Tube(.Like), mut ui.Cmds.new<Msg>())
+    say(mut s, .Dislike)
+    assert !s.likes_video("v1") && s.dislikes_video("v1")
+    on(mut s, .Tube(.Like), mut ui.Cmds.new<Msg>())
+    assert s.likes_video("v1") && !s.dislikes_video("v1")
+    say(mut s, .Share)
+    assert s.tube.player.copy == "https://youtu.be/v1" && s.core.toast == "Link copied"
+}
+
+priv fn Desk.click(mut d: Desk, x: f32, y: f32) {
+    d.input(.Move { x, y })
+    d.input(.Down { x, y })
+    d.input(.Up { x, y })
+}
+
+priv fn Desk.line_y(d: Desk) -> f32 {
+    let ((_, y), (_, h)) = (d.state.player_spot(), d.state.player_size())
+    y + h - 54.0
+}
+
+test "hovering the line shows the time there and dragging it moves the video" {
+    let s = playing_video()
+    on(mut s, .Tube(.Near), mut ui.Cmds.new<Msg>())
+    let d = Desk.open(move s)
+    defer d.close()
+    let ((x, _), (w, _)) = (d.state.player_spot(), d.state.player_size())
+    let y = d.line_y()
+    d.input(.Move { x: x + w * 0.5, y })
+    assert d.state.tube.player.aim is .Some(at) && (at - 0.5).abs() < 0.01
+    d.input(.Move { x: x + w * 0.5, y: y - 200.0 })
+    assert d.state.tube.player.aim is .None
+    d.input(.Move { x: x + w * 0.5, y })
+    d.input(.Down { x: x + w * 0.5, y })
+    d.input(.Move { x: x + w * 0.75, y })
+    d.input(.Up { x: x + w * 0.75, y })
+    assert d.state.core.play.pos_ms > 88_000 && d.state.core.play.pos_ms < 93_000 && d.state.sounding()
+}
+
+priv fn Desk.type_key(mut d: Desk, code: i32, shift: bool) { d.host(ui.engine.EV_KEY, code, if shift { 2 } else { 0 }) }
+
+priv fn Desk.type_letter(mut d: Desk, letter: u8, shift: bool) { d.type_key(letter.to_i32(), shift) }
+
+test "keys as on youtube" {
+    let d = Desk.open(playing_video())
+    defer d.close()
+    d.type_letter('5', false)
+    assert d.state.core.play.pos_ms == 60_000
+    d.type_letter('>', true)
+    assert d.state.core.play.speed == 125
+    d.type_letter('<', true)
+    assert d.state.core.play.speed == 100
+    d.type_key(63273, false)
+    assert d.state.core.play.pos_ms == 0
+    d.type_letter('c', false)
+    assert d.state.tube.kept.captions
+    d.type_letter('i', false)
+    assert d.state.tube.pip
+    d.type_letter('k', false)
+    assert !d.state.sounding()
+}
+
+test "keys still work after space gave the keyboard to the player" {
+    let d = Desk.open(playing_video())
+    defer d.close()
+    d.space(false)
+    d.lift_space()
+    d.type_letter('k', false)
+    assert d.state.sounding()
+    d.type_letter('5', false)
+    assert d.state.core.play.pos_ms == 60_000
+    d.type_letter('t', false)
+    assert d.state.film.broad
+    d.type_key(27, false)
+    assert !d.state.film.broad
+}
+
+test "a row of the settings can be pressed" {
+    let s = playing_video()
+    say(mut s, .Menu(.Speed))
+    let d = Desk.open(move s)
+    defer d.close()
+    let r = d.state.menu_rect()
+    d.click(r.x + 60.0, r.y + 8.0 + 44.0 + MENU_ROW * 4.5)
+    assert d.state.core.play.speed == 125 && d.state.tube.player.menu == .Main && d.state.sounding()
+}
+
+test "a time in the description moves the video" {
+    let s = playing_video()
+    s.tube.open_about = true
+    let d = Desk.open(move s)
+    defer d.close()
+    let ((x, y), (_, h)) = (d.state.player_spot(), d.state.player_size())
+    let about = y + h + 14.0 + 36.0 + 56.0 + 8.0
+    d.click(x + 24.0, about + 12.0 + 21.0 + ABOUT_LINE * 2.5)
+    assert d.state.core.play.pos_ms == 40_000 && d.state.tube.open_about
+    d.click(x + 400.0, about + 12.0 + 21.0 + ABOUT_LINE * 2.5)
+    assert !d.state.tube.open_about
+}
+
+test "names and times in any script are read whole" {
+    let about = "0:00 – Intro\n1:00 • 日本語\n2:00 Café\n3:00 🎵 End é\n(4:00) “Quote” –\n🎬 5:10 – Кино"
+    assert [x.name.clone() for x in chapters_of(about)] == ["Intro", "日本語", "Café", "🎵 End é", "“Quote”", "Кино"]
+    assert [x.ms for x in stamps_in("🎵 4:10 é")] == [250_000]
+    let s = playing_video()
+    let talk = talk_with(["a"], "")
+    talk.remarks[0].text = "🎵4:10🎵 日本語 – é 1:05"
+    talk.remarks[0].by = "@日本"
+    answer_talk(mut s, .Talk, .Talk(talk))
+    s.tube.watch.video.about = about.clone()
+    s.tube.open_about = true
+    let d = Desk.open(move s)
+    defer d.close()
+    d.state.tube.here.off = 500.0
+    d.rest()
+}
+
+test "what was kept before captions and dislikes still loads" {
+    let old = r#"{"past":[{"id":"v1","title":"One","by":"A","by_id":"UCa","length":"2:00"}],"likes":[{"id":"v2","title":"Two","by":"A","by_id":"UCa","length":"2:00"}],"follows":[],"autoplay":false}"#
+    let .Some(kept) = (try std.json.decode<TubeKept>(old)).ok() else { assert false; return }
+    assert kept.past.len() == 1 && kept.likes[0].id == "v2" && !kept.autoplay
+    assert kept.dislikes.is_empty() && !kept.captions && kept.caption_lang == "en"
+}
+
+test "player keys do nothing away from the video" {
+    let s = playing_video()
+    on(mut s, .Tube(.Visit(Spot {})), mut ui.Cmds.new<Msg>())
+    s.core.play.pos_ms = 7_000
+    let d = Desk.open(move s)
+    defer d.close()
+    d.type_letter('5', false)
+    d.type_letter('c', false)
+    d.type_letter('>', true)
+    d.type_key(63275, false)
+    assert d.state.core.play.pos_ms == 7_000 && !d.state.tube.kept.captions && d.state.core.play.speed == 100
+}
+
+priv fn Desk.late_frames(mut d: Desk) -> u64 {
+    let late: u64 = 0
+    for i in 0u64..90 {
+        pass(mut d.scene, mut d.state, d.look, .Tick { now_ns: (i + 1) * 16_000_000 })
+        if show(mut d.scene, d.state, d.look) && i > 45 { late += 1 }
+    }
+    late
+}
+
+test "an open menu, shown controls and captions draw nothing while nothing changes" {
+    for menu in [Menu.Shut, .Main, .Speed, .Quality, .Captions] {
+        let s = playing_video()
+        s.film.heights = [1080, 720]
+        answer_talk(mut s, .Talk, .Talk(talk_with(["a", "b"], "")))
+        say(mut s, .Captions)
+        hear_words(mut s, .Tracks([a_track("English", "en", false)]))
+        hear_words(mut s, .Cues { url: "https://u/English", cues: [innertube.Cue { at_ms: 0, end_ms: 9_000, text: "one" }] })
+        on(mut s, .Tube(.Near), mut ui.Cmds.new<Msg>())
+        if menu != .Shut { say(mut s, .Menu(menu)) }
+        say(mut s, .Cue)
+        let d = Desk.open(move s)
+        defer d.close()
+        assert d.late_frames() == 0
+    }
+}
+
+test "escape closes the menu, then the theatre, then lets the field go" {
+    let s = playing_video()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Broad, mut cmds)
+    say(mut s, .Menu(.Main))
+    on(mut s, .Escape, mut cmds)
+    assert s.tube.player.menu == .Shut && s.film.broad
+    on(mut s, .Escape, mut cmds)
+    assert !s.film.broad && s.tube.here.spot.kind == .Watch
+    let d = Desk.open(move s)
+    defer d.close()
+    d.input(.Key { key: ch('l'), mods: if on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } } })
+    say(mut d.state, .Menu(.Main))
+    d.rest()
+    d.type_key(27, false)
+    assert d.state.tube.player.menu == .Shut && d.scene.focused() == tube_field()
+    d.type_key(27, false)
+    assert d.scene.focused() == ui.Id.none()
+}
+
+test "a narrow watch page gives the votes their own line" {
+    let s = playing_video()
+    s.w = 1280.0
+    let wide = s.watch_parts()[2].1
+    s.w = 560.0
+    assert !(s.watch_parts()[2].1 == wide)
+    assert s.watch_parts()[2].1 == OWNER_H + VOTES_H
+}

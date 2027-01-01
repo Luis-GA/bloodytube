@@ -1,0 +1,71 @@
+namespace gui
+
+priv const SHAPE: f32 = 16.0 / 9.0
+
+fn fit_film(room_w: f32, room_h: f32, wide: u64, high: u64) -> (f32, f32) {
+    let shape = if high == 0 { SHAPE } else { wide.to_f32() / high.to_f32() }
+    if room_w / shape <= room_h { (room_w, std.f32.round(room_w / shape)) } else { (std.f32.round(room_h * shape), room_h) }
+}
+
+pub fn State.film_place(s: State) -> (f32, f32) {
+    match s.screen() {
+        .Float => return (s.floating.w, s.floating.h)
+        .Mini => return s.mini_size()
+        _ => if s.tube.on { return s.player_size() }
+    }
+    if s.film.broad { return (s.w, s.main_h()) }
+    (s.stage_main_w() - 48.0, std.f32.max(s.main_h() - STAGE_TOP - 172.0, 120.0))
+}
+
+pub fn State.film_room(s: State) -> u64 {
+    let (w, h) = s.film_place()
+    let (_, tall) = fit_film(w, h, s.film.wide, s.film.high)
+    std.f32.ceil(tall * if s.screen() == .Float { s.floating.scale } else { s.scale }).to_u64()
+}
+
+fn draw_film_wait(mut v: ui.View<Msg>, s: State) {
+    v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+        let note = s.film_note()
+        if note.is_empty() { spinner(mut v, "w", 64.0, 0xffffff) } else { word(mut v, "n", note, type_of(16.0, MEDIUM, DIM)) }
+    }
+}
+
+fn draw_film(mut v: ui.View<Msg>, s: State, radius: f32) -> f32 {
+    let (room_w, room_h) = s.film_place()
+    let (w, h) = fit_film(room_w, room_h, s.film.wide, s.film.high)
+    let st = ui.Style { radius, clip_children: true, bg: .Some(ink(0x000000)) }
+    v.stack("film", ui.Box { w: px(w), h: px(h), style: v.style(st) }) { v =>
+        if s.has_picture() { v.image("p", ui.Size { w, h }, ui.ImageId.external(FILM_SLOT)) } else { draw_film_wait(mut v, s) }
+        unseen(mut v, "b", if s.sounding() { "Pause" } else { "Play" }, bare(), .Core(.TogglePlay))
+    }
+    w
+}
+
+fn draw_film_broad(mut v: ui.View<Msg>, s: State) {
+    v.rect("dark", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(0x000000)) }) })
+    v.col("wide", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => let _ = draw_film(mut v, s, 0.0) }
+}
+
+fn draw_side_of_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let bg = if on { white(0.22) } else { ui.Color.clear() }
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(bg), hover_bg: .Some(white(if on { 0.22 } else { 0.12 })) })
+    v.stack(key, ui.Box { w: px(text_w(label, 14.0) * 1.05 + 32.0), h: px(30.0), style: st }) { v =>
+        unseen(mut v, "b", label, bare(), msg)
+        v.row("in", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { v =>
+            v.decorative()
+            word(mut v, "t", label, type_of(14.0, HALF, if on { 0xffffff } else { DIM }))
+        }
+    }
+}
+
+fn draw_film_switch(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.films() {
+        if s.film.broad { icon(mut v, look, "full", "expand", "Full screen", Glyph { box: 36.0, size: 18.0, rgb: TEXT }, .FullScreen) }
+        icon(mut v, look, "broad", if s.film.broad { "shrink" } else { "wide" }, if s.film.broad { "Smaller picture" } else { "Wide picture" }, Glyph { box: 36.0, size: 20.0, rgb: TEXT }, .Broad)
+    }
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(ink_a(0x000000, 0.35)) })
+    v.row("kind", ui.Box { w: .Hug, h: px(36.0), align: .Center, pad: ui.Insets.xy(3.0, 0.0), style: st }) { v =>
+        draw_side_of_switch(mut v, "song", "Song", !s.films(), .Film(false))
+        draw_side_of_switch(mut v, "video", "Video", s.films(), .Film(true))
+    }
+}

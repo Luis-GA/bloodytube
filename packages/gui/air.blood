@@ -1,0 +1,39 @@
+namespace gui
+
+const HOUR_MS: u64 = 3_600_000
+
+fn long_clock(ms: u64) -> str {
+    if ms < HOUR_MS { return core.format_clock(ms) }
+    let rest = core.format_clock(ms % HOUR_MS)
+    "${ms / HOUR_MS}:${if rest.len() < 5 { "0" } else { "" }}$rest"
+}
+
+fn State.part_of(s: State, ms: u64) -> f32 {
+    let (from, to) = s.core.span()
+    if to <= from { return if s.core.on_air() { 1.0 } else { 0.0 } }
+    std.f32.clamp(((std.num.max(ms, from) - from).to_f64() / (to - from).to_f64()).to_f32(), 0.0, 1.0)
+}
+
+fn State.ms_at(s: State, part: f32) -> u64 {
+    let (from, to) = s.core.span()
+    from + (std.f32.clamp(part, 0.0, 1.0).to_f64() * (to - from).to_f64()).to_u64()
+}
+
+fn State.name_place(s: State, ms: u64) -> str {
+    if !s.core.on_air() { return long_clock(ms) }
+    let edge = s.core.air_edge()
+    if ms + 1000 > edge { "LIVE" } else { "-${long_clock(edge - ms)}" }
+}
+
+fn State.chapter_name(s: State, ms: u64) -> str { if s.core.on_air() { "" } else { chapter_at(s.tube.player.chapters, ms) } }
+
+fn State.air_clock(s: State) -> str {
+    if s.held is .Some(x) { return s.name_place(s.ms_at(x)) }
+    if s.core.is_behind() { "LIVE -${long_clock(s.core.behind_ms())}" } else { "LIVE" }
+}
+
+fn go_live(mut s: State) {
+    if !s.is_live_page() || !s.core.on_air() { return }
+    tell_core(mut s, .SeekTo(s.core.air_edge()))
+    if !s.sounding() { press_play(mut s) }
+}

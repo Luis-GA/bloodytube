@@ -1,0 +1,108 @@
+namespace gui
+
+priv fn State.talk_title(s: State) -> str {
+    if s.tube.watch_loading { return "" }
+    if s.tube.talk_state == .Failed { return "Comments would not load" }
+    if s.tube.watch.talk.is_empty() { return "Comments are turned off" }
+    if s.tube.talk.count.is_empty() { "Comments" } else { s.tube.talk.count.clone() }
+}
+
+priv fn draw_talk_head(mut v: ui.View<Msg>, s: State) {
+    v.row("talk", ui.Box { h: px(56.0), gap: 10.0, align: .Center }) { v =>
+        word(mut v, "t", s.talk_title(), type_of(20.0, BOLD, PALE))
+        v.spacer("g", px(8.0), px(1.0))
+        let orders = s.tube.talk.orders
+        for i in 0..orders.len() { draw_chip(mut v, "order$i", orders[i].name, orders[i].on, 32.0, to_player(.Order(i))) }
+        if s.tube.talk_state == .Loading { spinner(mut v, "w", 30.0, GREY) }
+    }
+}
+
+priv fn draw_writer(mut v: ui.View<Msg>, x: innertube.Remark) {
+    v.row("by", ui.Box { h: px(24.0), gap: 8.0 }) { v =>
+        if x.maker {
+            let st = type_of(13.0, MEDIUM, 0xffffff)
+            v.row("m", ui.Box { w: px(wide(mut v, x.by, st) + 14.0), h: px(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(CHIP_OVER)) }) }) { v => word(mut v, "n", x.by, st) }
+        } else {
+            word(mut v, "n", x.by, type_of(13.5, MEDIUM, PALE))
+        }
+        word(mut v, "d", x.when, type_of(12.5, REGULAR, GREY))
+    }
+}
+
+priv fn draw_remark_likes(mut v: ui.View<Msg>, look: Covers, x: innertube.Remark) {
+    v.row("likes", ui.Box { h: px(26.0), gap: 6.0, align: .Center }) { v =>
+        sign(mut v, look, "i", "thumb", 18.0, 16.0, GREY)
+        word(mut v, "n", x.likes, type_of(12.5, REGULAR, GREY))
+        if !x.loved { return }
+        v.spacer("g", px(6.0), px(1.0))
+        sign(mut v, look, "h", "heart", 16.0, 14.0, RED)
+        word(mut v, "l", "Loved by the channel", type_of(12.5, REGULAR, GREY))
+    }
+}
+
+priv fn draw_words_of(mut v: ui.View<Msg>, look: Covers, x: innertube.Remark, rows: Vec<str>) {
+    v.col("w", ui.Box { gap: 0.0 }) { v =>
+        if !x.pinned.is_empty() {
+            v.row("pin", ui.Box { h: px(PIN_H), gap: 6.0, align: .Center }) { v =>
+                sign(mut v, look, "i", "pin", 14.0, 12.0, GREY)
+                word(mut v, "t", x.pinned, type_of(12.5, REGULAR, GREY))
+            }
+        }
+        draw_writer(mut v, x)
+        timed_lines(mut v, "t", rows, REMARK_LINE, type_of(14.5, REGULAR, PALE))
+        draw_remark_likes(mut v, look, x)
+    }
+}
+
+priv fn draw_remark(mut v: ui.View<Msg>, look: Covers, s: State, i: u64, h: f32) {
+    let x = s.tube.talk.remarks[i]
+    v.row_at("remark", i, ui.Box { h: px(h), gap: 16.0 }) { v =>
+        portrait(mut v, look, "p", x.face, x.by, 40.0)
+        draw_words_of(mut v, look, x, s.remark_rows(i))
+    }
+}
+
+priv fn draw_reply(mut v: ui.View<Msg>, look: Covers, s: State, i: u64, j: u64, h: f32) {
+    let .Some(b) = s.branch(s.tube.talk.remarks[i].id) else { return }
+    let x = b.remarks[j]
+    v.row("reply$i-$j", ui.Box { h: px(h), gap: 12.0, pad: pad(56.0, 0.0, 0.0, 0.0) }) { v =>
+        portrait(mut v, look, "p", x.face, x.by, 24.0)
+        draw_words_of(mut v, look, x, s.reply_rows(x))
+    }
+}
+
+priv fn draw_blue_press(mut v: ui.View<Msg>, look: Covers, key: str, name: str, shape: str, move msg: Msg) {
+    v.row(key, ui.Box { h: px(BRANCH_H), align: .Center, pad: pad(46.0, 0.0, 0.0, 8.0) }) { v =>
+        let st = ui.Style { corners: .Capsule, hover_bg: .Some(ink(CHIP)), pressed_bg: .Some(ink(CHIP_OVER)), ..bare() }
+        press_box(mut v, "p", ui.Box { w: px(text_w(name, 14.5) + 54.0), h: px(34.0) }, name, st, msg) { v =>
+            v.spacer("s", px(10.0), px(1.0))
+            sign(mut v, look, "i", shape, 18.0, 12.0, BRIGHT)
+            v.spacer("g", px(8.0), px(1.0))
+            line(mut v, "t", name, .Fill, type_of(14.0, MEDIUM, BRIGHT))
+        }
+    }
+}
+
+priv fn draw_branch(mut v: ui.View<Msg>, look: Covers, s: State, i: u64) {
+    let open = s.is_open_branch(i)
+    draw_blue_press(mut v, look, "branch$i", reply_words(s.tube.talk.remarks[i]), if open { "up" } else { "down" }, to_player(.Replies(i)))
+}
+
+priv fn draw_branch_end(mut v: ui.View<Msg>, look: Covers, s: State, i: u64) {
+    let .Some(b) = s.branch(s.tube.talk.remarks[i].id) else { return }
+    match b.state {
+        .Loading => v.row("wait$i", ui.Box { h: px(BRANCH_H), pad: pad(56.0, 0.0, 0.0, 0.0) }) { v => spinner(mut v, "w", 30.0, GREY) }
+        .Failed => v.row("bad$i", ui.Box { h: px(BRANCH_H), align: .Center, pad: pad(56.0, 0.0, 0.0, 0.0) }) { v => word(mut v, "t", "Replies would not load", type_of(13.5, REGULAR, GREY)) }
+        _ => draw_blue_press(mut v, look, "more$i", "Show more replies", "down", to_player(.MoreReplies(i)))
+    }
+}
+
+fn draw_talk_part(mut v: ui.View<Msg>, look: Covers, s: State, part: Part, h: f32) {
+    match part {
+        .Remark(i) => draw_remark(mut v, look, s, i, h)
+        .Reply(i, j) => draw_reply(mut v, look, s, i, j, h)
+        .Branch(i) => draw_branch(mut v, look, s, i)
+        .BranchEnd(i) => draw_branch_end(mut v, look, s, i)
+        _ => draw_talk_head(mut v, s)
+    }
+}

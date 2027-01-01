@@ -1,0 +1,21 @@
+namespace gui
+
+priv fn player_keys() -> Vec<(ui.KeyIn, Msg)> {
+    let out: Vec<(ui.KeyIn, Msg)> = [(ch('c'), to_player(.Captions)), (.Home, to_player(.Jump(0.0))), (.End, to_player(.Jump(1.0)))]
+    for i in 0u64..10 { out.push((ch('0' + i.to_u8()), to_player(.Jump(i.to_f32() / 10.0)))) }
+    out
+}
+
+priv fn shifted_keys() -> Vec<(ui.KeyIn, Msg)> {
+    [(ch('>'), to_player(.Step(1))), (ch('.'), to_player(.Step(1))), (ch('<'), to_player(.Step(-1))), (ch(','), to_player(.Step(-1))), (ch('N'), .Core(.Next)), (ch('n'), .Core(.Next))]
+}
+
+fn bind_player_keys(mut v: ui.View<Msg>) {
+    for (key, msg) in player_keys() { v.key(key, ui.Mods {}, msg.clone()) }
+    for (key, msg) in shifted_keys() { v.key(key, ui.Mods { shift: true }, msg.clone()) }
+}
+
+fn draw_over_player(mut v: ui.View<Msg>, look: Covers, s: State) {
+    draw_menu(mut v, look, s)
+    draw_catcher(mut v)
+}

@@ -1,0 +1,89 @@
+namespace gui
+
+priv fn on_found(text: str) -> State {
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Ask(text.clone()))
+    tell_tube(mut s, .AskNow)
+    s
+}
+
+test "typing asks for suggestions, and a late answer to other words is dropped" {
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Ask(" harbor "))
+    assert s.hints.ask == "harbor" && !s.hints_shown()
+    s.hear_hints(HintNews { text: "harb", list: ["harbinger"] })
+    assert !s.hints_shown()
+    s.hear_hints(HintNews { text: "harbor", list: ["harbor", "harbor lights", "harbor seal"] })
+    assert s.hints_shown() && s.hints.list == ["harbor lights", "harbor seal"]
+}
+
+test "the arrows walk the suggestions and come back to the typed words" {
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Ask("harbor"))
+    s.hear_hints(HintNews { text: "harbor", list: ["harbor lights", "harbor seal"] })
+    tell_tube(mut s, .Hint(.Step(1)))
+    assert s.tube.ask == "harbor lights"
+    tell_tube(mut s, .Hint(.Step(1)))
+    tell_tube(mut s, .Hint(.Step(1)))
+    assert s.tube.ask == "harbor"
+    tell_tube(mut s, .Hint(.Step(-1)))
+    assert s.tube.ask == "harbor seal"
+    tell_tube(mut s, .AskNow)
+    assert !s.hints_shown() && s.tube.here.spot.id == "harbor seal"
+}
+
+test "escape closes the suggestions first and keeps the words" {
+    let s = State {}
+    tell_tube(mut s, .Ask("rain"))
+    s.hear_hints(HintNews { text: "rain", list: ["rain sounds"] })
+    assert s.hints_shown()
+    tell_tube(mut s, .Escape)
+    assert !s.hints_shown() && s.ask == "rain"
+}
+
+test "going back to a search puts its words into the box again" {
+    let s = on_found("harbor")
+    tell_tube(mut s, .Ask("rain"))
+    tell_tube(mut s, .AskNow)
+    tell_tube(mut s, .Back)
+    assert s.tube.ask == "harbor" && s.tube.here.spot.id == "harbor"
+}
+
+test "the filters read the way youtube writes them" {
+    assert Sift {}.params() == ""
+    assert Sift { on: [0] }.params() == "EgIQAQ%3D%3D"
+    assert Sift { on: [7] }.params() == "EgIIAg%3D%3D"
+    assert Sift { popular: true }.params() == "CAM%3D"
+    assert Sift { on: [0, 8], popular: true }.params() == "CAMSBAgDEAE%3D"
+    assert Sift { on: [17] }.params() == "EgPQAQE%3D"
+}
+
+test "one filter of a group at a time, features together, and no pairs youtube has no answer for" {
+    let f = Sift {}
+    f.press(0)
+    f.press(1)
+    assert f.on == [1] && !f.allows(4)
+    f.press(4)
+    assert f.on == [1]
+    f.press(12)
+    f.press(13)
+    assert f.on == [1, 12, 13] && !f.allows(2)
+    f.press(12)
+    assert f.on == [1, 13]
+}
+
+test "a filter asks again on the same page and going back leaves the search" {
+    let s = on_found("harbor")
+    let depth = s.tube.back.len()
+    let turn = s.tube.page_turn
+    tell_tube(mut s, .Tube(.Sift(.Open)))
+    assert s.tube.page_turn == turn && s.tube.here.sift.open
+    tell_tube(mut s, .Tube(.Sift(.Press(0))))
+    assert s.tube.page_turn > turn && s.tube.back.len() == depth && s.tube.here.sift.open
+    assert s.tube.here.spot.params == "EgIQAQ%3D%3D"
+    tell_tube(mut s, .Tube(.Sift(.Clear)))
+    assert s.tube.here.spot.params == "" && s.tube.here.sift.is_plain()
+}

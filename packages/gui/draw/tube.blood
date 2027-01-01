@@ -1,0 +1,271 @@
+namespace gui
+
+const PALE: u32 = 0xf6f0f0
+const GREY: u32 = 0xb5aaac
+const CHIP: u32 = 0x261c1f
+const CHIP_OVER: u32 = 0x3a2b2f
+const RED: u32 = BLOOD
+const TUBE_GLOW: f32 = 0.8
+
+fn press_box(mut v: ui.View<Msg>, key: str, box: ui.Box, label: str, st: ui.Style, move msg: Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.stack(key, box) { v =>
+        unseen(mut v, "b", label, st, msg)
+        v.row("in", ui.Box { h: .Fill, align: .Center }) { v =>
+            v.decorative()
+            body(mut v)
+        }
+    }
+}
+
+fn lines(mut v: ui.View<Msg>, key: str, rows: Vec<str>, h: f32, st: ui.Style) {
+    v.col(key, ui.Box { gap: 0.0 }) { v => for i in 0..rows.len() { v.text_box("$i", rows[i], .Fill, px(h), v.style(st)) } }
+}
+
+fn capsule(rest: u32, over: u32) -> ui.Style { ui.Style { corners: .Capsule, bg: .Some(ink(rest)), hover_bg: .Some(ink(over)), pressed_bg: .Some(ink(over)) } }
+
+fn draw_chip(mut v: ui.View<Msg>, key: str, label: str, on: bool, h: f32, move msg: Msg) {
+    let st = if on { capsule(BLOOD, 0xc90f29) } else { capsule(CHIP, CHIP_OVER) }
+    let w = text_w(label, 14.5) * 1.05 + 28.0
+    press_box(mut v, key, ui.Box { w: px(w), h: px(h) }, label, st, msg) { v =>
+        v.text_box("t", label, .Fill, px(21.0), v.style(ui.Style { color: .Some(ink(if on { 0xffffff } else { PALE })), font: ui.Font.aligned(14.5, MEDIUM, .Center) }))
+    }
+}
+
+priv fn State.featured_still(s: State) -> str {
+    if s.core.tube.on { return core.still_of(s.core.now_id()) }
+    if s.tube.here.spot.kind == .Watch { return core.still_of(s.tube.here.spot.id) }
+    for x in s.tube.here.items { if x.kind != .Channel { return x.still() } }
+    ""
+}
+
+fn State.tube_light(s: State, look: Covers) -> ui.Color {
+    let url = s.featured_still()
+    let _ = look.get(url, .Strip)
+    ink(look.tint(url) ?? DEFAULT_TINT)
+}
+
+priv fn State.entry(s: State, key: str, sign: str, label: str, spot: Spot) -> Entry {
+    let here = s.tube.here.spot
+    Entry { key: key.clone(), sign: sign.clone(), label: label.clone(), on: here.kind == spot.kind && (here.id == spot.id || here.kind == .Shorts) && (here.kind != .Topic || here.name == spot.name), msg: .Tube(.Visit(spot.clone())) }
+}
+
+priv fn State.guide_first(s: State) -> Vec<Entry> {
+    [
+        s.entry("home", "home", "Home", Spot { kind: .Home }),
+        s.entry("shorts", "shorts", "Shorts", Spot { kind: .Shorts }),
+        s.entry("follows", "follows", "Subscriptions", Spot { kind: .Follows }),
+        s.entry("past", "clock", "History", Spot { kind: .Past }),
+        s.entry("likes", "thumb", "Liked videos", Spot { kind: .Likes }),
+        s.entry("saved", "save", "Downloads", Spot { kind: .Saved }),
+    ]
+}
+
+priv fn State.guide_topics(s: State) -> Vec<Entry> { [s.entry(t.name, t.sign, t.name, t.spot()) for t in topics()] }
+
+priv fn State.list_entry(s: State, i: u64) -> Entry {
+    let x = s.tube.own.lists[i]
+    s.entry(x.id, "queue", x.title, Spot { kind: .List, id: x.id.clone(), name: x.title.clone() })
+}
+
+priv fn State.channel_entry(s: State, i: u64) -> Entry {
+    let x = s.fans()[i]
+    let e = s.entry(x.id, "person", x.title, channel_spot(x.id, x.title))
+    e.face = x.face.clone()
+    e
+}
+
+priv fn State.more_entry(s: State, crew: Crew) -> Entry {
+    Entry { key: "more", sign: if s.tube.unfolded.contains(crew) { "up" } else { "down" }, label: s.more_label(crew), msg: .Tube(.Unfold(crew)), size: 17.0 }
+}
+
+priv fn draw_invite(mut v: ui.View<Msg>, look: Covers) {
+    let e = Entry { key: "invite", sign: "queue", label: "Sign in to see your playlists" }
+    press_box(mut v, e.key, ui.Box { h: .Fill }, e.label, choice(false), .Account) { v =>
+        draw_entry_mark(mut v, look, e)
+        lines(mut v, "t", ["Sign in to see", "your playlists"], 20.0, type_of(14.0, REGULAR, GREY))
+    }
+}
+
+priv fn State.row_entry(s: State, row: GuideRow) -> Option<Entry> {
+    match row {
+        .First(i) => .Some(s.guide_first()[i].clone())
+        .List(i) => .Some(s.list_entry(i))
+        .Channel(i) => .Some(s.channel_entry(i))
+        .Topic(i) => .Some(s.guide_topics()[i].clone())
+        _ => .None
+    }
+}
+
+priv fn draw_guide_row(mut v: ui.View<Msg>, look: Covers, s: State, row: GuideRow) {
+    match row {
+        .Head(title) => draw_column_title(mut v, title, 21.0 - SIDE_EDGE, 1.0)
+        .More(crew) => draw_entry(mut v, look, s.more_entry(crew), 1.0)
+        .Invite => draw_invite(mut v, look)
+        other => if s.row_entry(other) is .Some(e) { draw_entry(mut v, look, e, 1.0) }
+    }
+}
+
+priv fn draw_guide_list(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let rows = s.guide_rows()
+    let page = guide_page(rows)
+    let sp = page.span(own_off(page, s.tube.guide_off, s.guide_h()), s.guide_h())
+    let at = ui.ListAt { first: sp.first, end: sp.end, anchor: sp.first, top: sp.top, sticky: .None, count: page.blocks() }
+    v.list("list", ui.Box { h: px(s.guide_h()) }, at) { v =>
+        for b in sp.first..sp.end {
+            if b < 2 || b - 2 >= rows.len() { v.spacer("gap$b", .Fill, px(if b < 2 { 0.0 } else { page.end })); continue }
+            v.row_ix(b, ui.Box { h: px(page.size(b)), gap: 0.0 }) { v => draw_guide_row(mut v, look, s, rows[b - 2]) }
+        }
+    }
+}
+
+priv fn draw_small_list(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.col("list", ui.Box { h: px(s.guide_h()), gap: NAV_GAP, style: v.style(ui.Style { clip_children: true }) }) { v =>
+        for e in s.guide_first() { draw_entry(mut v, look, e, 0.0) }
+    }
+}
+
+priv fn State.small_low(s: State) -> Option<(f32, Entry)> {
+    let list = s.guide_first()
+    for i in 0..list.len() { if list[i].on { return .Some((s.guide_top() + i.to_f32() * ENTRY_H, list[i].clone())) } }
+    .None
+}
+
+priv fn State.clear_row(s: State, y: f32) -> bool { y >= 0.0 && y + NAV_ROW + NAV_REACH <= s.guide_h() }
+
+priv fn State.lit_row(s: State, rows: Vec<GuideRow>, b: u64) -> Option<Entry> {
+    if b < 2 || b - 2 >= rows.len() { return .None }
+    let .Some(e) = s.row_entry(rows[b - 2]) else { return .None }
+    if e.on { .Some(e) } else { .None }
+}
+
+fn State.guide_low(s: State) -> Option<(f32, Entry)> {
+    if s.guide_small() { return s.small_low() }
+    let rows = s.guide_rows()
+    let page = guide_page(rows)
+    let sp = page.span(own_off(page, s.tube.guide_off, s.guide_h()), s.guide_h())
+    let y = sp.top
+    for b in sp.first..sp.end {
+        if s.clear_row(y) && s.lit_row(rows, b) is .Some(e) { return .Some((s.guide_top() + y, e)) }
+        y += page.size(b)
+    }
+    .None
+}
+
+fn draw_guide(mut v: ui.View<Msg>, look: Covers, s: State, w: f32) {
+    let small = s.guide_small()
+    v.col("guide", ui.Box { w: px(w), h: .Fill, gap: 0.0, pad: pad(SIDE_EDGE, s.guide_top(), SIDE_EDGE, 0.0), style: v.style(ui.Style { bg: .Some(ink(SIDE)), clip_children: true }) }) { v =>
+        if small { draw_small_list(mut v, look, s) } else { draw_guide_list(mut v, look, s) }
+        draw_tube_foot(mut v, look, s, small)
+        rolls(mut v) { dy => .SideScroll(dy) }
+    }
+}
+
+fn guide_id() -> ui.Id { ui.key("window").child("tube").child("low").child("guide") }
+
+priv fn find_guide_tip(mut v: ui.View<Msg>, s: State) -> Option<(str, f32)> {
+    let list = s.guide_first()
+    for i in 0..list.len() {
+        if v.hover_within(guide_id().child("list").child(list[i].key)) { return .Some((list[i].label.clone(), s.guide_top() + i.to_f32() * ENTRY_H + NAV_ROW * 0.5)) }
+    }
+    if v.hover_within(guide_id().child("foot").child("me")) { .Some((account_tip(s), s.h - s.foot_h() * 0.5)) } else { .None }
+}
+
+fn draw_guide_tip(mut v: ui.View<Msg>, s: State) {
+    if !s.guide_small() || s.flow.cross.moving() { return }
+    if find_guide_tip(mut v, s) is .Some((label, y)) { draw_tip_words(mut v, label, s.guide_w(), y) }
+}
+
+priv fn State.tube_stamp(s: State, look: Covers) -> u64 { stamp([s.stirs, look.rev, bits(s.w), bits(s.h), bits(s.scale), bits(s.tube.here.off), s.tube.page_turn, bits(s.tube_w()), if s.tube.here.spot.kind == .Channel && s.drips() { s.wet.ms } else { 0 }]) }
+
+priv fn draw_feed_kept(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let .Some(g) = v.begin_memo("feed", s.tube_stamp(look)) else { return }
+    draw_feed(mut v, look, s)
+    v.end_memo(move g)
+}
+
+priv fn draw_tube_page(mut v: ui.View<Msg>, look: Covers, s: State) {
+    match s.tube.here.spot.kind {
+        .Watch => draw_watch(mut v, look, s)
+        .Shorts => draw_reels(mut v, look, s)
+        _ => draw_feed_kept(mut v, look, s)
+    }
+}
+
+priv fn draw_tube_main(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.stack("page", ui.Box { w: px(s.tube_w()), h: .Fill, pad: pad(0.0, TUBE_TOP, 0.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { v =>
+        let lit = lit_plots(mut v, s)
+        draw_plates(mut v, lit)
+        draw_tube_page(mut v, look, s)
+        draw_lifts(mut v, look, s, lit)
+    }
+    v.on_input { move e => follow_pointer(s, e) }
+}
+
+fn draw_tube(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let part = s.side_at()
+    let st = v.style(ui.Style { opacity: s.tube_shown() })
+    v.stack("lit", ui.Box { h: .Fill, style: st }) { v =>
+        v.decorative()
+        v.row("in", ui.Box { h: .Fill, pad: pad(s.guide_w(), 0.0, 0.0, 0.0) }) { v => draw_light(mut v, s.tube_light(look), s.tube.here.off, TUBE_GLOW) }
+    }
+    v.col("tube", ui.Box { w: px(s.w - std.f32.round((1.0 - part) * SLIDE)), h: .Fill, gap: 0.0, align: .End, style: st }) { v =>
+        v.row("low", ui.Box { w: px(s.w), h: .Fill, gap: 0.0 }) { v =>
+            if s.laid_out() { v.rect("guide", ui.Box { w: px(s.guide_w()), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(SIDE)) }) }) } else { draw_guide(mut v, look, s, s.guide_w()) }
+            draw_tube_main(mut v, look, s)
+        }
+    }
+}
+
+fn draw_theatre(mut v: ui.View<Msg>, look: Covers, s: State) {
+    look.over_edge.set(false)
+    draw_player(mut v, look, s, s.w, s.h, 0.0)
+    draw_over_player(mut v, look, s)
+    draw_toast(mut v, s)
+    bind_keys(mut v, s)
+}
+
+priv fn tube_chords() -> Vec<(ui.KeyIn, Msg)> {
+    [(ch('l'), .FocusAsk), (ch('k'), .FocusAsk), (ch('q'), .Core(.Quit)), (ch('['), .Back), (ch(']'), .Ahead), (ch('1'), .Tube(.Visit(Spot {}))), (ch('3'), .Save(.Show)), (ch('f'), .FullScreen), (.Left, .Back), (.Right, .Ahead)]
+}
+
+priv fn State.tall_keys(s: State) -> (Msg, Msg) {
+    let far = s.tube_h() * 0.4
+    match s.tube.here.spot.kind {
+        .Watch => (.Core(.VolumeBy(5)), .Core(.VolumeBy(-5)))
+        .Shorts => (.Tube(.Reel(-1)), .Tube(.Reel(1)))
+        _ => (.Scroll(0.0 - far), .Scroll(far))
+    }
+}
+
+priv fn State.tube_keys(s: State) -> Vec<(ui.KeyIn, Msg)> {
+    let k = s.prefs.keys
+    let skip = s.prefs.skip_seconds.to_i64()
+    let (up, down) = s.tall_keys()
+    [
+        (.Space, if s.watching() { .Tube(.Player(.HoldDown)) } else { .Tube(.Press) }),
+        (ch('k'), .Tube(.Press)),
+        (.Left, .Core(.SeekBy(0 - skip))),
+        (.Right, .Core(.SeekBy(skip))),
+        (ch('j'), .Core(.SeekBy(-10))),
+        (ch('l'), .Core(.SeekBy(10))),
+        (.Up, up),
+        (.Down, down),
+        (ch('f'), .FullScreen),
+        (ch('t'), .Broad),
+        (key_of(k.search, '/'), .FocusAsk),
+        (key_of(k.next, 'n'), .Core(.Next)),
+        (key_of(k.previous, 'p'), .Core(.Prev)),
+        (key_of(k.mute, 'm'), .Core(.ToggleMute)),
+        (key_of(k.big_view, 'i'), if s.is_live_page() { .Tube(.Pip) } else { .Tube(.Show) }),
+        (key_of(k.sidebar, 'b'), .Fold),
+        (key_of(k.switch_side, 'y'), .Tube(.Switch)),
+    ]
+}
+
+fn bind_tube_keys(mut v: ui.View<Msg>, s: State) {
+    let mods = if on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    for (key, msg) in tube_chords() { v.key(key, mods, msg.clone()) }
+    if s.core.palette is .Some(_) { return }
+    for (key, msg) in s.tube_keys() { v.key(key, ui.Mods {}, msg.clone()) }
+    if s.watching() { bind_player_keys(mut v) }
+}

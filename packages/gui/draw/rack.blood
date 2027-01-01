@@ -1,0 +1,119 @@
+namespace gui
+
+priv fn draw_rack_head(mut v: ui.View<Msg>, look: Covers, key: str, shelf: core.Shelf, r: Reel, off: f32) {
+    v.row("title", ui.Box { h: px(RACK_HEAD), gap: 8.0, align: .End, pad: pad(0.0, 0.0, 0.0, 14.0) }) { v =>
+        word(mut v, "t", shelf.title, type_of(23.0, HALF, TEXT))
+        v.describe_heading()
+        v.col("n", ui.Box { pad: pad(0.0, 0.0, 0.0, 3.0) }) { v => line(mut v, "n", shelf.note, .Fill, type_of(14.5, REGULAR, FAINT)) }
+        if r.most() <= 0.0 { return }
+        turner(mut v, look, "back", "left", "Back", off > 0.01, .Turn { key: key.clone(), to: r.back_from(off) })
+        turner(mut v, look, "on", "right", "More", off < r.most() - 0.01, .Turn { key: key.clone(), to: r.on_from(off) })
+    }
+}
+
+fn turner(mut v: ui.View<Msg>, look: Covers, key: str, name: str, label: str, able: bool, move msg: Msg) {
+    let g = Glyph { box: 32.0, size: 17.0, rgb: if able { TEXT } else { 0x5a4f51 } }
+    icon(mut v, look, key, name, label, g, if able { msg } else { .Nothing })
+}
+
+fn draw_rack(mut v: ui.View<Msg>, look: Covers, s: State, i: u64) {
+    let shelf = s.shelf(i)
+    let key = if s.core.page == .Search { "$FOUND$i" } else { "$i" }
+    let r = s.reel(shelf.shape, shelf.items.len())
+    let off = s.slide_of(key, r)
+    draw_rack_head(mut v, look, key, shelf, r, off)
+    let first = std.f32.floor(off).to_u64()
+    let end = std.num.min(std.f32.ceil(off).to_u64() + r.across, r.cols())
+    let hidden = (off - first.to_f32()) * r.step()
+    let shown = (end - first).to_f32() * r.step() - r.gap - hidden
+    v.stack("window", ui.Box { w: px(s.inner_w()), h: px(r.deep.to_f32() * r.cell_h), style: v.style(ui.Style { clip_children: true }) }) { v =>
+        v.row("cells", ui.Box { w: px(shown), h: .Fill, gap: r.gap, justify: .End }) { v =>
+            for col in first..end { draw_column(mut v, look, s, i, r, col) }
+        }
+    }
+    v.on_input { move e =>
+        let .Wheel { dx, dy, .. } = e.kind else { return .Pass }
+        if dx.abs() > dy.abs() { .Send(.Slip { key: key.clone(), by: dx / r.step(), most: r.most() }) } else { .Send(.Scroll(dy)) }
+    }
+}
+
+priv fn draw_column(mut v: ui.View<Msg>, look: Covers, s: State, i: u64, r: Reel, col: u64) {
+    v.col_ix(col, ui.Box { w: px(r.cell_w), h: .Fill, gap: 0.0 }) { v =>
+        for row in 0..r.deep {
+            if r.item(col, row) is .Some(at) { draw_cell(mut v, look, s, i, r, (row, at)) }
+        }
+    }
+}
+
+priv fn draw_cell(mut v: ui.View<Msg>, look: Covers, s: State, i: u64, r: Reel, place: (u64, u64)) {
+    let (row, at) = place
+    let x = s.shelf_thing(i, at)
+    let spot = "rack/$i/${x.key}"
+    match r.shape {
+        .Cards => draw_card(mut v, look, s, row, x, r.cell_w, spot)
+        .Songs => draw_song_cell(mut v, look, s, row, x, r.cell_w, spot)
+        .Dial => v.col_at("tile", row, fill_v(r.cell_h)) { v => draw_tile(mut v, look, s, 0, x, r.cell_w, spot) }
+    }
+}
+
+priv fn draw_song_cell(mut v: ui.View<Msg>, look: Covers, s: State, j: u64, x: Thing, w: f32, spot: str) {
+    let over = v.hover_within(v.scope_id().index(j))
+    let st = ui.Style { radius: 8.0, clip_children: true, bg: .Some(white(if over { 0.08 } else { 0.0 })) }
+    v.stack_ix(j, ui.Box { w: px(w), h: px(ROW), style: v.style(st) }) { v =>
+        v.on_click(x.tap(spot))
+        pour_over(mut v, s, spot, w, ROW, 8.0, (w - 30.0, ROW * 0.5))
+        v.row("r", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: pad(6.0, 0.0, 12.0, 0.0) }) { v =>
+            cover(mut v, look, "c", x.cover, x.title, 48.0, 6.0)
+            v.col("w", ui.Box { gap: 0.0 }) { v =>
+                line(mut v, "t", x.title, .Fill, type_of(15.0, MEDIUM, if s.poured(spot) { TEXT } else { x.name_ink() }))
+                line(mut v, "b", x.note, .Fill, type_of(13.5, REGULAR, DIM))
+            }
+            draw_tile_end(mut v, look, s, x, spot, over)
+        }
+    }
+}
+
+priv fn draw_tile(mut v: ui.View<Msg>, look: Covers, s: State, j: u64, x: Thing, w: f32, spot: str) {
+    let over = v.hover_within(v.scope_id().index(j))
+    let st = ui.Style { radius: 8.0, clip_children: true, bg: .Some(white(if over { 0.15 } else { 0.08 })) }
+    v.stack_ix(j, ui.Box { w: px(w), h: px(64.0), style: v.style(st) }) { v =>
+        v.on_click(x.tap(spot))
+        v.row("a", ui.Box { h: .Fill }) { v => cover(mut v, look, "c", x.cover, x.title, 64.0, 0.0) }
+        pour_over(mut v, s, spot, w, 64.0, 8.0, (w - 30.0, 32.0))
+        v.row("r", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: pad(76.0, 0.0, 12.0, 0.0) }) { v =>
+            line(mut v, "t", x.title, .Fill, type_of(16.0, MEDIUM, if s.poured(spot) { TEXT } else { x.name_ink() }))
+            draw_tile_end(mut v, look, s, x, spot, over)
+        }
+    }
+}
+
+priv fn draw_tile_end(mut v: ui.View<Msg>, look: Covers, s: State, x: Thing, spot: str, over: bool) {
+    if over || s.awaited(spot) {
+        round_play(mut v, look, "p", 36.0, s.button(spot, x.lit), x.press(spot))
+    } else if x.lit && s.sounding() {
+        sign(mut v, look, "on", "wave", 24.0, 20.0, if s.poured(spot) { TEXT } else { BLOOD })
+    }
+}
+
+priv fn Thing.corner(x: Thing, size: f32) -> f32 { if x.round { size * 0.5 } else { 8.0 } }
+
+priv fn draw_art(mut v: ui.View<Msg>, look: Covers, s: State, x: Thing, size: f32, spot: str, over: bool) {
+    let live = (x.lit && s.sounding()) || s.poured(spot)
+    let round = x.corner(size)
+    cover(mut v, look, "c", x.cover, x.title, size, round)
+    if !over && !live { return }
+    pour_over(mut v, s, spot, size, size, round, (size - 32.0, size - 32.0))
+    v.rect("dim", ui.Box { h: .Fill, style: v.style(ui.Style { radius: round, bg: .Some(ink_a(0x000000, if over { 0.28 } else { 0.0 })) }) })
+    v.col("p", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(10.0) }) { v => round_play(mut v, look, "play", 44.0, s.button(spot, x.lit), x.press(spot)) }
+}
+
+priv fn draw_card(mut v: ui.View<Msg>, look: Covers, s: State, j: u64, x: Thing, size: f32, spot: str) {
+    let over = v.hover_within(v.scope_id().index(j))
+    v.col_ix(j, ui.Box { w: px(size), h: .Fill, gap: 0.0 }) { v =>
+        v.on_click(x.tap(spot))
+        v.stack("art", ui.Box { w: px(size), h: px(size) }) { v => draw_art(mut v, look, s, x, size, spot, over) }
+        v.spacer("s", .Fill, px(9.0))
+        v.text_box("t", x.title, .Fill, px(22.0), v.style(type_of(16.0, MEDIUM, x.name_ink())))
+        v.text_box("b", x.note, .Fill, px(20.0), v.style(type_of(14.0, REGULAR, DIM)))
+    }
+}

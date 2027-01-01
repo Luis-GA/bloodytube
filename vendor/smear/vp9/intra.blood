@@ -1,0 +1,145 @@
+/// Prediction inside the picture with vectors, for 8 bits (8.5.1).
+///
+/// The slanted modes are read from lines. The samples around a block form one line: those on the left from the bottom up, the one in the corner,
+/// and those above. Each row of a slanted mode is a piece of that line after smoothing, moved by some places against the row before.
+namespace vp9
+
+/// The samples around a block of `n` x `n`: `line[32 - 1 - i]` is number i on the left, `line[32]` the corner, `line[33 + i]` number i above, up to 2n.
+pub struct Line { line: [u8; 160], left: [u8; 64] }
+
+pub fn Line.new() -> Line { Line { line: [0; 160], left: [0; 64] } }
+
+/// Where the first sample above is.
+pub const ABOVE: u64 = 33
+
+/// (a + 2b + c + 2) >> 2: the mean of b and the mean of a and c rounded down.
+@inline(always)
+@overflow(wrap)
+priv fn smooth(a: simd<u8, 32>, b: simd<u8, 32>, c: simd<u8, 32>) -> simd<u8, 32> { mean_32(b, mean_32(a, c) - ((a ^ c) & all_8(1))) }
+
+/// Writes `n` samples.
+@inline(always)
+@overflow(wrap)
+priv fn put_row(mut d: [u8], to: u64, n: u64, s: [u8], at: u64) {
+    if n == 32 {
+        std.simd.u8x32.load(s, at).store(mut d, to)
+    } else if n == 16 {
+        std.simd.u8x16.load(s, at).store(mut d, to)
+    } else if n == 8 {
+        std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(s, at))
+    } else {
+        std.bytes.store_u32_le_slice(mut d, to, std.bytes.load_u32_le(s, at))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_square(mut d: [u8], to: u64, stride: u64, n: u64, v: u8) {
+    let t: [u8; 32] = [0; 32]
+    all_8(v).store(mut t, 0)
+    for i in 0..n { put_row(mut d, to + i * stride, n, t, 0) }
+}
+
+/// Paints a square of `n` samples at `to` from its rim. `has_above` and `has_left` matter for the mean only.
+@overflow(wrap)
+pub fn paint_square(mode: u64, r: Line, n: u64, has_above: bool, has_left: bool, mut d: [u8], to: u64, stride: u64) {
+    match mode {
+        0 => {
+            let sum: u64 = 0
+            if has_above { for i in 0..n { sum += r.line[ABOVE + i].to_u64() } }
+            if has_left { for i in 0..n { sum += r.left[i].to_u64() } }
+            let count = (bit(has_above) + bit(has_left)) * n
+            fill_square(mut d, to, stride, n, if count == 0 { 128 } else { ((sum + count / 2) >> (63 - std.u64.leading_zeros(count))).to_u8() })
+        }
+        1 => { for i in 0..n { put_row(mut d, to + i * stride, n, r.line, ABOVE) } }
+        2 => {
+            for i in 0..n {
+                let t: [u8; 32] = [0; 32]
+                all_8(r.left[i]).store(mut t, 0)
+                put_row(mut d, to + i * stride, n, t, 0)
+            }
+        }
+        9 => paint_slope(r, n, mut d, to, stride),
+        _ => paint_slanted(mode, r, n, mut d, to, stride),
+    }
+}
+
+/// TM_PRED: the row above, moved by the difference between the sample on the left and the one in the corner.
+@inline
+@overflow(wrap)
+priv fn paint_slope(r: Line, n: u64, mut d: [u8], to: u64, stride: u64) {
+    let (a, b) = (load_words(r.line, ABOVE), load_words(r.line, ABOVE + 16))
+    let corner = r.line[32].to_i16()
+    for i in 0..n {
+        let by = all(r.left[i].to_i16() - corner)
+        let t: [u8; 32] = [0; 32]
+        pack(clip_16(a + by)).store(mut t, 0)
+        if n == 32 { pack(clip_16(b + by)).store(mut t, 16) }
+        put_row(mut d, to + i * stride, n, t, 0)
+    }
+}
+
+@overflow(wrap)
+priv fn paint_slanted(mode: u64, r: Line, n: u64, mut d: [u8], to: u64, stride: u64) {
+    // Place k of `soft` is the smoothed place k of the line, place k of `half` the mean of places k and k + 1.
+    let soft: [u8; 160] = [0; 160]
+    let half: [u8; 160] = [0; 160]
+    if mode == D207_PRED {
+        // Down on the left: means and smoothed samples in turn. Below the last sample it goes on as it is.
+        let e: [u8; 128] = [0; 128]
+        for i in 0..n { e[i] = r.left[i] }
+        all_8(r.left[n - 1]).store(mut e, n)
+        all_8(r.left[n - 1]).store(mut e, n + 32)
+        let (a, b, c) = (std.simd.u8x32.load(e, 0), std.simd.u8x32.load(e, 1), std.simd.u8x32.load(e, 2))
+        mean_32(a, b).store(mut half, 0)
+        smooth(a, b, c).store(mut soft, 0)
+        let s: [u8; 128] = [r.left[n - 1]; 128]
+        for i in 0..n {
+            s[2 * i] = half[i]
+            s[2 * i + 1] = soft[i]
+        }
+        for i in 0..n { put_row(mut d, to + i * stride, n, s, 2 * i) }
+        return
+    }
+    // The smoothed line behind the last place above is not used, so what lies there does not matter.
+    let k: u64 = 32 - n
+    while k < ABOVE + 2 * n {
+        let (a, b, c) = (std.simd.u8x32.load(r.line, k - bit(k > 0)), std.simd.u8x32.load(r.line, k), std.simd.u8x32.load(r.line, k + 1))
+        smooth(a, b, c).store(mut soft, k)
+        mean_32(b, c).store(mut half, k)
+        k += 32
+    }
+    if n == 32 {
+        // Place 0 has none before it, and nothing uses its smoothed value; place 1 and those after it were loaded one place too late.
+        let (a, b, c) = (std.simd.u8x32.load(r.line, 0), std.simd.u8x32.load(r.line, 1), std.simd.u8x32.load(r.line, 2))
+        smooth(a, b, c).store(mut soft, 1)
+    }
+    if mode == D45_PRED {
+        all_8(r.line[ABOVE + 2 * n - 1]).store(mut soft, ABOVE + 2 * n - 1)
+        all_8(r.line[ABOVE + 2 * n - 1]).store(mut soft, ABOVE + 2 * n + 31)
+        for i in 0..n { put_row(mut d, to + i * stride, n, soft, ABOVE + 1 + i) }
+    } else if mode == D63_PRED {
+        for i in 0..n { if i & 1 == 0 { put_row(mut d, to + i * stride, n, half, ABOVE + i / 2) } else { put_row(mut d, to + i * stride, n, soft, ABOVE + 1 + i / 2) } }
+    } else if mode == D135_PRED {
+        for i in 0..n { put_row(mut d, to + i * stride, n, soft, 32 - i) }
+    } else if mode == D117_PRED {
+        // Every other row moves by one place. What enters on the left are smoothed samples, two places apart.
+        let (e, o): ([u8; 64], [u8; 64]) = ([0; 64], [0; 64])
+        std.simd.u8x32.load(half, 32).store(mut e, 16)
+        std.simd.u8x32.load(soft, 32).store(mut o, 16)
+        for m in 1..n / 2 + 1 {
+            e[16 - m] = soft[33 - 2 * m]
+            o[16 - m] = soft[32 - 2 * m]
+        }
+        for i in 0..n { if i & 1 == 0 { put_row(mut d, to + i * stride, n, e, 16 - i / 2) } else { put_row(mut d, to + i * stride, n, o, 16 - i / 2) } }
+    } else {
+        // D153_PRED: each row moves by two places, a mean and a smoothed sample.
+        let s: [u8; 160] = [0; 160]
+        std.simd.u8x32.load(soft, 33).store(mut s, 64)
+        for i in 0..n {
+            s[62 - 2 * i] = half[31 - i]
+            s[63 - 2 * i] = soft[32 - i]
+        }
+        for i in 0..n { put_row(mut d, to + i * stride, n, s, 62 - 2 * i) }
+    }
+}

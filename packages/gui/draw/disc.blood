@@ -1,0 +1,147 @@
+namespace gui
+
+priv const DUSTS: [u32; 4] = [0x5e0e1c, 0xbe142e, 0xff4d5e, 0xf2d6c0]
+priv const HINTS: [f32; 4] = [0.22, 0.26, 0.20, 0.12]
+priv const SIZES: [f32; 3] = [1.6, 2.3, 3.3]
+priv const SPECKS: [u32; 3] = [0x801022, 0xd0152f, 0xff6a72]
+priv const SPECK_INKS: [f32; 3] = [0.35, 0.6, 0.9]
+priv const GROOVES: u64 = 44
+priv const SHINE: u64 = 72
+const DISC_ROOM: f32 = 1.42
+
+priv fn drop_dot(mut dots: Vec<ui.engine.TriInst>, x: f32, y: f32, wide: f32, color: ui.Color) {
+    let h = wide * 0.5
+    dots.push(ui.engine.tri_inst(x - h, y, x, y - h, x + h, y, color, color, color, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+    dots.push(ui.engine.tri_inst(x + h, y, x, y + h, x - h, y, color, color, color, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+}
+
+priv fn draw_sand(mut v: ui.View<Msg>, s: State, tint: ui.Color, mid: f32, r: f32) {
+    let sand = s.record.sand
+    if sand.grains.is_empty() { return }
+    let inks = [mix(ink(DUSTS[i]), tint, HINTS[i]) for i in 0..SAND_LIGHTS]
+    let size = std.f32.clamp(r / 190.0, 0.8, 1.3)
+    let edge = s.stage_main_w() * 0.5
+    let dots: Vec<ui.engine.TriInst> = Vec.with_capacity(sand.shown * 2)
+    for i in 0..sand.shown {
+        let g = sand.grains[i]
+        if g.x * r < edge { drop_dot(mut dots, mid + g.x * r, mid + g.y * r, SIZES[g.kind] * size, inks[g.light]) }
+    }
+    v.tris(dots.view_of())
+}
+
+priv fn butt_line(width: f32, color: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink: color } }
+
+priv fn draw_vinyl(mut v: ui.View<Msg>, s: State, r: f32) {
+    v.canvas("vinyl", ui.Size { w: r * 2.0, h: r * 2.0 }) { mut c, _ =>
+        let mid = at(r, r)
+        for i in 0..GROOVES + 1 {
+            let far = r * (LABEL + 0.035 + (0.93 - LABEL) * i.to_f32() / GROOVES.to_f32())
+            c.arc(mid, far, 0.0, TAU, butt_line(std.f32.max(r * 0.0035, 0.8), white(if i % 3 == 0 { 0.085 } else { 0.04 })))
+        }
+        for gap in [0.74f32, 0.845, 0.92] { c.arc(mid, r * gap, 0.0, TAU, butt_line(r * 0.012, ink_a(0x000000, 0.55))) }
+        c.arc(mid, r * 0.988, 0.0, TAU, butt_line(r * 0.010, white(0.16)))
+        for i in 0u64..5 {
+            let from = (s.record.angle + i.to_f32() * 77.0) * TAU / 360.0
+            c.arc(mid, r * (0.70 + i.to_f32() * 0.055), from, from + (26.0 + i.to_f32() * 5.0) * TAU / 360.0, butt_line(r * 0.012, white(0.07)))
+        }
+    }
+}
+
+priv fn glint_at(turn: f32) -> f32 {
+    let spots: [(f32, f32, f32); 2] = [(0.625, 0.085, 0.20), (0.12, 0.07, 0.10)]
+    for (mid, wide, most) in spots { if (turn - mid).abs() < wide { return most * (1.0 - (turn - mid).abs() / wide) } }
+    0.0
+}
+
+priv fn draw_shine(mut v: ui.View<Msg>, r: f32) {
+    let out: Vec<ui.engine.TriInst> = []
+    let (near, far) = (r * (LABEL + 0.01), r * 0.975)
+    for i in 0..SHINE {
+        let (t, u) = (i.to_f32() / SHINE.to_f32(), (i + 1).to_f32() / SHINE.to_f32())
+        let (a, b) = (white(glint_at(t)), white(glint_at(u)))
+        if glint_at(t) + glint_at(u) <= 0.0 { continue }
+        let ((cx, cy), (dx, dy)) = ((std.f32.cos(t * TAU), std.f32.sin(t * TAU)), (std.f32.cos(u * TAU), std.f32.sin(u * TAU)))
+        let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+        out.push(ui.engine.tri_inst(r + cx * near, r + cy * near, r + cx * far, r + cy * far, r + dx * far, r + dy * far, a, a, b, 1.0, ui.engine.NO_CLIP, sharp))
+        out.push(ui.engine.tri_inst(r + cx * near, r + cy * near, r + dx * far, r + dy * far, r + dx * near, r + dy * near, a, b, b, 1.0, ui.engine.NO_CLIP, sharp))
+    }
+    v.tris(out.view_of())
+}
+
+priv fn draw_label(mut v: ui.View<Msg>, look: Covers, s: State, t: core.Track, r: f32) {
+    let d = std.f32.round(r * LABEL * 2.0)
+    v.col("label", ui.Box { w: px(r * 2.0), h: px(r * 2.0), align: .Center, justify: .Center }) { v =>
+        if !s.has_face() { return cover(mut v, look, "c", t.cover_url, t.album, d, d * 0.5) }
+        v.stack("f", ui.Box { w: px(d), h: px(d), style: v.style(ui.Style { corners: .Circle, clip_children: true, bg: .Some(ink(0x1d1617)) }) }) { v => v.image("i", ui.Size { w: d, h: d }, ui.ImageId.external(DISC_SLOT)) }
+    }
+}
+
+priv fn draw_coin(mut v: ui.View<Msg>, key: str, box: f32, wide: f32, st: ui.Style) {
+    v.col(key, ui.Box { w: px(box), h: px(box), align: .Center, justify: .Center }) { v => v.rect("r", ui.Box { w: px(wide), h: px(wide), style: v.style(ui.Style { corners: .Circle, ..st }) }) }
+}
+
+priv fn draw_record(mut v: ui.View<Msg>, look: Covers, s: State, t: core.Track, r: f32) {
+    let body = ui.Style { corners: .Circle, gradient: .Some(ui.Gradient { from: ink(0x1b1819), to: ink(0x0b0a0a), vertical: true }), border_w: 1.0, border: .Some(white(0.12)), shadow_blur: 44.0, shadow_dy: 14.0, shadow_alpha: 0.7 }
+    v.stack("record", ui.Box { w: px(r * 2.0), h: px(r * 2.0), style: v.style(body) }) { v =>
+        draw_vinyl(mut v, s, r)
+        draw_label(mut v, look, s, t, r)
+        draw_shine(mut v, r)
+        draw_coin(mut v, "hole", r * 2.0, r * 0.104, ui.Style { bg: .Some(ink_a(0x000000, 0.45)) })
+        draw_coin(mut v, "pin", r * 2.0, r * 0.068, ui.Style { bg: .Some(ink(0xbdb4b4)) })
+        draw_coin(mut v, "eye", r * 2.0, r * 0.040, ui.Style { bg: .Some(ink(0x0a0809)) })
+    }
+}
+
+@derive(Copy)
+priv struct Arm { x: f32, y: f32, cos: f32, sin: f32, r: f32 }
+
+priv fn Arm.at(a: Arm, along: f32) -> ui.canvas.Pt { at(a.x + a.cos * along * a.r, a.y + a.sin * along * a.r) }
+
+priv fn draw_arm_shape(mut c: ui.canvas.Ctx, a: Arm, flat: Option<ui.Color>) {
+    let neck = ARM_LONG - 0.17
+    c.line(a.at(-0.24), a.at(-0.12), round_line(a.r * 0.105, flat ?? ink(0x4a4143)))
+    c.line(a.at(0.0), a.at(neck), round_line(a.r * 0.034, flat ?? ink(0xa79c9e)))
+    if flat is .None { c.line(a.at(0.0), a.at(neck), round_line(a.r * 0.010, ink(0xf6f0f0))) }
+    c.line(a.at(neck), a.at(ARM_LONG), round_line(a.r * 0.082, flat ?? ink(0x2a2224)))
+    if flat is .None { c.line(a.at(ARM_LONG - 0.03), a.at(ARM_LONG), round_line(a.r * 0.040, ink(BLOOD))) }
+}
+
+priv fn draw_bolt(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: ui.Color) { c.line(at(x, y), at(x + 0.01, y), round_line(r * 2.0, color)) }
+
+priv fn draw_arm(mut v: ui.View<Msg>, s: State, r: f32) {
+    let room = r * DISC_ROOM
+    let (px_, py_) = arm_pivot()
+    let turn = s.record.arm_turn()
+    let arm = Arm { x: room + px_ * r, y: room + py_ * r, cos: std.f32.cos(turn), sin: std.f32.sin(turn), r }
+    let lift = r * (0.022 + 0.05 * (1.0 - s.record.arm))
+    v.canvas("arm", ui.Size { w: room * 2.0, h: room * 2.0 }) { mut c, _ =>
+        draw_arm_shape(mut c, Arm { x: arm.x + lift * 0.6, y: arm.y + lift, ..arm }, .Some(ink_a(0x000000, 0.40)))
+        draw_bolt(mut c, arm.x, arm.y, r * 0.140, white(0.14))
+        draw_bolt(mut c, arm.x, arm.y, r * 0.130, ink(0x151112))
+        draw_arm_shape(mut c, arm, .None)
+        draw_bolt(mut c, arm.x, arm.y, r * 0.068, ink(0xb7adaf))
+        draw_bolt(mut c, arm.x, arm.y, r * 0.024, ink(0x231c1e))
+    }
+}
+
+fn draw_disc(mut v: ui.View<Msg>, look: Covers, s: State, t: core.Track, box: f32) {
+    let r = std.f32.round(box * 0.42)
+    let tint = ink(look.tint(s.now_cover()) ?? DEFAULT_TINT)
+    let big = r * (1.0 + s.record.sand.thump * 0.022)
+    let (near, far) = (box * 0.5 - big, box * 0.5 - r * DISC_ROOM)
+    v.stack("disc", ui.Box { w: px(box), h: px(box) }) { v =>
+        if s.shows_sand() { draw_sand(mut v, s, tint, box * 0.5, r) }
+        put(mut v, "r", near, near, big * 2.0, big * 2.0) { v => draw_record(mut v, look, s, t, big) }
+        put(mut v, "a", far, far, r * DISC_ROOM * 2.0, r * DISC_ROOM * 2.0) { v => draw_arm(mut v, s, r) }
+    }
+}
+
+fn draw_spray(mut v: ui.View<Msg>, s: State, tall: f32) {
+    if !s.shows_spray() { return }
+    let dots: Vec<ui.engine.TriInst> = []
+    for p in s.record.spray.specks(s.w, tall) { drop_dot(mut dots, p.x, p.y, if p.big { 3.6 } else { 2.3 }, ink_a(SPECKS[p.tone], SPECK_INKS[p.tone])) }
+    v.stack("spray", ui.Box { w: px(s.w), h: px(tall) }) { v =>
+        v.decorative()
+        v.tris(dots.view_of())
+    }
+}

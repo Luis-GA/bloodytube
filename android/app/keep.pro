@@ -1,0 +1,1 @@
+-keepclasseswithmembernames class app.bloodytube.engine.Native { native <methods>; }

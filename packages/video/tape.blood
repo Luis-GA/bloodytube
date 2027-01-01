@@ -1,0 +1,95 @@
+namespace video
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, Vp9 }
+
+@derive(Copy)
+pub struct Unreadable {}
+
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub start_us: i64 = 0
+}
+
+pub struct Tape {
+    pub codec: Codec = .H264
+    pub pieces: Vec<Piece> = []
+    pub dur_us: i64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    timescale: u64 = 1
+    shift: i64 = 0
+    settings: Vec<u8> = []
+    config: Vec<u8> = []
+    unit_width: u64 = 4
+    step: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    pub at: u64 = 0
+    pub len: u64 = 0
+    pub us: i64 = 0
+}
+
+pub struct Strip {
+    pub data: std.bytes.Bytes
+    pub times: Vec<i64>
+}
+
+const SECOND: u64 = 1_000_000
+const TICKS_MOST: u64 = 1 << 40
+const LONG_MOST: u64 = 1 << 43
+priv const PIECE_MOST: u64 = 256 * 1024 * 1024
+priv const SIDE_MOST: u64 = 8192
+
+pub fn Tape.read(d: [u8], total: u64) -> Option<Tape> fails { Unreadable } {
+    if d.len() < 8 { return .None }
+    let read = if std.bytes.load_u32_be(d, 0) == 0x1A45DFA3 { read_webm(d, total)? } else { read_mp4(d)? }
+    if move read is .Some(t) {
+        if !t.is_sane(total) { fail Unreadable {} }
+        return .Some(move t)
+    }
+    .None
+}
+
+priv fn Piece.is_sane(p: Piece, after: u64, total: u64) -> bool { p.from >= after && p.to > p.from && p.to <= total && p.to - p.from <= PIECE_MOST }
+
+fn Tape.is_sane(t: Tape, total: u64) -> bool {
+    if t.pieces.is_empty() || std.num.min(t.width, t.height) == 0 || std.num.max(t.width, t.height) > SIDE_MOST { return false }
+    let after: u64 = 0
+    for p in t.pieces {
+        if !p.is_sane(after, total) { return false }
+        after = p.to
+    }
+    true
+}
+
+pub fn Tape.piece_at(t: Tape, us: i64) -> u64 {
+    let at: u64 = 0
+    for i in 0..t.pieces.len() { if t.pieces[i].start_us <= us { at = i } }
+    at
+}
+
+pub fn Tape.list(t: Tape, d: [u8]) -> Vec<Sample> fails { Unreadable } {
+    if t.codec == .Vp9 { t.list_webm(d)? } else { t.list_mp4(d)? }
+}
+
+pub fn Tape.unpack(t: Tape, d: [u8]) -> Strip fails { Unreadable } {
+    let samples = t.list(d)?
+    let data = if t.codec == .Vp9 { t.pack_ivf(d, samples) } else { t.pack_units(d, samples)? }
+    Strip { data, times: times_of(samples) }
+}
+
+fn Tape.to_us(t: Tape, ticks: i64) -> i64 {
+    let scale = t.timescale.to_i64()
+    ticks / scale * SECOND.to_i64() + ticks % scale * SECOND.to_i64() / scale
+}
+
+pub fn times_of(samples: Vec<Sample>) -> Vec<i64> {
+    let out = [s.us for s in samples]
+    out.sort()
+    out
+}

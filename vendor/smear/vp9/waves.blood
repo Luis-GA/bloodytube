@@ -1,0 +1,783 @@
+/// The one-dimensional inverse transforms of clause 8.7.1 for sixteen rows or columns at once. Made by tools/waves.py, which carries
+/// out the procedures of the specification with names in place of numbers and leaves out what is zero.
+namespace vp9
+
+/// The inverse cosine transform of 4 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_4(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = turned(v[0], v[2], 11585, 11585)
+    let (a3, a4) = turned(v[1], v[3], 6270, 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let out = v
+    out[0] = a5
+    out[1] = a7
+    out[2] = a8
+    out[3] = a6
+    out
+}
+
+/// The inverse cosine transform of 8 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_8(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = turned(v[0], v[4], 11585, 11585)
+    let (a3, a4) = turned(v[2], v[6], 6270, 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let (a9, a10) = turned(v[1], v[7], 3196, 16069)
+    let (a11, a12) = turned(v[5], v[3], 13623, 9102)
+    let (a13, a14) = (a9 + a11, a9 - a11)
+    let (a15, a16) = (a10 + a12, a10 - a12)
+    let (a17, a18) = turned(a16, a14, 11585, 11585)
+    let (a19, a20) = (a5 + a15, a5 - a15)
+    let (a21, a22) = (a7 + a18, a7 - a18)
+    let (a23, a24) = (a8 + a17, a8 - a17)
+    let (a25, a26) = (a6 + a13, a6 - a13)
+    let out = v
+    out[0] = a19
+    out[1] = a21
+    out[2] = a23
+    out[3] = a25
+    out[4] = a26
+    out[5] = a24
+    out[6] = a22
+    out[7] = a20
+    out
+}
+
+/// The inverse cosine transform of 8 numbers, of which only the first 4 are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn dct_8_of_4(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = scaled(v[0], 11585)
+    let a2 = scaled(v[0], 11585)
+    let a3 = scaled(v[2], 6270)
+    let a4 = scaled(v[2], 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let a9 = scaled(v[1], 3196)
+    let a10 = scaled(v[1], 16069)
+    let a11 = scaled(v[3], -9102)
+    let a12 = scaled(v[3], 13623)
+    let (a13, a14) = (a9 + a11, a9 - a11)
+    let (a15, a16) = (a10 + a12, a10 - a12)
+    let (a17, a18) = turned(a16, a14, 11585, 11585)
+    let (a19, a20) = (a5 + a15, a5 - a15)
+    let (a21, a22) = (a7 + a18, a7 - a18)
+    let (a23, a24) = (a8 + a17, a8 - a17)
+    let (a25, a26) = (a6 + a13, a6 - a13)
+    let out = v
+    out[0] = a19
+    out[1] = a21
+    out[2] = a23
+    out[3] = a25
+    out[4] = a26
+    out[5] = a24
+    out[6] = a22
+    out[7] = a20
+    out
+}
+
+/// The inverse cosine transform of 16 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_16(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = turned(v[0], v[8], 11585, 11585)
+    let (a3, a4) = turned(v[4], v[12], 6270, 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let (a9, a10) = turned(v[2], v[14], 3196, 16069)
+    let (a11, a12) = turned(v[10], v[6], 13623, 9102)
+    let (a13, a14) = (a9 + a11, a9 - a11)
+    let (a15, a16) = (a10 + a12, a10 - a12)
+    let (a17, a18) = turned(a16, a14, 11585, 11585)
+    let (a19, a20) = (a5 + a15, a5 - a15)
+    let (a21, a22) = (a7 + a18, a7 - a18)
+    let (a23, a24) = (a8 + a17, a8 - a17)
+    let (a25, a26) = (a6 + a13, a6 - a13)
+    let (a27, a28) = turned(v[1], v[15], 1606, 16305)
+    let (a29, a30) = turned(v[9], v[7], 12665, 10394)
+    let (a31, a32) = turned(v[5], v[11], 7723, 14449)
+    let (a33, a34) = turned(v[13], v[3], 15679, 4756)
+    let (a35, a36) = (a27 + a29, a27 - a29)
+    let (a37, a38) = (a33 + a31, a33 - a31)
+    let (a39, a40) = (a34 + a32, a34 - a32)
+    let (a41, a42) = (a28 + a30, a28 - a30)
+    let (a43, a44) = turned(a42, a36, 6270, 15137)
+    let (a45, a46) = turned(a38, a40, -15137, -6270)
+    let (a47, a48) = (a35 + a37, a35 - a37)
+    let (a49, a50) = (a41 + a39, a41 - a39)
+    let (a51, a52) = (a43 + a46, a43 - a46)
+    let (a53, a54) = (a44 + a45, a44 - a45)
+    let (a55, a56) = turned(a54, a52, 11585, 11585)
+    let (a57, a58) = turned(a50, a48, 11585, 11585)
+    let (a59, a60) = (a19 + a49, a19 - a49)
+    let (a61, a62) = (a21 + a53, a21 - a53)
+    let (a63, a64) = (a23 + a56, a23 - a56)
+    let (a65, a66) = (a25 + a58, a25 - a58)
+    let (a67, a68) = (a26 + a57, a26 - a57)
+    let (a69, a70) = (a24 + a55, a24 - a55)
+    let (a71, a72) = (a22 + a51, a22 - a51)
+    let (a73, a74) = (a20 + a47, a20 - a47)
+    let out = v
+    out[0] = a59
+    out[1] = a61
+    out[2] = a63
+    out[3] = a65
+    out[4] = a67
+    out[5] = a69
+    out[6] = a71
+    out[7] = a73
+    out[8] = a74
+    out[9] = a72
+    out[10] = a70
+    out[11] = a68
+    out[12] = a66
+    out[13] = a64
+    out[14] = a62
+    out[15] = a60
+    out
+}
+
+/// The inverse cosine transform of 16 numbers, of which only the first 8 are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn dct_16_of_8(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = scaled(v[0], 11585)
+    let a2 = scaled(v[0], 11585)
+    let a3 = scaled(v[4], 6270)
+    let a4 = scaled(v[4], 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let a9 = scaled(v[2], 3196)
+    let a10 = scaled(v[2], 16069)
+    let a11 = scaled(v[6], -9102)
+    let a12 = scaled(v[6], 13623)
+    let (a13, a14) = (a9 + a11, a9 - a11)
+    let (a15, a16) = (a10 + a12, a10 - a12)
+    let (a17, a18) = turned(a16, a14, 11585, 11585)
+    let (a19, a20) = (a5 + a15, a5 - a15)
+    let (a21, a22) = (a7 + a18, a7 - a18)
+    let (a23, a24) = (a8 + a17, a8 - a17)
+    let (a25, a26) = (a6 + a13, a6 - a13)
+    let a27 = scaled(v[1], 1606)
+    let a28 = scaled(v[1], 16305)
+    let a29 = scaled(v[7], -10394)
+    let a30 = scaled(v[7], 12665)
+    let a31 = scaled(v[5], 7723)
+    let a32 = scaled(v[5], 14449)
+    let a33 = scaled(v[3], -4756)
+    let a34 = scaled(v[3], 15679)
+    let (a35, a36) = (a27 + a29, a27 - a29)
+    let (a37, a38) = (a33 + a31, a33 - a31)
+    let (a39, a40) = (a34 + a32, a34 - a32)
+    let (a41, a42) = (a28 + a30, a28 - a30)
+    let (a43, a44) = turned(a42, a36, 6270, 15137)
+    let (a45, a46) = turned(a38, a40, -15137, -6270)
+    let (a47, a48) = (a35 + a37, a35 - a37)
+    let (a49, a50) = (a41 + a39, a41 - a39)
+    let (a51, a52) = (a43 + a46, a43 - a46)
+    let (a53, a54) = (a44 + a45, a44 - a45)
+    let (a55, a56) = turned(a54, a52, 11585, 11585)
+    let (a57, a58) = turned(a50, a48, 11585, 11585)
+    let (a59, a60) = (a19 + a49, a19 - a49)
+    let (a61, a62) = (a21 + a53, a21 - a53)
+    let (a63, a64) = (a23 + a56, a23 - a56)
+    let (a65, a66) = (a25 + a58, a25 - a58)
+    let (a67, a68) = (a26 + a57, a26 - a57)
+    let (a69, a70) = (a24 + a55, a24 - a55)
+    let (a71, a72) = (a22 + a51, a22 - a51)
+    let (a73, a74) = (a20 + a47, a20 - a47)
+    let out = v
+    out[0] = a59
+    out[1] = a61
+    out[2] = a63
+    out[3] = a65
+    out[4] = a67
+    out[5] = a69
+    out[6] = a71
+    out[7] = a73
+    out[8] = a74
+    out[9] = a72
+    out[10] = a70
+    out[11] = a68
+    out[12] = a66
+    out[13] = a64
+    out[14] = a62
+    out[15] = a60
+    out
+}
+
+/// The inverse cosine transform of 16 numbers, of which only the first 4 are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn dct_16_of_4(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = scaled(v[0], 11585)
+    let a2 = scaled(v[0], 11585)
+    let a3 = scaled(v[2], 3196)
+    let a4 = scaled(v[2], 16069)
+    let (a5, a6) = turned(a4, a3, 11585, 11585)
+    let (a7, a8) = (a2 + a4, a2 - a4)
+    let (a9, a10) = (a1 + a6, a1 - a6)
+    let (a11, a12) = (a1 + a5, a1 - a5)
+    let (a13, a14) = (a2 + a3, a2 - a3)
+    let a15 = scaled(v[1], 1606)
+    let a16 = scaled(v[1], 16305)
+    let a17 = scaled(v[3], -4756)
+    let a18 = scaled(v[3], 15679)
+    let (a19, a20) = turned(a16, a15, 6270, 15137)
+    let (a21, a22) = turned(a17, a18, -15137, -6270)
+    let (a23, a24) = (a15 + a17, a15 - a17)
+    let (a25, a26) = (a16 + a18, a16 - a18)
+    let (a27, a28) = (a19 + a22, a19 - a22)
+    let (a29, a30) = (a20 + a21, a20 - a21)
+    let (a31, a32) = turned(a30, a28, 11585, 11585)
+    let (a33, a34) = turned(a26, a24, 11585, 11585)
+    let (a35, a36) = (a7 + a25, a7 - a25)
+    let (a37, a38) = (a9 + a29, a9 - a29)
+    let (a39, a40) = (a11 + a32, a11 - a32)
+    let (a41, a42) = (a13 + a34, a13 - a34)
+    let (a43, a44) = (a14 + a33, a14 - a33)
+    let (a45, a46) = (a12 + a31, a12 - a31)
+    let (a47, a48) = (a10 + a27, a10 - a27)
+    let (a49, a50) = (a8 + a23, a8 - a23)
+    let out = v
+    out[0] = a35
+    out[1] = a37
+    out[2] = a39
+    out[3] = a41
+    out[4] = a43
+    out[5] = a45
+    out[6] = a47
+    out[7] = a49
+    out[8] = a50
+    out[9] = a48
+    out[10] = a46
+    out[11] = a44
+    out[12] = a42
+    out[13] = a40
+    out[14] = a38
+    out[15] = a36
+    out
+}
+
+/// The inverse cosine transform of 32 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_32(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = turned(v[0], v[16], 11585, 11585)
+    let (a3, a4) = turned(v[8], v[24], 6270, 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let (a9, a10) = turned(v[4], v[28], 3196, 16069)
+    let (a11, a12) = turned(v[20], v[12], 13623, 9102)
+    let (a13, a14) = (a9 + a11, a9 - a11)
+    let (a15, a16) = (a10 + a12, a10 - a12)
+    let (a17, a18) = turned(a16, a14, 11585, 11585)
+    let (a19, a20) = (a5 + a15, a5 - a15)
+    let (a21, a22) = (a7 + a18, a7 - a18)
+    let (a23, a24) = (a8 + a17, a8 - a17)
+    let (a25, a26) = (a6 + a13, a6 - a13)
+    let (a27, a28) = turned(v[2], v[30], 1606, 16305)
+    let (a29, a30) = turned(v[18], v[14], 12665, 10394)
+    let (a31, a32) = turned(v[10], v[22], 7723, 14449)
+    let (a33, a34) = turned(v[26], v[6], 15679, 4756)
+    let (a35, a36) = (a27 + a29, a27 - a29)
+    let (a37, a38) = (a33 + a31, a33 - a31)
+    let (a39, a40) = (a34 + a32, a34 - a32)
+    let (a41, a42) = (a28 + a30, a28 - a30)
+    let (a43, a44) = turned(a42, a36, 6270, 15137)
+    let (a45, a46) = turned(a38, a40, -15137, -6270)
+    let (a47, a48) = (a35 + a37, a35 - a37)
+    let (a49, a50) = (a41 + a39, a41 - a39)
+    let (a51, a52) = (a43 + a46, a43 - a46)
+    let (a53, a54) = (a44 + a45, a44 - a45)
+    let (a55, a56) = turned(a54, a52, 11585, 11585)
+    let (a57, a58) = turned(a50, a48, 11585, 11585)
+    let (a59, a60) = (a19 + a49, a19 - a49)
+    let (a61, a62) = (a21 + a53, a21 - a53)
+    let (a63, a64) = (a23 + a56, a23 - a56)
+    let (a65, a66) = (a25 + a58, a25 - a58)
+    let (a67, a68) = (a26 + a57, a26 - a57)
+    let (a69, a70) = (a24 + a55, a24 - a55)
+    let (a71, a72) = (a22 + a51, a22 - a51)
+    let (a73, a74) = (a20 + a47, a20 - a47)
+    let (a75, a76) = turned(v[1], v[31], 804, 16364)
+    let (a77, a78) = turned(v[17], v[15], 12140, 11003)
+    let (a79, a80) = turned(v[9], v[23], 7005, 14811)
+    let (a81, a82) = turned(v[25], v[7], 15426, 5520)
+    let (a83, a84) = turned(v[5], v[27], 3981, 15893)
+    let (a85, a86) = turned(v[21], v[11], 14053, 8423)
+    let (a87, a88) = turned(v[13], v[19], 9760, 13160)
+    let (a89, a90) = turned(v[29], v[3], 16207, 2404)
+    let (a91, a92) = (a75 + a77, a75 - a77)
+    let (a93, a94) = (a81 + a79, a81 - a79)
+    let (a95, a96) = (a83 + a85, a83 - a85)
+    let (a97, a98) = (a89 + a87, a89 - a87)
+    let (a99, a100) = (a90 + a88, a90 - a88)
+    let (a101, a102) = (a84 + a86, a84 - a86)
+    let (a103, a104) = (a82 + a80, a82 - a80)
+    let (a105, a106) = (a76 + a78, a76 - a78)
+    let (a107, a108) = turned(a106, a92, 3196, 16069)
+    let (a109, a110) = turned(a98, a100, -9102, -13623)
+    let (a111, a112) = turned(a102, a96, 13623, 9102)
+    let (a113, a114) = turned(a94, a104, -16069, -3196)
+    let (a115, a116) = (a91 + a93, a91 - a93)
+    let (a117, a118) = (a97 + a95, a97 - a95)
+    let (a119, a120) = (a99 + a101, a99 - a101)
+    let (a121, a122) = (a105 + a103, a105 - a103)
+    let (a123, a124) = (a107 + a114, a107 - a114)
+    let (a125, a126) = (a110 + a111, a110 - a111)
+    let (a127, a128) = (a109 + a112, a109 - a112)
+    let (a129, a130) = (a108 + a113, a108 - a113)
+    let (a131, a132) = turned(a130, a124, 6270, 15137)
+    let (a133, a134) = turned(a126, a128, -15137, -6270)
+    let (a135, a136) = turned(a122, a116, 6270, 15137)
+    let (a137, a138) = turned(a118, a120, -15137, -6270)
+    let (a139, a140) = (a115 + a117, a115 - a117)
+    let (a141, a142) = (a121 + a119, a121 - a119)
+    let (a143, a144) = (a123 + a125, a123 - a125)
+    let (a145, a146) = (a129 + a127, a129 - a127)
+    let (a147, a148) = (a131 + a134, a131 - a134)
+    let (a149, a150) = (a132 + a133, a132 - a133)
+    let (a151, a152) = (a135 + a138, a135 - a138)
+    let (a153, a154) = (a136 + a137, a136 - a137)
+    let (a155, a156) = turned(a154, a152, 11585, 11585)
+    let (a157, a158) = turned(a150, a148, 11585, 11585)
+    let (a159, a160) = turned(a146, a144, 11585, 11585)
+    let (a161, a162) = turned(a142, a140, 11585, 11585)
+    let (a163, a164) = (a59 + a141, a59 - a141)
+    let (a165, a166) = (a61 + a145, a61 - a145)
+    let (a167, a168) = (a63 + a149, a63 - a149)
+    let (a169, a170) = (a65 + a153, a65 - a153)
+    let (a171, a172) = (a67 + a156, a67 - a156)
+    let (a173, a174) = (a69 + a158, a69 - a158)
+    let (a175, a176) = (a71 + a160, a71 - a160)
+    let (a177, a178) = (a73 + a162, a73 - a162)
+    let (a179, a180) = (a74 + a161, a74 - a161)
+    let (a181, a182) = (a72 + a159, a72 - a159)
+    let (a183, a184) = (a70 + a157, a70 - a157)
+    let (a185, a186) = (a68 + a155, a68 - a155)
+    let (a187, a188) = (a66 + a151, a66 - a151)
+    let (a189, a190) = (a64 + a147, a64 - a147)
+    let (a191, a192) = (a62 + a143, a62 - a143)
+    let (a193, a194) = (a60 + a139, a60 - a139)
+    let out = v
+    out[0] = a163
+    out[1] = a165
+    out[2] = a167
+    out[3] = a169
+    out[4] = a171
+    out[5] = a173
+    out[6] = a175
+    out[7] = a177
+    out[8] = a179
+    out[9] = a181
+    out[10] = a183
+    out[11] = a185
+    out[12] = a187
+    out[13] = a189
+    out[14] = a191
+    out[15] = a193
+    out[16] = a194
+    out[17] = a192
+    out[18] = a190
+    out[19] = a188
+    out[20] = a186
+    out[21] = a184
+    out[22] = a182
+    out[23] = a180
+    out[24] = a178
+    out[25] = a176
+    out[26] = a174
+    out[27] = a172
+    out[28] = a170
+    out[29] = a168
+    out[30] = a166
+    out[31] = a164
+    out
+}
+
+/// The inverse cosine transform of 32 numbers, of which only the first 16 are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn dct_32_of_16(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = scaled(v[0], 11585)
+    let a2 = scaled(v[0], 11585)
+    let a3 = scaled(v[8], 6270)
+    let a4 = scaled(v[8], 15137)
+    let (a5, a6) = (a2 + a4, a2 - a4)
+    let (a7, a8) = (a1 + a3, a1 - a3)
+    let a9 = scaled(v[4], 3196)
+    let a10 = scaled(v[4], 16069)
+    let a11 = scaled(v[12], -9102)
+    let a12 = scaled(v[12], 13623)
+    let (a13, a14) = (a9 + a11, a9 - a11)
+    let (a15, a16) = (a10 + a12, a10 - a12)
+    let (a17, a18) = turned(a16, a14, 11585, 11585)
+    let (a19, a20) = (a5 + a15, a5 - a15)
+    let (a21, a22) = (a7 + a18, a7 - a18)
+    let (a23, a24) = (a8 + a17, a8 - a17)
+    let (a25, a26) = (a6 + a13, a6 - a13)
+    let a27 = scaled(v[2], 1606)
+    let a28 = scaled(v[2], 16305)
+    let a29 = scaled(v[14], -10394)
+    let a30 = scaled(v[14], 12665)
+    let a31 = scaled(v[10], 7723)
+    let a32 = scaled(v[10], 14449)
+    let a33 = scaled(v[6], -4756)
+    let a34 = scaled(v[6], 15679)
+    let (a35, a36) = (a27 + a29, a27 - a29)
+    let (a37, a38) = (a33 + a31, a33 - a31)
+    let (a39, a40) = (a34 + a32, a34 - a32)
+    let (a41, a42) = (a28 + a30, a28 - a30)
+    let (a43, a44) = turned(a42, a36, 6270, 15137)
+    let (a45, a46) = turned(a38, a40, -15137, -6270)
+    let (a47, a48) = (a35 + a37, a35 - a37)
+    let (a49, a50) = (a41 + a39, a41 - a39)
+    let (a51, a52) = (a43 + a46, a43 - a46)
+    let (a53, a54) = (a44 + a45, a44 - a45)
+    let (a55, a56) = turned(a54, a52, 11585, 11585)
+    let (a57, a58) = turned(a50, a48, 11585, 11585)
+    let (a59, a60) = (a19 + a49, a19 - a49)
+    let (a61, a62) = (a21 + a53, a21 - a53)
+    let (a63, a64) = (a23 + a56, a23 - a56)
+    let (a65, a66) = (a25 + a58, a25 - a58)
+    let (a67, a68) = (a26 + a57, a26 - a57)
+    let (a69, a70) = (a24 + a55, a24 - a55)
+    let (a71, a72) = (a22 + a51, a22 - a51)
+    let (a73, a74) = (a20 + a47, a20 - a47)
+    let a75 = scaled(v[1], 804)
+    let a76 = scaled(v[1], 16364)
+    let a77 = scaled(v[15], -11003)
+    let a78 = scaled(v[15], 12140)
+    let a79 = scaled(v[9], 7005)
+    let a80 = scaled(v[9], 14811)
+    let a81 = scaled(v[7], -5520)
+    let a82 = scaled(v[7], 15426)
+    let a83 = scaled(v[5], 3981)
+    let a84 = scaled(v[5], 15893)
+    let a85 = scaled(v[11], -8423)
+    let a86 = scaled(v[11], 14053)
+    let a87 = scaled(v[13], 9760)
+    let a88 = scaled(v[13], 13160)
+    let a89 = scaled(v[3], -2404)
+    let a90 = scaled(v[3], 16207)
+    let (a91, a92) = (a75 + a77, a75 - a77)
+    let (a93, a94) = (a81 + a79, a81 - a79)
+    let (a95, a96) = (a83 + a85, a83 - a85)
+    let (a97, a98) = (a89 + a87, a89 - a87)
+    let (a99, a100) = (a90 + a88, a90 - a88)
+    let (a101, a102) = (a84 + a86, a84 - a86)
+    let (a103, a104) = (a82 + a80, a82 - a80)
+    let (a105, a106) = (a76 + a78, a76 - a78)
+    let (a107, a108) = turned(a106, a92, 3196, 16069)
+    let (a109, a110) = turned(a98, a100, -9102, -13623)
+    let (a111, a112) = turned(a102, a96, 13623, 9102)
+    let (a113, a114) = turned(a94, a104, -16069, -3196)
+    let (a115, a116) = (a91 + a93, a91 - a93)
+    let (a117, a118) = (a97 + a95, a97 - a95)
+    let (a119, a120) = (a99 + a101, a99 - a101)
+    let (a121, a122) = (a105 + a103, a105 - a103)
+    let (a123, a124) = (a107 + a114, a107 - a114)
+    let (a125, a126) = (a110 + a111, a110 - a111)
+    let (a127, a128) = (a109 + a112, a109 - a112)
+    let (a129, a130) = (a108 + a113, a108 - a113)
+    let (a131, a132) = turned(a130, a124, 6270, 15137)
+    let (a133, a134) = turned(a126, a128, -15137, -6270)
+    let (a135, a136) = turned(a122, a116, 6270, 15137)
+    let (a137, a138) = turned(a118, a120, -15137, -6270)
+    let (a139, a140) = (a115 + a117, a115 - a117)
+    let (a141, a142) = (a121 + a119, a121 - a119)
+    let (a143, a144) = (a123 + a125, a123 - a125)
+    let (a145, a146) = (a129 + a127, a129 - a127)
+    let (a147, a148) = (a131 + a134, a131 - a134)
+    let (a149, a150) = (a132 + a133, a132 - a133)
+    let (a151, a152) = (a135 + a138, a135 - a138)
+    let (a153, a154) = (a136 + a137, a136 - a137)
+    let (a155, a156) = turned(a154, a152, 11585, 11585)
+    let (a157, a158) = turned(a150, a148, 11585, 11585)
+    let (a159, a160) = turned(a146, a144, 11585, 11585)
+    let (a161, a162) = turned(a142, a140, 11585, 11585)
+    let (a163, a164) = (a59 + a141, a59 - a141)
+    let (a165, a166) = (a61 + a145, a61 - a145)
+    let (a167, a168) = (a63 + a149, a63 - a149)
+    let (a169, a170) = (a65 + a153, a65 - a153)
+    let (a171, a172) = (a67 + a156, a67 - a156)
+    let (a173, a174) = (a69 + a158, a69 - a158)
+    let (a175, a176) = (a71 + a160, a71 - a160)
+    let (a177, a178) = (a73 + a162, a73 - a162)
+    let (a179, a180) = (a74 + a161, a74 - a161)
+    let (a181, a182) = (a72 + a159, a72 - a159)
+    let (a183, a184) = (a70 + a157, a70 - a157)
+    let (a185, a186) = (a68 + a155, a68 - a155)
+    let (a187, a188) = (a66 + a151, a66 - a151)
+    let (a189, a190) = (a64 + a147, a64 - a147)
+    let (a191, a192) = (a62 + a143, a62 - a143)
+    let (a193, a194) = (a60 + a139, a60 - a139)
+    let out = v
+    out[0] = a163
+    out[1] = a165
+    out[2] = a167
+    out[3] = a169
+    out[4] = a171
+    out[5] = a173
+    out[6] = a175
+    out[7] = a177
+    out[8] = a179
+    out[9] = a181
+    out[10] = a183
+    out[11] = a185
+    out[12] = a187
+    out[13] = a189
+    out[14] = a191
+    out[15] = a193
+    out[16] = a194
+    out[17] = a192
+    out[18] = a190
+    out[19] = a188
+    out[20] = a186
+    out[21] = a184
+    out[22] = a182
+    out[23] = a180
+    out[24] = a178
+    out[25] = a176
+    out[26] = a174
+    out[27] = a172
+    out[28] = a170
+    out[29] = a168
+    out[30] = a166
+    out[31] = a164
+    out
+}
+
+/// The inverse cosine transform of 32 numbers, of which only the first 8 are not zero.
+@inline(always)
+@overflow(wrap)
+priv fn dct_32_of_8(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = scaled(v[0], 11585)
+    let a2 = scaled(v[0], 11585)
+    let a3 = scaled(v[4], 3196)
+    let a4 = scaled(v[4], 16069)
+    let (a5, a6) = turned(a4, a3, 11585, 11585)
+    let (a7, a8) = (a2 + a4, a2 - a4)
+    let (a9, a10) = (a1 + a6, a1 - a6)
+    let (a11, a12) = (a1 + a5, a1 - a5)
+    let (a13, a14) = (a2 + a3, a2 - a3)
+    let a15 = scaled(v[2], 1606)
+    let a16 = scaled(v[2], 16305)
+    let a17 = scaled(v[6], -4756)
+    let a18 = scaled(v[6], 15679)
+    let (a19, a20) = turned(a16, a15, 6270, 15137)
+    let (a21, a22) = turned(a17, a18, -15137, -6270)
+    let (a23, a24) = (a15 + a17, a15 - a17)
+    let (a25, a26) = (a16 + a18, a16 - a18)
+    let (a27, a28) = (a19 + a22, a19 - a22)
+    let (a29, a30) = (a20 + a21, a20 - a21)
+    let (a31, a32) = turned(a30, a28, 11585, 11585)
+    let (a33, a34) = turned(a26, a24, 11585, 11585)
+    let (a35, a36) = (a7 + a25, a7 - a25)
+    let (a37, a38) = (a9 + a29, a9 - a29)
+    let (a39, a40) = (a11 + a32, a11 - a32)
+    let (a41, a42) = (a13 + a34, a13 - a34)
+    let (a43, a44) = (a14 + a33, a14 - a33)
+    let (a45, a46) = (a12 + a31, a12 - a31)
+    let (a47, a48) = (a10 + a27, a10 - a27)
+    let (a49, a50) = (a8 + a23, a8 - a23)
+    let a51 = scaled(v[1], 804)
+    let a52 = scaled(v[1], 16364)
+    let a53 = scaled(v[7], -5520)
+    let a54 = scaled(v[7], 15426)
+    let a55 = scaled(v[5], 3981)
+    let a56 = scaled(v[5], 15893)
+    let a57 = scaled(v[3], -2404)
+    let a58 = scaled(v[3], 16207)
+    let (a59, a60) = turned(a52, a51, 3196, 16069)
+    let (a61, a62) = turned(a57, a58, -9102, -13623)
+    let (a63, a64) = turned(a56, a55, 13623, 9102)
+    let (a65, a66) = turned(a53, a54, -16069, -3196)
+    let (a67, a68) = (a51 + a53, a51 - a53)
+    let (a69, a70) = (a57 + a55, a57 - a55)
+    let (a71, a72) = (a58 + a56, a58 - a56)
+    let (a73, a74) = (a52 + a54, a52 - a54)
+    let (a75, a76) = (a59 + a66, a59 - a66)
+    let (a77, a78) = (a62 + a63, a62 - a63)
+    let (a79, a80) = (a61 + a64, a61 - a64)
+    let (a81, a82) = (a60 + a65, a60 - a65)
+    let (a83, a84) = turned(a82, a76, 6270, 15137)
+    let (a85, a86) = turned(a78, a80, -15137, -6270)
+    let (a87, a88) = turned(a74, a68, 6270, 15137)
+    let (a89, a90) = turned(a70, a72, -15137, -6270)
+    let (a91, a92) = (a67 + a69, a67 - a69)
+    let (a93, a94) = (a73 + a71, a73 - a71)
+    let (a95, a96) = (a75 + a77, a75 - a77)
+    let (a97, a98) = (a81 + a79, a81 - a79)
+    let (a99, a100) = (a83 + a86, a83 - a86)
+    let (a101, a102) = (a84 + a85, a84 - a85)
+    let (a103, a104) = (a87 + a90, a87 - a90)
+    let (a105, a106) = (a88 + a89, a88 - a89)
+    let (a107, a108) = turned(a106, a104, 11585, 11585)
+    let (a109, a110) = turned(a102, a100, 11585, 11585)
+    let (a111, a112) = turned(a98, a96, 11585, 11585)
+    let (a113, a114) = turned(a94, a92, 11585, 11585)
+    let (a115, a116) = (a35 + a93, a35 - a93)
+    let (a117, a118) = (a37 + a97, a37 - a97)
+    let (a119, a120) = (a39 + a101, a39 - a101)
+    let (a121, a122) = (a41 + a105, a41 - a105)
+    let (a123, a124) = (a43 + a108, a43 - a108)
+    let (a125, a126) = (a45 + a110, a45 - a110)
+    let (a127, a128) = (a47 + a112, a47 - a112)
+    let (a129, a130) = (a49 + a114, a49 - a114)
+    let (a131, a132) = (a50 + a113, a50 - a113)
+    let (a133, a134) = (a48 + a111, a48 - a111)
+    let (a135, a136) = (a46 + a109, a46 - a109)
+    let (a137, a138) = (a44 + a107, a44 - a107)
+    let (a139, a140) = (a42 + a103, a42 - a103)
+    let (a141, a142) = (a40 + a99, a40 - a99)
+    let (a143, a144) = (a38 + a95, a38 - a95)
+    let (a145, a146) = (a36 + a91, a36 - a91)
+    let out = v
+    out[0] = a115
+    out[1] = a117
+    out[2] = a119
+    out[3] = a121
+    out[4] = a123
+    out[5] = a125
+    out[6] = a127
+    out[7] = a129
+    out[8] = a131
+    out[9] = a133
+    out[10] = a135
+    out[11] = a137
+    out[12] = a139
+    out[13] = a141
+    out[14] = a143
+    out[15] = a145
+    out[16] = a146
+    out[17] = a144
+    out[18] = a142
+    out[19] = a140
+    out[20] = a138
+    out[21] = a136
+    out[22] = a134
+    out[23] = a132
+    out[24] = a130
+    out[25] = a128
+    out[26] = a126
+    out[27] = a124
+    out[28] = a122
+    out[29] = a120
+    out[30] = a118
+    out[31] = a116
+    out
+}
+
+/// The inverse sine transform of 8 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn adst_8(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (h1, h2) = turned_high(v[7], v[0], 1606, 16305)
+    let (h3, h4) = turned_high(v[5], v[2], 7723, 14449)
+    let (h5, h6) = turned_high(v[3], v[4], 12665, 10394)
+    let (h7, h8) = turned_high(v[1], v[6], 15679, 4756)
+    let (a9, a10) = crossed_high(h2, h6)
+    let (a11, a12) = crossed_high(h1, h5)
+    let (a13, a14) = crossed_high(h4, h8)
+    let (a15, a16) = crossed_high(h3, h7)
+    let (h17, h18) = turned_high(a10, a12, 6270, 15137)
+    let (h19, h20) = turned_high(a16, a14, 15137, 6270)
+    let (a21, a22) = crossed_high(h18, h19)
+    let (a23, a24) = crossed_high(h17, h20)
+    let (a25, a26) = (a9 + a13, a9 - a13)
+    let (a27, a28) = (a11 + a15, a11 - a15)
+    let (a29, a30) = turned(a26, a28, 11585, 11585)
+    let (a31, a32) = turned(a22, a24, 11585, 11585)
+    let a33 = minus(a21)
+    let a34 = minus(a30)
+    let a35 = minus(a31)
+    let a36 = minus(a27)
+    let out = v
+    out[0] = a25
+    out[1] = a33
+    out[2] = a32
+    out[3] = a34
+    out[4] = a29
+    out[5] = a35
+    out[6] = a23
+    out[7] = a36
+    out
+}
+
+/// The inverse sine transform of 16 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn adst_16(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (h1, h2) = turned_high(v[15], v[0], 804, 16364)
+    let (h3, h4) = turned_high(v[13], v[2], 3981, 15893)
+    let (h5, h6) = turned_high(v[11], v[4], 7005, 14811)
+    let (h7, h8) = turned_high(v[9], v[6], 9760, 13160)
+    let (h9, h10) = turned_high(v[7], v[8], 12140, 11003)
+    let (h11, h12) = turned_high(v[5], v[10], 14053, 8423)
+    let (h13, h14) = turned_high(v[3], v[12], 15426, 5520)
+    let (h15, h16) = turned_high(v[1], v[14], 16207, 2404)
+    let (a17, a18) = crossed_high(h2, h10)
+    let (a19, a20) = crossed_high(h1, h9)
+    let (a21, a22) = crossed_high(h4, h12)
+    let (a23, a24) = crossed_high(h3, h11)
+    let (a25, a26) = crossed_high(h6, h14)
+    let (a27, a28) = crossed_high(h5, h13)
+    let (a29, a30) = crossed_high(h8, h16)
+    let (a31, a32) = crossed_high(h7, h15)
+    let (h33, h34) = turned_high(a18, a20, 3196, 16069)
+    let (h35, h36) = turned_high(a22, a24, 13623, 9102)
+    let (h37, h38) = turned_high(a26, a28, 16069, -3196)
+    let (h39, h40) = turned_high(a30, a32, 9102, -13623)
+    let (a41, a42) = crossed_high(h34, h38)
+    let (a43, a44) = crossed_high(h33, h37)
+    let (a45, a46) = crossed_high(h36, h40)
+    let (a47, a48) = crossed_high(h35, h39)
+    let (a49, a50) = (a17 + a25, a17 - a25)
+    let (a51, a52) = (a19 + a27, a19 - a27)
+    let (a53, a54) = (a21 + a29, a21 - a29)
+    let (a55, a56) = (a23 + a31, a23 - a31)
+    let (h57, h58) = turned_high(a50, a52, 6270, 15137)
+    let (h59, h60) = turned_high(a56, a54, 15137, 6270)
+    let (h61, h62) = turned_high(a42, a44, 6270, 15137)
+    let (h63, h64) = turned_high(a48, a46, 15137, 6270)
+    let (a65, a66) = crossed_high(h58, h59)
+    let (a67, a68) = crossed_high(h62, h63)
+    let (a69, a70) = crossed_high(h57, h60)
+    let (a71, a72) = crossed_high(h61, h64)
+    let (a73, a74) = (a49 + a53, a49 - a53)
+    let (a75, a76) = (a41 + a45, a41 - a45)
+    let (a77, a78) = (a51 + a55, a51 - a55)
+    let (a79, a80) = (a43 + a47, a43 - a47)
+    let (a81, a82) = turned(a74, a78, -11585, 11585)
+    let (a83, a84) = turned(a66, a70, 11585, -11585)
+    let (a85, a86) = turned(a76, a80, 11585, -11585)
+    let (a87, a88) = turned(a68, a72, -11585, 11585)
+    let a89 = minus(a75)
+    let a90 = minus(a65)
+    let a91 = minus(a71)
+    let a92 = minus(a77)
+    let out = v
+    out[0] = a73
+    out[1] = a89
+    out[2] = a67
+    out[3] = a90
+    out[4] = a83
+    out[5] = a87
+    out[6] = a85
+    out[7] = a81
+    out[8] = a82
+    out[9] = a86
+    out[10] = a88
+    out[11] = a84
+    out[12] = a69
+    out[13] = a91
+    out[14] = a79
+    out[15] = a92
+    out
+}

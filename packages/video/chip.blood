@@ -1,0 +1,88 @@
+namespace video
+
+@repr(transparent)
+@derive(Copy)
+pub struct ChipHandle { priv raw: u64 }
+
+pub shareable extern service Chip {
+    fn ready() -> i32 = "bym_chip_ready"
+    fn open(codec: u32, w: u32, h: u32, out_w: u32, out_h: u32, config: [u8]) -> Option<ChipHandle> = "bym_chip_open"
+    fn feed(c: ChipHandle, data: [u8], us: i64, wanted: i32) -> i32 = "bym_chip_feed"
+    fn take(c: ChipHandle, @ptr mut us: [i64]) -> u64 = "bym_chip_take"
+    fn close(c: ChipHandle) = "bym_chip_close"
+    fn drop_picture(picture: u64) = "bym_chip_drop"
+    fn read_picture(picture: u64, mut into: [u8]) -> i32 = "bym_chip_read"
+}
+
+priv const MISSES_MOST: u64 = 3
+priv const VP9_CONFIG: [u8; 12] = [1, 0, 0, 0, 0, 0x32, 0x82, 1, 1, 1, 0, 0]
+
+@derive(Copy, Eq)
+struct Cut { codec: Codec = .H264, width: u64 = 0, height: u64 = 0, out_w: u64 = 0, out_h: u64 = 0 }
+
+@derive(Copy)
+struct Slide { picture: u64, us: i64 }
+
+struct Rig {
+    chip: Option<ChipHandle> = .None
+    cut: Cut = Cut {}
+    config: Vec<u8> = []
+    misses: u64 = 0
+}
+
+fn fit_height(w: u64, h: u64, room: u64) -> (u64, u64) {
+    if room == 0 || room >= h || h == 0 { return (w, h) }
+    let high = std.num.max(room / 2 * 2, 2)
+    (std.num.max(w * high / h / 2 * 2, 2), high)
+}
+
+fn Rig.rest(mut g: Rig) needs { Chip } {
+    if g.chip is .Some(chip) { Chip.close(chip) }
+    g.chip = .None
+}
+
+fn Rig.is_tired(g: Rig) -> bool { g.misses >= MISSES_MOST }
+
+fn Rig.miss(mut g: Rig) needs { Chip } {
+    g.misses += 1
+    g.rest()
+}
+
+priv fn cut_of(t: Tape, room: u64) -> Cut {
+    let (out_w, out_h) = fit_height(t.width, t.height, room)
+    Cut { codec: t.codec, width: t.width, height: t.height, out_w, out_h }
+}
+
+priv fn config_of(t: Tape) -> Vec<u8> { if t.codec == .Vp9 { VP9_CONFIG.to_vec() } else { t.config.clone() } }
+
+fn Rig.seat(mut g: Rig, t: Tape, room: u64) -> Option<ChipHandle> needs { Chip } {
+    let cut = cut_of(t, room)
+    let config = config_of(t)
+    if g.chip is .Some(chip) && g.cut == cut && g.config == config { return .Some(chip) }
+    g.rest()
+    g.chip = Chip.open(if cut.codec == .Vp9 { 1 } else { 0 }, cut.width.to_u32(), cut.height.to_u32(), cut.out_w.to_u32(), cut.out_h.to_u32(), config.view_of())
+    g.cut = cut
+    g.config = move config
+    if g.chip is .None { g.misses = MISSES_MOST }
+    g.chip
+}
+
+fn floors_of(samples: Vec<Sample>) -> Vec<i64> {
+    let out: Vec<i64> = [std.i64.MAX for _ in 0..samples.len()]
+    let least = std.i64.MAX
+    for k in 0..samples.len() {
+        let i = samples.len() - 1 - k
+        out[i] = least
+        least = std.num.min(least, samples[i].us)
+    }
+    out
+}
+
+fn take_ready(mut held: Vec<Slide>, floor: i64) -> Vec<Slide> {
+    held.sort_by_key({ s => s.us })
+    let n: u64 = 0
+    while n < held.len() && held[n].us < floor { n += 1 }
+    let ready = held.slice(0, n)
+    held = held.slice(n, held.len())
+    ready
+}

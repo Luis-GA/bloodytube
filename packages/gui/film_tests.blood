@@ -1,0 +1,264 @@
+namespace gui
+
+test "settings: missing parts keep their usual value, wild ones are tamed and broken text is refused" {
+    assert read_prefs("{}") == .Some(Prefs {})
+    let .Some(p) = read_prefs("{\"tallest_video\":720,\"window_width\":3,\"skip_seconds\":10,\"keys\":{\"video\":\"x\"}}") else { assert false; return }
+    assert p.tallest_video == 720 && p.window_width == 560 && p.skip_seconds == 10
+    assert p.keys.video == "x" && p.keys.next == "n"
+    assert read_prefs("not json") == .None
+    assert p.start_side == "youtube" && p.blood_effects && !p.check_updates
+    let .Some(odd) = read_prefs("{\"start_side\":\"radio\"}") else { assert false; return }
+    let .Some(songs) = read_prefs("{\"start_side\":\"music\",\"blood_effects\":false}") else { assert false; return }
+    assert odd.start_side == "youtube" && songs.start_side == "music" && !songs.blood_effects
+}
+
+test "settings: a first start writes the file and the next one reads it" {
+    provide { std.sys.MemFs } {
+        let s = State {}
+        load_prefs(mut s, "/cfg")
+        let text = std.sys.Fs.read_text("/cfg/settings.json")?
+        assert read_prefs(text) == .Some(Prefs {})
+        std.sys.Fs.write_atomic("/cfg/settings.json", std.bytes.of_str("{\"low_memory\":true}").view_of())?
+        load_prefs(mut s, "/cfg")
+        assert s.prefs.low_memory && s.core.toast.is_empty()
+        std.sys.Fs.write_atomic("/cfg/settings.json", std.bytes.of_str("{").view_of())?
+        load_prefs(mut s, "/cfg")
+        assert s.prefs.low_memory && !s.core.toast.is_empty()
+        assert std.sys.Fs.read_text("/cfg/settings.json")? == "{"
+    }
+}
+
+test "keys: one letter is taken, anything else keeps the usual key" {
+    assert key_of("X", 0x76u8) == .Char { ch: 0x78u32 }
+    assert key_of("", 0x76u8) == .Char { ch: 0x76u32 } && key_of("ab", 0x76u8) == .Char { ch: 0x76u32 }
+}
+
+test "the picture follows the sound smoothly and jumps only when the song does" {
+    assert next_place(5_000_000, 8_000, 5_000_000) == (5_007_000, false)
+    assert next_place(5_000_000, 8_000, 5_400_000) == (5_057_000, false)
+    assert next_place(5_000_000, 8_000, 10_000_000) == (10_000_000, true)
+    assert next_place(5_000_000, 8_000, 1_000_000) == (1_000_000, true)
+    let at: i64 = 0
+    for i in 1u64..2_000 {
+        let told = (i.to_i64() * 8_000) / 250_000 * 250_000
+        let (place, jumped) = next_place(at, 8_000, told)
+        assert !jumped
+        at = place
+    }
+    assert at <= 1_999 * 8_000 && at >= 1_999 * 8_000 - 250_000
+}
+
+test "the picture keeps its shape in any room" {
+    assert fit_film(1600.0, 900.0, 1920, 1080) == (1600.0, 900.0)
+    assert fit_film(1000.0, 900.0, 1920, 1080) == (1000.0, 563.0)
+    assert fit_film(1600.0, 900.0, 1440, 1080) == (1200.0, 900.0)
+    assert fit_film(1600.0, 900.0, 0, 0) == (1600.0, 900.0)
+}
+
+test "a lost picture is asked for again only when play is pressed again" {
+    assert wants_again(true, true, true)
+    assert !wants_again(true, false, true) && !wants_again(true, true, false) && !wants_again(false, true, true)
+}
+
+test "a fast song may run further before the picture jumps" {
+    assert next_place(5_000_000, 16_000, 6_500_000, 200) == (5_201_500, false)
+    assert next_place(5_000_000, 16_000, 4_500_000, 200) == (4_951_500, false)
+    assert next_place(5_000_000, 16_000, 4_300_000, 200) == (4_300_000, true)
+}
+
+priv const FILM_MS: u64 = 1_000_000
+
+priv fn film_watched() -> State {
+    let s = State { now_ns: 1_000 * FILM_MS }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Tube(.Switch), mut cmds)
+    on(mut s, .Tube(.Open(core.Video { id: "v1", title: "One", length: "20:00" })), mut cmds)
+    s.film.room = 700
+    s
+}
+
+priv fn film_heard(mut s: State, now_ms: u64, pos_ms: u64) {
+    s.now_ns = now_ms * FILM_MS
+    hear(mut s, .AudioTick { take: s.core.play.take, status: .Playing, pos_ms, dur_ms: 1_200_000 })
+    s.carry_on(mut ui.Cmds.new<Msg>())
+}
+
+priv fn film_told(mut s: State, now_ms: u64) -> u64 {
+    s.now_ns = now_ms * FILM_MS
+    s.sung_ms()
+}
+
+test "the place between ticks runs at the speed that is heard and a new speed never moves it" {
+    let s = film_watched()
+    film_heard(mut s, 1_000, 10_000)
+    assert film_told(mut s, 1_400) == 10_400
+    on(mut s, .Core(.SetSpeed(200)), mut ui.Cmds.new<Msg>())
+    assert s.sung_ms() == 10_400 && s.heard_speed() == 100
+    assert film_told(mut s, 1_590) == 10_590 && s.heard_speed() == 200
+    assert film_told(mut s, 1_690) == 10_790
+    film_heard(mut s, 2_000, 11_430)
+    assert film_told(mut s, 2_100) == 11_630 && film_told(mut s, 9_000) == 12_930
+    s.now_ns = 2_100 * FILM_MS
+    on(mut s, .Core(.SetSpeed(25)), mut ui.Cmds.new<Msg>())
+    assert s.sung_ms() == 11_630 && film_told(mut s, 2_290) == 12_010 && film_told(mut s, 2_690) == 12_110
+    on(mut s, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+    assert s.core.sound_speed() == 100 && s.core.play.speed == 25
+}
+
+priv fn film_sized(wide: u64, high: u64) -> innertube.Film {
+    innertube.Film { picture: core.StreamInfo { url: "http://127.0.0.1/$high?clen=9" }, width: wide, height: high, heights: [1080, 720, 480, 360] }
+}
+
+priv fn heights_asked(b: Booth) -> Vec<u64> {
+    let got: Vec<FilmAsk> = []
+    let _ = b.asks.drain(mut got)
+    [a.tallest for a in got]
+}
+
+priv fn film_arrives(b: Booth, tallest: u64, wide: u64, high: u64) { let _ = b.news.try_send(.Found { id: "v1", tallest, film: film_sized(wide, high) }) }
+
+priv fn film_refused(b: Booth, tallest: u64) { let _ = b.news.try_send(.Lost { id: "v1", tallest, passing: true }) }
+
+priv fn film_booth() -> Booth {
+    Booth { deck: video.Deck.open(true), asks: std.sync.Channel.unbounded(), news: std.sync.Channel.unbounded(), chip: false, cores: 8, tallest: 720 }
+}
+
+test "quality: a choice is obeyed over room and settings, switches while playing and goes back to automatic" {
+    provide { std.sys.Host, video.Chip } {
+        let s = film_watched()
+        let b = film_booth()
+        defer b.release()
+        let p = Projector {}
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [720] && s.film.heights.is_empty()
+        film_arrives(b, 720, 1280, 720)
+        p.turn(b, mut s, true)
+        assert p.loaded && p.height == 720 && s.film.heights == [1080, 720, 480, 360]
+        s.film.pick = 1080
+        s.core.play.pos_ms = 61_000
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [1080] && p.loaded && p.height == 720
+        film_arrives(b, 1080, 1920, 1080)
+        p.turn(b, mut s, true)
+        assert p.height == 1080 && b.deck.look().clock_us == 61_000_000
+        s.film.room = 300
+        for _ in 0..4 { p.pace.note_stall() }
+        p.turn(b, mut s, true)
+        assert heights_asked(b).is_empty()
+        s.film.pick = 0
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [360]
+    }
+}
+
+test "quality: quick choices end at the last one and a refusal is asked again" {
+    provide { std.sys.Host, video.Chip } {
+        let s = film_watched()
+        s.film.pick = 480
+        let b = film_booth()
+        defer b.release()
+        let p = Projector {}
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [480]
+        s.film.pick = 360
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [360]
+        film_arrives(b, 480, 854, 480)
+        p.turn(b, mut s, true)
+        assert !p.loaded && p.waiting
+        film_arrives(b, 360, 640, 360)
+        p.turn(b, mut s, true)
+        assert p.loaded && p.height == 360
+        s.film.pick = 1080
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [1080]
+        film_refused(b, 1080)
+        p.turn(b, mut s, true)
+        assert p.loaded && p.height == 360 && !s.film.lost && p.again_ns > 0 && heights_asked(b).is_empty()
+        p.again_ns = 1
+        p.turn(b, mut s, true)
+        assert heights_asked(b) == [1080] && p.easing
+        s.film.pick = 360
+        p.turn(b, mut s, true)
+        film_arrives(b, 1080, 1920, 1080)
+        p.turn(b, mut s, true)
+        assert heights_asked(b).is_empty() && p.height == 360
+    }
+}
+
+test "quality: a choice stays for the next video and music clips stay automatic" {
+    provide { std.sys.Host, video.Chip } {
+        let s = film_watched()
+        s.film.pick = 480
+        let b = film_booth()
+        defer b.release()
+        let p = Projector {}
+        p.turn(b, mut s, true)
+        on(mut s, .Tube(.Open(core.Video { id: "v2", title: "Two", length: "3:00" })), mut ui.Cmds.new<Msg>())
+        p.turn(b, mut s, true)
+        assert p.id == "v2" && heights_asked(b) == [480, 480]
+        s.tube.on = false
+        assert s.film_pick() == 0
+    }
+}
+
+test "the picture takes the speed of the sound" {
+    provide { std.sys.Host, video.Chip } {
+        let s = film_watched()
+        let b = film_booth()
+        defer b.release()
+        let p = Projector {}
+        p.turn(b, mut s, true)
+        film_arrives(b, 720, 1280, 720)
+        p.turn(b, mut s, true)
+        p.cap = 360
+        on(mut s, .Core(.SetSpeed(200)), mut ui.Cmds.new<Msg>())
+        s.words.turn_ns = 0
+        p.turn(b, mut s, true)
+        assert p.speed == 200 && p.cap == 360
+        on(mut s, .Core(.SetSpeed(50)), mut ui.Cmds.new<Msg>())
+        s.words.turn_ns = 0
+        p.turn(b, mut s, true)
+        assert p.speed == 50 && p.cap == 0
+    }
+}
+
+test "a downloaded video opens its own files: the sound order, the picture and its height need no network" {
+    provide { std.sys.Host, video.Chip } {
+        let s = State {}
+        s.saves.dir = "/saved"
+        let _ = s.saves.add([Saved { side: .Videos, id: "v1", title: "Kept", ms: 60_000 }])
+        s.saves.start_next()
+        s.hear_saves(SaveNews { turn: 1, step: .Done, got: 9, size: 9, wide: 1920, high: 1080 })
+        s.tube.on = true
+        on(mut s, .Save(.Play { pack: "", at: "v1", mixed: false }), mut ui.Cmds.new<Msg>())
+        assert s.core.now_id() == "v1" && s.tube.here.spot.kind == .Watch
+        assert [url.clone() for o in s.core.orders if o is .PlayUrl { url, .. }] == ["/saved/video-v1.sound"]
+        s.core.play.status = .Playing
+        let b = film_booth()
+        defer b.release()
+        let p = Projector {}
+        p.turn(b, mut s, true)
+        let asks: Vec<FilmAsk> = []
+        let _ = b.asks.drain(mut asks)
+        assert asks.len() == 1
+        let .Some(film) = asks[0].kept else { assert false; return }
+        assert film.picture.url == "/saved/video-v1.picture"
+        let _ = b.news.try_send(.Found { id: "v1", tallest: asks[0].tallest, film: film.clone() })
+        p.turn(b, mut s, true)
+        assert p.loaded && p.height == 1080 && s.film.heights == [1080]
+    }
+}
+
+test "the data of the earlier app moves over once and never covers newer data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/bloodym/saved")?
+        std.sys.Fs.write_atomic("/home/bloodym/library.json", std.bytes.of_str("old").view_of())?
+        assert old_home("/home/bloodytube") == "/home/bloodym"
+        move_in(old_home("/home/bloodytube"), "/home/bloodytube")
+        assert std.sys.Fs.read_text("/home/bloodytube/library.json")? == "old" && !std.sys.Fs.exists("/home/bloodym")?
+        std.sys.Fs.make_dir_all("/home/bloodym")?
+        move_in(old_home("/home/bloodytube"), "/home/bloodytube")
+        assert std.sys.Fs.read_text("/home/bloodytube/library.json")? == "old"
+    }
+}

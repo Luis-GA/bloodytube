@@ -1,0 +1,61 @@
+namespace video
+
+priv const SPARES: u64 = 2
+
+enum Sight { Planes(std.bytes.Bytes), Native(u64) }
+
+pub struct Bank {
+    priv free: Vec<std.bytes.Bytes> = []
+    priv lent: Map<u64, Sight> = Map.new()
+    priv last: u64 = 0
+    priv canvas: Vec<u8> = []
+}
+
+fn planes_len(w: u64, h: u64) -> u64 { w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2) }
+
+pub fn Bank.blank(mut b: Bank, len: u64) -> std.bytes.Bytes {
+    while (try b.free.pop()).ok() is .Some(old) {
+        if old.len() == len {
+            old.clear()
+            return move old
+        }
+    }
+    std.bytes.Bytes.with_capacity(len)
+}
+
+fn Bank.keep(mut b: Bank, move sight: Sight) -> u64 {
+    b.last += 1
+    b.lent.insert(b.last, move sight)
+    b.last
+}
+
+pub fn Bank.give_back(mut b: Bank, ids: Vec<u64>) needs { Chip } {
+    for id in ids { if b.lent.remove(id) is .Some(sight) { b.put_away(move sight) } }
+}
+
+priv fn Bank.put_away(mut b: Bank, move sight: Sight) needs { Chip } {
+    match move sight {
+        .Planes(planes) => b.keep_spare(move planes)
+        .Native(picture) => Chip.drop_picture(picture)
+    }
+}
+
+fn Bank.native_of(b: Bank, id: u64) -> u64 { if b.lent.get_view(id) is .Some(.Native(picture)) { picture } else { 0 } }
+
+fn Bank.empty(mut b: Bank) {
+    b.free = []
+    b.canvas = []
+}
+
+pub fn Bank.keep_spare(mut b: Bank, move planes: std.bytes.Bytes) { if b.free.len() < SPARES { b.free.push(move planes) } }
+
+pub fn Bank.lend(mut b: Bank, id: u64) -> std.bytes.Bytes {
+    if b.lent.remove(id) is .Some(.Planes(planes)) { move planes } else { std.bytes.Bytes.new() }
+}
+
+pub fn Bank.lend_canvas(mut b: Bank, len: u64) -> Vec<u8> {
+    let old = std.mem.replace(mut b.canvas, [])
+    if old.len() == len { move old } else { Vec.zeroed_u8(len) }
+}
+
+pub fn Bank.restore_canvas(mut b: Bank, move canvas: Vec<u8>) { b.canvas = move canvas }

@@ -1,0 +1,114 @@
+namespace gui
+
+pub struct Pick { pub label: str, pub field: u64, pub value: u64, pub group: u64 }
+
+pub const SIFT_GROUPS: [str; 4] = ["Type", "Duration", "Upload date", "Features"]
+priv const OF_KIND: u64 = 0
+priv const OF_LENGTH: u64 = 1
+priv const OF_FEATURE: u64 = 3
+priv const SHORTS_VALUE: u64 = 9
+pub const SIFT_ROW: f32 = 34.0
+pub const SIFT_BAR: f32 = 56.0
+priv const SIFT_WIDE: f32 = 760.0
+
+@derive(Eq)
+pub struct Sift { pub on: Vec<u64> = [], pub popular: bool = false, pub open: bool = false }
+
+@derive(Copy, Eq)
+pub enum SiftMsg { Open, Press(u64), Popular(bool), Clear }
+
+pub fn sift_picks() -> Vec<Pick> {
+    [
+        Pick { label: "Videos", field: 2, value: 1, group: 0 },
+        Pick { label: "Shorts", field: 2, value: 9, group: 0 },
+        Pick { label: "Channels", field: 2, value: 2, group: 0 },
+        Pick { label: "Playlists", field: 2, value: 3, group: 0 },
+        Pick { label: "Under 3 minutes", field: 3, value: 4, group: 1 },
+        Pick { label: "3 - 20 minutes", field: 3, value: 5, group: 1 },
+        Pick { label: "Over 20 minutes", field: 3, value: 2, group: 1 },
+        Pick { label: "Today", field: 1, value: 2, group: 2 },
+        Pick { label: "This week", field: 1, value: 3, group: 2 },
+        Pick { label: "This month", field: 1, value: 4, group: 2 },
+        Pick { label: "This year", field: 1, value: 5, group: 2 },
+        Pick { label: "Live", field: 8, value: 1, group: 3 },
+        Pick { label: "4K", field: 14, value: 1, group: 3 },
+        Pick { label: "HD", field: 4, value: 1, group: 3 },
+        Pick { label: "Subtitles/CC", field: 5, value: 1, group: 3 },
+        Pick { label: "Creative Commons", field: 6, value: 1, group: 3 },
+        Pick { label: "360°", field: 15, value: 1, group: 3 },
+        Pick { label: "VR180", field: 26, value: 1, group: 3 },
+        Pick { label: "3D", field: 7, value: 1, group: 3 },
+        Pick { label: "HDR", field: 25, value: 1, group: 3 },
+    ]
+}
+
+priv fn push_param(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left > 127 { out.push((left % 128 + 128).to_u8()); left = left >> 7 }
+    out.push(left.to_u8())
+}
+
+priv fn Sift.inner(f: Sift) -> Vec<u8> {
+    let picks = sift_picks()
+    let out: Vec<u8> = []
+    for field in 1u64..32 {
+        for i in f.on { if picks[i].field == field { push_param(mut out, field << 3); push_param(mut out, picks[i].value) } }
+    }
+    out
+}
+
+pub fn Sift.params(f: Sift) -> str {
+    let inner = f.inner()
+    let out: Vec<u8> = []
+    if f.popular { out.push(8); out.push(3) }
+    if !inner.is_empty() { out.push(18); push_param(mut out, inner.len()) }
+    for b in inner { out.push(b) }
+    std.enc.base64_str(out.view_of(), .Url).replace("=", "%3D")
+}
+
+pub fn Sift.is_plain(f: Sift) -> bool { f.on.is_empty() && !f.popular }
+
+priv fn stands_alone(p: Pick) -> bool { p.group == OF_KIND && (p.value == 2 || p.value == 3) }
+
+priv fn is_shorts(p: Pick) -> bool { p.group == OF_KIND && p.value == SHORTS_VALUE }
+
+priv fn clash(a: Pick, b: Pick) -> bool { stands_alone(a) || stands_alone(b) || (is_shorts(a) && b.group == OF_LENGTH) || (is_shorts(b) && a.group == OF_LENGTH) }
+
+pub fn Sift.allows(f: Sift, i: u64) -> bool {
+    if f.on.contains(i) { return true }
+    let picks = sift_picks()
+    for x in f.on { if picks[x].field != picks[i].field && clash(picks[x], picks[i]) { return false } }
+    true
+}
+
+priv fn stays(old: Pick, new: Pick) -> bool { old.field != new.field || (new.group == OF_FEATURE && old.value != new.value) }
+
+pub fn Sift.press(mut f: Sift, i: u64) {
+    if !f.allows(i) { return }
+    let was = f.on.contains(i)
+    let picks = sift_picks()
+    f.on = [x for x in f.on if stays(picks[x], picks[i])]
+    if !was { f.on.push(i) }
+}
+
+pub fn State.sift_columns(s: State) -> Vec<Vec<u64>> { if s.tube_inner() >= SIFT_WIDE { [[4], [0], [1], [2], [3]] } else { [[4, 0], [1, 2], [3]] } }
+
+pub fn State.found_head_h(s: State) -> f32 { SIFT_BAR + if s.tube.here.sift.open { SIFT_ROW * 10.0 + 26.0 } else { 0.0 } }
+
+fn on_sift(mut s: State, told: SiftMsg) {
+    if s.tube.here.spot.kind != .Found { return }
+    if told == .Open { return s.tube.here.sift.open = !s.tube.here.sift.open }
+    match told {
+        .Press(i) => s.tube.here.sift.press(i)
+        .Popular(on) => s.tube.here.sift.popular = on
+        _ => { s.tube.here.sift.on = []; s.tube.here.sift.popular = false }
+    }
+    s.look_sifted()
+}
+
+priv fn State.look_sifted(mut s: State) {
+    let params = s.tube.here.sift.params()
+    if s.tube.here.spot.params == params { return }
+    s.tube.here.spot.params = params
+    s.load_spot()
+}

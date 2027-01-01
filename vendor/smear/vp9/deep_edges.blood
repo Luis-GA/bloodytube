@@ -1,0 +1,164 @@
+/// Loop filtering for 10- and 12-bit pictures. Each vector holds two adjacent cells of eight samples.
+/// Places and strides are in samples until a load or store.
+namespace vp9
+
+@inline(always)
+priv fn spread_pair(x: u16) -> simd<i16, 16> {
+    let (a, b) = ((x & 255).to_i16(), (x >> 8).to_i16())
+    std.simd.i16x16.from_array([a, a, a, a, a, a, a, a, b, b, b, b, b, b, b, b])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn distance(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a - b).max(b - a) }
+
+/// Clauses 8.8.4 and 8.8.5. Returns the number of places to write on each side of the edge.
+@inline(always)
+@overflow(wrap)
+priv fn deep_places(mut s: [simd<i16, 16>; 16], level: u16, kinds: u16, widest: u64, sharpness: u64, up: i16) -> u64 {
+    // A constant column needs no smoothing at any strength. Test the widest case
+    // before forming thresholds and transposing the result back into the picture.
+    if widest == 3 {
+        let changed = all(0)
+        for i in 0..16 { changed = changed | (s[i] ^ s[7]) }
+        if (changed == all(0)).all() { return 0 }
+    }
+    let lv = spread_pair(level)
+    let kind = spread_pair(kinds)
+    let inner = lv
+    if sharpness > 0 {
+        inner = (lv >> all(if sharpness > 4 { 2 } else { 1 })).min(all((9 - sharpness).to_i16()))
+    }
+    inner = inner.max(all(1))
+    let outer = lv + lv + all(4) + inner
+    let (p3, p2, p1, p0) = (s[4], s[5], s[6], s[7])
+    let (q0, q1, q2, q3) = (s[8], s[9], s[10], s[11])
+    let near = distance(p1, p0).max(distance(q1, q0))
+    let rough = near.max(distance(p3, p2).max(distance(p2, p1))).max(distance(q2, q1).max(distance(q3, q2)))
+    let across = (distance(p0, q0) << all(1)) + (distance(p1, q1) >> all(1))
+    let on = (kind > all(0)) & (rough <= (inner << all(up))) & (across <= (outer << all(up)))
+    if !on.any() { return 0 }
+
+    // All differences, including the sum below, fit in a signed lane. Clamp at the specified steps.
+    let calm = near <= ((lv >> all(4)) << all(up))
+    let mid = all(128i16 << up)
+    let (lo, hi) = (all(0) - mid, mid - all(1))
+    let top = mid + hi
+    let f = std.simd.i16x16.select(calm, all(0), (p1 - q1).max(lo).min(hi))
+    f = std.simd.i16x16.select(on, (f + (q0 - p0) * all(3)).max(lo).min(hi), all(0))
+    let f1 = (f + all(4)).min(hi) >> all(3)
+    let f2 = (f + all(3)).min(hi) >> all(3)
+    let g = std.simd.i16x16.select(calm, (f1 + all(1)) >> all(1), all(0))
+    let old = s
+    s[6] = (p1 + g).max(all(0)).min(top)
+    s[7] = (p0 + f2).max(all(0)).min(top)
+    s[8] = (q0 - f1).max(all(0)).min(top)
+    s[9] = (q1 - g).max(all(0)).min(top)
+    if widest == 1 { return 2 }
+
+    let far = near.max(distance(p2, p0).max(distance(q2, q0))).max(distance(p3, p0).max(distance(q3, q0)))
+    let flat = on & (kind > all(1)) & (far <= all(1i16 << up))
+    if !flat.any() { return 2 }
+    // A sliding sum with the end samples repeated and the centre counted twice.
+    let t = p3 + p3 + p3 + p2 + p2 + p1 + p0 + q0 + all(4)
+    for i in 0..6 {
+        if i > 0 {
+            let gone = if i < 4 { 4u64 } else { i + 1 }
+            t = t - old[gone] - old[i + 4] + old[i + 5] + old[std.num.min(i + 8, 11)]
+        }
+        s[i + 5] = std.simd.i16x16.select(flat, t >> all(3), s[i + 5])
+    }
+    if widest == 2 { return 3 }
+    for i in 0..4 { far = far.max(distance(old[i], p0)).max(distance(old[12 + i], q0)) }
+    let whole = flat & (kind == all(3)) & (far <= all(1i16 << up))
+    if !whole.any() { return 3 }
+    // With 12-bit samples the sum reaches 16 * 4095 + 8. Shift the wrapped sum as unsigned.
+    t = (old[0] << all(3)) - old[0] + old[1] + old[1] + old[2] + old[3] + old[4] + old[5] + old[6] + old[7] + old[8] + all(8)
+    for i in 0..14 {
+        if i > 0 {
+            let gone = if i < 8 { 0u64 } else { i - 7 }
+            t = t - old[gone] - old[i] + old[i + 1] + old[std.num.min(i + 8, 15)]
+        }
+        s[i + 1] = std.simd.i16x16.select(whole, signed(unsigned(t) >> std.simd.u16x16.splat(4)), s[i + 1])
+    }
+    7
+}
+
+/// Turn two squares of eight rows in parallel. The top and bottom halves of a column
+/// occupy the low and high lanes respectively.
+@inline(always)
+@overflow(wrap)
+priv fn deep_columns(d: [u8], at: u64, stride: u64) -> [simd<i16, 16>; 8] {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 {
+        let t: [u8; 32] = [0; 32]
+        std.simd.u8x16.load(d, 2 * (at + i * stride)).store(mut t, 0)
+        std.simd.u8x16.load(d, 2 * (at + (i + 8) * stride)).store(mut t, 16)
+        v[i] = std.simd.i16x16.load(t, 0)
+    }
+    turn_words(v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_columns(mut d: [u8], at: u64, stride: u64, v: [simd<i16, 16>; 8]) {
+    let rows = turn_words(v)
+    for i in 0..8 {
+        let t: [u8; 32] = [0; 32]
+        rows[i].store(mut t, 0)
+        std.simd.u8x16.load(t, 0).store(mut d, 2 * (at + i * stride))
+        std.simd.u8x16.load(t, 16).store(mut d, 2 * (at + (i + 8) * stride))
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn deep_edge(mut d: [u8], at: u64, stride: u64, vertical: bool, level: u16, kinds: u16, sharpness: u64, up: i16) {
+    let widest = widest_of(kinds.to_u32())
+    let s: [simd<i16, 16>; 16] = [all(0); 16]
+    if vertical {
+        if widest == 3 {
+            let (left, right) = (deep_columns(d, at - 8, stride), deep_columns(d, at, stride))
+            for i in 0..8 {
+                s[i] = left[i]
+                s[i + 8] = right[i]
+            }
+        } else {
+            let v = deep_columns(d, at - 4, stride)
+            for i in 0..8 { s[i + 4] = v[i] }
+        }
+    } else {
+        let n: u64 = if widest == 3 { 8 } else { 4 }
+        for i in 8 - n..8 + n { s[i] = std.simd.i16x16.load(d, 2 * (at + i * stride - 8 * stride)) }
+    }
+    let n = deep_places(mut s, level, kinds, widest, sharpness, up)
+    if n == 0 { return }
+    if !vertical {
+        for i in 8 - n..8 + n { s[i].store(mut d, 2 * (at + i * stride - 8 * stride)) }
+    } else if n == 7 {
+        store_columns(mut d, at - 8, stride, [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        store_columns(mut d, at, stride, [s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]])
+    } else {
+        store_columns(mut d, at - 4, stride, [s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]])
+    }
+}
+
+@overflow(wrap)
+priv fn deep_plane(mut d: [u8], at: u64, stride: u64, cells: u64, e: Cells, sharpness: u64, up: i16) {
+    for pass in 0..2 {
+        let vertical = pass == 0
+        let (across, along) = if vertical { (1u64, stride) } else { (stride, 1u64) }
+        for i in 0..cells {
+            for g in 0..cells / 2 {
+                let k = i * 8 + 2 * g
+                let side = if vertical { std.bytes.load_u16_le(e.side_v, k) } else { std.bytes.load_u16_le(e.side_h, k) }
+                let middle = if vertical { std.bytes.load_u16_le(e.middle_v, k) } else { std.bytes.load_u16_le(e.middle_h, k) }
+                if side | middle == 0 { continue }
+                let level = if vertical { std.bytes.load_u16_le(e.level_v, k) } else { std.bytes.load_u16_le(e.level_h, k) }
+                let p = at + i * 8 * across + g * 16 * along
+                if side != 0 { deep_edge(mut d, p, stride, vertical, level, side, sharpness, up) }
+                if middle != 0 { deep_edge(mut d, p + 4 * across, stride, vertical, level, middle, sharpness, up) }
+            }
+        }
+    }
+}

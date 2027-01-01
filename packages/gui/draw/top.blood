@@ -1,0 +1,6 @@
+namespace gui
+
+fn draw_top_back(mut v: ui.View<Msg>, s: State, light: ui.Color) {
+    let solid = std.f32.clamp((s.off - 20.0) / 120.0 * 0.96, 0.0, 1.0)
+    v.rect("top", ui.Box { h: px(TOP_H), style: v.style(ui.Style { bg: .Some(mix(ink(BACK), light, 0.30).with_alpha(solid)) }) })
+}

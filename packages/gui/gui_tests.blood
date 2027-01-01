@@ -1,0 +1,1385 @@
+namespace gui
+
+priv linear struct Bench {
+    look: Covers
+    scene: ui.Scene<Msg>
+    state: State
+}
+
+priv fn Bench.open() -> Bench needs { std.sys.Fs } {
+    let b = Bench { look: Covers.new(1.0), scene: ui.Scene.open<Msg>(1024, 1280.0, 820.0), state: demo_state("fixtures") }
+    settle_scene(mut b.scene, b.state, b.look)
+    b
+}
+
+priv fn Bench.close(move b: Bench) {
+    let Bench { look, .. } = move b
+    look.close()
+}
+
+priv fn settle_scene(mut scene: ui.Scene<Msg>, state: State, look: Covers) {
+    scene.invalidate()
+    let _ = scene.step_with(state, mut ui.FakeShell {}, ui.OutlineText { advance: 7.0 }, { s, mut v => draw(mut v, look, s) })
+}
+
+priv fn pass(mut scene: ui.Scene<Msg>, mut state: State, look: Covers, input: ui.Input) {
+    scene.input_with(mut state, input, { s, mut v => draw(mut v, look, s) }) { mut s, move m, move c =>
+        on(mut s, move m, mut c)
+        c
+    }
+}
+
+priv fn feed(mut scene: ui.Scene<Msg>, mut state: State, look: Covers, input: ui.Input) {
+    pass(mut scene, mut state, look, input)
+    settle_scene(mut scene, state, look)
+}
+
+priv fn Bench.send(mut b: Bench, input: ui.Input) { feed(mut b.scene, mut b.state, b.look, input) }
+
+priv fn Bench.click(mut b: Bench, x: f32, y: f32) {
+    b.send(.Move { x, y })
+    b.send(.Down { x, y })
+    b.send(.Up { x, y })
+}
+
+priv fn Bench.chord(mut b: Bench, c: u8) {
+    let mods = if on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    b.send(.Key { key: .Char { ch: c.to_u32() }, mods })
+}
+
+test "a playlist opens from the library and a row in it plays from there" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.click(120.0, b.state.side_top() + SIDE_ROW * 0.5)
+        assert(b.state.page_key() == "playlist:0")
+        b.click(560.0, 476.0)
+        assert(b.state.from == "playlist:0")
+        assert(b.state.core.queue.cursor == 1)
+        assert(b.state.core.play.status == .Loading)
+        assert(b.state.errands.len() > 0)
+        b.click(306.0, 28.0)
+        assert(b.state.page_key() == "home")
+    }
+}
+
+test "the wheel rolls the page over a row, the library and the queue, and stops at their ends" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.send(.Wheel { x: 420.0, y: 500.0, dy: 90.0 })
+        assert(b.state.off == 90.0)
+        b.send(.Wheel { x: 420.0, y: 440.0, dy: 30.0 })
+        assert(b.state.off == 120.0)
+        b.send(.Wheel { x: 420.0, y: 500.0, dy: 99_999.0 })
+        assert(b.state.off == b.state.main_most())
+        b.send(.Wheel { x: 120.0, y: 400.0, dy: 40.0 })
+        assert(b.state.side_off == 40.0)
+        b.send(.Wheel { x: 120.0, y: 400.0, dy: -400.0 })
+        assert(b.state.side_off == 0.0)
+    }
+}
+
+test "the search field takes the keyboard and asks once the typing rests" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.chord('l')
+        b.send(.Commit { text: "moon" })
+        assert(b.state.ask == "moon")
+        assert(b.state.core.page == .Search)
+        assert(!b.state.core.searching)
+        b.send(.Key { key: .Enter })
+        assert(b.state.core.searching)
+        assert(b.state.core.query == "moon")
+    }
+}
+
+test "a restored home song resumes even when its duration arrives with the stream" {
+    provide { std.sys.MemFs } {
+        let before = core.State {}
+        let id = before.lib.intern(core.Track { id: "home" })
+        core.on(mut before, .PlayTrack(id))
+        before.play.pos_ms = 45_000
+        before.save_dir("/cfg")?
+        let s = State { core: core.State.load_dir("/cfg") }
+        on(mut s, .Core(.TogglePlay), mut ui.Cmds.new<Msg>())
+        let info = core.StreamInfo { url: "https://example.invalid/home", duration_ms: 180_000 }
+        hear(mut s, .StreamResolved { track_idx: id, video_id: "home", info })
+        assert s.core.orders.contains(.SeekMs(45_000))
+    }
+}
+
+test "a failed search clears old results and can be retried" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Ask("a"), mut cmds)
+    on(mut s, .AskNow, mut cmds)
+    hear(mut s, .SearchLoaded { query: "a", tracks: [core.Track { id: "song" }] })
+    on(mut s, .Ask("b"), mut cmds)
+    on(mut s, .AskNow, mut cmds)
+    hear(mut s, .SearchFailed("b"))
+    assert !s.core.searching && s.rows().is_empty()
+    s.errands = []
+    on(mut s, .AskNow, mut cmds)
+    assert s.errands.contains(.Core(.Search { query: "b" }))
+}
+
+test "a pending search cannot undo navigation" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Ask("moon"), mut cmds)
+    let rev = s.ask_rev
+    on(mut s, .Go(.Liked), mut cmds)
+    on(mut s, .AskSettled(rev), mut cmds)
+    assert s.core.page == .Liked && s.errands.is_empty()
+}
+
+test "back and forward reopen distinct playlists" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Open(core.Card { id: "p1" }), mut cmds)
+    hear(mut s, .MixLoaded { id: "p1", tracks: [core.Track { id: "a" }] })
+    on(mut s, .Open(core.Card { id: "p2" }), mut cmds)
+    hear(mut s, .MixLoaded { id: "p2", tracks: [core.Track { id: "b" }] })
+    s.errands = []
+    on(mut s, .Back, mut cmds)
+    assert s.page_key() == "p1" && s.errands.contains(.Mix { id: "p1" })
+    on(mut s, .Ahead, mut cmds)
+    assert s.page_key() == "p2" && s.errands.contains(.Mix { id: "p2" })
+    on(mut s, .Back, mut cmds)
+    on(mut s, .Back, mut cmds)
+    assert s.core.page == .Home
+}
+
+test "the palette opens, narrows, moves and picks by keys alone" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.chord('k')
+        assert(b.state.core.palette is .Some(_))
+        b.send(.Commit { text: "sh" })
+        b.send(.Key { key: .Down })
+        b.send(.Key { key: .Enter })
+        assert(b.state.core.palette is .None)
+        assert(b.state.page_key() == "playlist:1")
+        b.chord('k')
+        b.send(.Key { key: .Escape })
+        assert(b.state.core.palette is .None)
+    }
+}
+
+test "pulling along the vein seeks only when it is let go" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.send(.Move { x: 320.0, y: 734.0 })
+        b.send(.Down { x: 320.0, y: 734.0 })
+        b.send(.Move { x: 640.0, y: 734.0 })
+        assert(b.state.done() == 0.5)
+        assert(b.state.core.play.pos_ms == 0)
+        b.send(.Up { x: 640.0, y: 734.0 })
+        assert(b.state.held is .None)
+        assert(b.state.core.play.pos_ms == b.state.core.play.dur_ms / 2)
+    }
+}
+
+priv fn first_card(s: State) -> core.Card {
+    for item in s.core.lib.shelves[2].items { if item is .Card(card) { return card.clone() } }
+    core.Card {}
+}
+
+test "a card that is asked to play waits for its songs" {
+    provide { std.sys.Host } {
+        let s = demo_state("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        let card = first_card(s)
+        on(mut s, .Press { spot: "c", play: .Card(card.clone()) }, mut cmds)
+        assert(s.core.page == .Home)
+        assert(s.awaited("c"))
+        assert(s.pending == card.id)
+        assert(s.errands.contains(.Mix { id: card.id.clone() }))
+        hear(mut s, .MixLoaded { id: card.id.clone(), tracks: lanes.mix_from_fixture("fixtures") })
+        assert(s.from == card.id)
+        assert(s.core.queue.items.len() == 14)
+        assert(s.pending.is_empty())
+    }
+}
+
+test "a playlist asked to play still plays when a search is asked before it loads" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Press { spot: "a", play: .Card(core.Card { id: "OLD" }) }, mut cmds)
+    on(mut s, .Press { spot: "b", play: .Card(core.Card { id: "PL1" }) }, mut cmds)
+    for text in ["mo", "moon"] {
+        on(mut s, .Ask(text.clone()), mut cmds)
+        on(mut s, .AskNow, mut cmds)
+    }
+    hear(mut s, .MixLoaded { id: "OLD", tracks: [core.Track { id: "old" }] })
+    assert s.pending == "PL1" && s.from.is_empty()
+    hear(mut s, .MixLoaded { id: "PL1", tracks: [core.Track { id: "song" }] })
+    assert s.pending.is_empty() && s.from == "PL1" && s.core.now_id() == "song"
+}
+
+test "only what shows of a page is made" {
+    let page = Page { hero: 300.0, head: 30.0, rows: 1000 }
+    let top = page.span(0.0, 700.0)
+    assert(top.first == 0)
+    assert(top.end == 9)
+    let deep = page.span(page.top_of_row(500) + 10.0, 700.0)
+    assert(deep.first == 502)
+    assert(deep.top == -10.0)
+    assert(deep.end - deep.first <= 13)
+}
+
+test "covers are asked for once, stand in for each other and are let go when there are too many" {
+    let look = Covers.new(1.0)
+    defer look.close()
+    assert(look.get("https://x/a", .Small).is_none())
+    assert(look.get("https://x/a", .Small).is_none())
+    let wants = look.take_wanted()
+    assert(wants.len() == 1)
+    let _ = look.get("https://x/a", .Small)
+    assert(look.take_wanted().len() == 0)
+    for i in 0u64..40 {
+        look.drawn()
+        look.put(look.want("https://x/$i", .Big), ui.ImageId { raw: (i + 1).to_u32() }, 0)
+    }
+    assert(!look.get("https://x/3", .Small).is_none())
+    look.drawn()
+    look.drawn()
+    assert(look.trim().len() == 24)
+    assert(look.held(.Big) == 16)
+}
+
+test "cover addresses ask for the size that is drawn and share one name" {
+    let url = "https://lh3.googleusercontent.com/abc=w120-h120-l90-rj"
+    assert(sized_url(base_url(url), 208) == "https://lh3.googleusercontent.com/abc=w208-h208-l90-rj")
+    assert(sized_url(base_url("https://yt3.googleusercontent.com/own=s192"), 96) == "https://yt3.googleusercontent.com/own=w96-h96-l90-rj")
+    assert(cover_key(url) == cover_key("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"))
+}
+
+test "signs have smooth edges, a clear corner and a solid middle" {
+    let px_ = raster_sign("play", TEXT, 32)
+    assert(px_.len() == 32 * 32 * 4)
+    assert(px_[3] == 0u8)
+    assert(px_[(16 * 32 + 15) * 4 + 3] == 255u8)
+    let soft: u64 = 0
+    for i in 0u64..1024 { if px_[i * 4 + 3] > 0 && px_[i * 4 + 3] < 255 { soft += 1 } }
+    assert(soft > 10)
+}
+
+test "a cover that failed is asked for again once others arrive, one on its way is not" {
+    let look = Covers.new(1.0)
+    defer look.close()
+    for name in ["lost", "slow"] { let _ = look.get("https://x/$name", .Small) }
+    let _ = look.take_wanted()
+    look.missing(look.want("https://x/lost", .Small))
+    let _ = look.get("https://x/lost", .Small)
+    assert(look.take_wanted().is_empty())
+    look.forget_missing()
+    for name in ["lost", "slow"] { let _ = look.get("https://x/$name", .Small) }
+    let again = look.take_wanted()
+    assert(again.len() == 1 && again[0].url == "https://x/lost")
+}
+
+test "narrow windows keep one thing readable at a time" {
+    let s = State { w: 945.0, h: 1025.0 }
+    s.core.drawer = .Queue
+    assert(s.main_w() >= 480.0)
+    s.w = 640.0
+    assert(s.right_alone())
+    assert(s.right_w() == 640.0 - SIDE_SMALL)
+    on(mut s, .Go(.Liked), mut ui.Cmds.new<Msg>())
+    assert(s.core.drawer == .Hidden)
+}
+
+priv fn account_id() -> ui.Id { side_id().child("account") }
+
+priv fn foot_id() -> ui.Id { account_id().child("card").child("foot") }
+
+priv fn Bench.redraw(mut b: Bench) {
+    b.state.stirs += 1
+    settle_scene(mut b.scene, b.state, b.look)
+}
+
+priv fn Bench.shows(b: Bench, id: ui.Id) -> bool { b.scene.rect_of(id) is .Some(_) }
+
+priv fn Bench.press(mut b: Bench, id: ui.Id) {
+    let .Some(r) = b.scene.rect_of(id) else { return assert(false) }
+    b.click(r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn Bench.knows(mut b: Bench, account: core.Account) {
+    hear(mut b.state, .AccountChanged(account))
+    b.state.errands = []
+    b.redraw()
+}
+
+test "a guest signs in once from the account section" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        assert(!b.shows(account_id()))
+        greet(mut b.state)
+        b.redraw()
+        assert(b.state.errands == [Errand.Restore { page_id: "" }])
+        assert(b.shows(account_id()) && !b.shows(foot_id().child("enter")))
+        b.knows(.Out)
+        assert(standing(b.state).title == "Guest" && b.state.core.toast.is_empty())
+        b.press(foot_id().child("enter"))
+        assert(b.state.errands == [Errand.SignIn])
+        assert(standing(b.state).title == "Signing in")
+        assert(!b.shows(foot_id().child("enter")))
+        b.knows(.Out)
+        assert(b.state.core.toast.contains("still a guest"))
+        assert(b.shows(foot_id().child("enter")))
+    }
+}
+
+test "signing out asks first and can be called off" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.knows(.In)
+        let exit = account_id().child("card").child("who").child("exit")
+        b.press(exit)
+        assert(b.state.leaving && b.state.errands.is_empty())
+        b.press(foot_id().child("stay"))
+        assert(!b.state.leaving && b.state.core.account == .In)
+        b.press(exit)
+        b.press(foot_id().child("leave"))
+        assert(b.state.errands == [Errand.SignOut] && standing(b.state).title == "Signing out")
+        b.knows(.Out)
+        assert(b.state.core.toast.contains("guest now"))
+    }
+}
+
+test "a member with several channels switches from the account section" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.knows(.In)
+        let switch = account_id().child("card").child("who").child("switch")
+        assert(!b.shows(switch))
+        hear(mut b.state, .ChannelsFound([core.Channel {}, core.Channel { page_id: "77", who: core.Profile { name: "Sample Band" } }]))
+        b.redraw()
+        b.press(switch)
+        let list = b.state.core.palette.clone() ?? core.Palette {}
+        assert([h.label.clone() for h in list.found] == ["Switch to Sample Band"])
+        on(mut b.state, .Pick(0), mut ui.Cmds.new<Msg>())
+        assert(b.state.errands == [Errand.Restore { page_id: "77" }])
+        assert(b.state.core.account == .Waiting)
+    }
+}
+
+test "the account section names the member, the likes and the plan" {
+    let s = State {}
+    hear(mut s, .AccountChanged(.In))
+    assert(standing(s).title == "Signed in" && plan_label(s.core.plan) == "—" && likes_label(s) == "—")
+    hear(mut s, .ProfileFound(core.Profile { name: "Sample Listener", handle: "@samplelistener" }))
+    hear(mut s, .PlanFound(.Premium))
+    hear(mut s, .LikesLoaded { tracks: [core.Track { id: "a" }], start: true, done: true })
+    assert(standing(s).title == "Sample Listener" && standing(s).note == "@samplelistener")
+    assert(account_tip(s) == "Sample Listener, Premium" && likes_label(s) == "1")
+    s.leaving = true
+    assert(account_tip(s) == "Click again to sign out")
+    hear(mut s, .AccountChanged(.Out))
+    assert(standing(s).title == "Guest" && !s.leaving)
+}
+
+test "the library list ends where the account section starts" {
+    let s = State { h: 530.0 }
+    let bare = s.side_view()
+    s.core.account = .Out
+    assert(bare - s.side_view() == ACCOUNT_H)
+    s.update = .Current
+    assert(bare - s.side_view() == ACCOUNT_H + UPDATE_H)
+    s.core.side_compact = true
+    assert(bare - s.side_view() == ACCOUNT_SMALL + UPDATE_H + BRAND_MORE)
+}
+
+priv fn update_pill() -> ui.Id { update_id().child("pill") }
+
+priv fn Bench.hears(mut b: Bench, state: Upkeep, version: str) {
+    b.state.heed_update(UpdateNews { state, version: version.clone() })
+    b.state.errands = []
+    settle_scene(mut b.scene, b.state, b.look)
+}
+
+test "an update is offered, downloaded, and installed only after a second yes" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.hears(.Offered, "1.1.0")
+        assert(!b.shows(update_id()))
+        b.state.update = .Idle
+        b.hears(.Offered, "1.1.0")
+        assert(update_label(b.state) == "Update 1.1.0 available")
+        b.press(update_pill())
+        assert(b.state.errands == [Errand.Update(.Fetch)])
+        b.hears(.Fetching(40), "")
+        b.hears(.Current, "")
+        b.press(update_pill())
+        assert(b.state.update == .Fetching(40) && b.state.errands.is_empty())
+        b.hears(.Ready, "1.1.0")
+        b.press(update_pill())
+        assert(b.state.restarting && b.state.errands.is_empty())
+        b.press(update_id().child("later"))
+        assert(!b.state.restarting && b.state.update == .Ready)
+        b.press(update_pill())
+        b.press(update_id().child("restart"))
+        assert(b.state.errands == [Errand.Update(.Install)] && !b.state.core.quit)
+        b.hears(.Done, "")
+        assert(b.state.core.quit)
+    }
+}
+
+test "an update that has to be installed by hand opens the release page" {
+    let s = State { update: .Idle }
+    s.heed_update(UpdateNews { state: .Manual, version: "1.2.0" })
+    on(mut s, .Update, mut ui.Cmds.new<Msg>())
+    assert(s.errands == [Errand.Update(.Page)] && update_label(s) == "Update 1.2.0 available")
+}
+
+test "a failed check never says up to date, and only one that was asked for tells" {
+    let s = State { update: .Current }
+    s.heed_update(UpdateNews { state: .Idle })
+    assert(update_label(s) == "Check for updates" && s.core.toast.is_empty())
+    on(mut s, .Update, mut ui.Cmds.new<Msg>())
+    assert(s.update == .Checking && s.errands == [Errand.Update(.Check)])
+    s.heed_update(UpdateNews { state: .Idle })
+    assert(s.update == .Idle && s.core.toast == "Could not check for updates")
+}
+
+test "what the update helper says is understood, also when it is cut short" {
+    assert(read_check("none\n") == UpdateNews { state: .Current })
+    assert(read_check("manual 1.2.0") == UpdateNews { state: .Manual, version: "1.2.0" })
+    assert(read_check("") == UpdateNews { state: .Idle })
+    assert(read_fetch("").is_none() && read_fetch("4").is_none())
+    assert(read_fetch("4\n5") == .Some(UpdateNews { state: .Fetching(4) }))
+    assert(read_fetch("99\n100\nready 1.2.0\n") == .Some(UpdateNews { state: .Ready, version: "1.2.0" }))
+}
+
+test "a folded sidebar still signs in and says who is there" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.state.core.side_compact = true
+        b.knows(.Out)
+        b.press(account_id().child("me"))
+        assert(b.state.errands == [Errand.SignIn])
+        b.knows(.In)
+        b.press(account_id().child("me"))
+        assert(b.state.leaving && b.state.errands.is_empty())
+        assert(b.shows(ui.key("window").child("tip")))
+        b.press(account_id().child("me"))
+        assert(b.state.errands == [Errand.SignOut])
+    }
+}
+
+test "a folded sidebar can be opened again with the mouse" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        hear(mut b.state, .ToggleSidebar)
+        settle_scene(mut b.scene, b.state, b.look)
+        assert(b.state.side_small())
+        rest(mut b.state)
+        b.state.stirs += 1
+        settle_scene(mut b.scene, b.state, b.look)
+        b.click(ICON_MID, strip_h() + 25.0)
+        assert(!b.state.side_small())
+    }
+}
+
+test "songs to play and songs ahead go to their own lanes, and the rest to the library" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, innertube.JscUnlock, innertube.SixLine.Canned(""), video.Chip } {
+        provide { http.Client.Stub(.empty()) } {
+            let format = "{\"url\":\"https://media.example.invalid/play?clen=5000\",\"mimeType\":\"audio/webm\",\"bitrate\":1000}"
+            http.ClientStubCtrl.on_post("/youtubei/v1/visitor_id", 200, "{\"responseContext\":{\"visitorData\":\"g1\"}}")
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[$format]}}")
+            http.ClientStubCtrl.on_get("/play", 206, "ab")
+            let l = Lines.open(Launch {})
+            defer l.release()
+            l.hand_out(.Core(.ResolveAndPlay { track_idx: 1, video_id: "p1" }))
+            l.hand_out(.Core(.Prefetch { video_id: "p2" }))
+            l.hand_out(.Core(.FetchNext { video_id: "p1" }))
+            let desk = innertube.Desk {}
+            assert((l.lanes.streams.now.next(mut desk) ?? [])[0] is .StreamResolved { track_idx: 1, .. })
+            assert((l.lanes.streams.ahead.next(mut desk) ?? [])[0] is .StreamResolved { video_id: "p2", .. })
+            assert(l.lanes.library.len() == 1)
+        }
+    }
+}
+
+test "the likes desk loads every page, sends hearts between pages and reports a lost sign in" {
+    provide { std.sys.Host } {
+        let first = std.sys.Fs.read_text("fixtures/likes.json")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, first)
+            http.ClientStubCtrl.on_post("/youtubei/v1/like/like", 200, "{}")
+            let desk = LikesDesk {}
+            let _ = desk.take(.Session(innertube.Account.from_cookie("SAPISID=k")))
+            assert(desk.resting())
+            let _ = desk.take(.Core(.LoadLikes { fresh: false }))
+            assert(!desk.resting())
+            assert(desk.turn_page() is .LikesLoaded { start: true, done: false, .. })
+            assert(desk.take(.Core(.Rate { video_id: "v1", liked: true })) == [core.Msg.LikeSaved { video_id: "v1", liked: true, ok: true }])
+            assert(!desk.resting())
+            assert(desk.turn_page() is .LikesLoaded { start: false, .. })
+        }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 401, "{}")
+            let desk = LikesDesk {}
+            let _ = desk.take(.Core(.LoadLikes { fresh: false }))
+            assert(desk.turn_page() is .LikesFailed)
+            assert(desk.resting())
+        }
+    }
+}
+
+priv fn rest(mut s: State) { for _ in 0u64..600 { s.step_flow(0.016) } }
+
+test "pressing play pours blood that waits for the sound and then runs off" {
+    provide { std.sys.Host } {
+        let s = demo_state("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        let play = Play.From { key: "playlist:0", tracks: s.core.lib.playlists[0].tracks.clone(), at: 0 }
+        on(mut s, .Press { spot: "tile/a", play }, mut cmds)
+        assert(s.core.play.status == .Loading)
+        assert(s.flow.ticking)
+        for _ in 0u64..200 { s.step_flow(0.016) }
+        assert(s.awaited("tile/a"))
+        s.core.play.status = .Playing
+        for _ in 0u64..10 { s.step_flow(0.016) }
+        assert(s.poured("tile/a") && !s.awaited("tile/a"))
+        rest(mut s)
+        assert(!s.flow.busy())
+        on(mut s, .Press { spot: "tile/a", play: .Toggle }, mut cmds)
+        assert(!s.sounding())
+        assert(!s.poured("tile/a"))
+    }
+}
+
+test "a slow card does not take over from a song that was started after it" {
+    provide { std.sys.Host } {
+        let s = demo_state("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        let card = first_card(s)
+        on(mut s, .Press { spot: "c", play: .Card(card.clone()) }, mut cmds)
+        let play = Play.From { key: "playlist:0", tracks: s.core.lib.playlists[0].tracks.clone(), at: 1 }
+        on(mut s, .Press { spot: "r", play }, mut cmds)
+        hear(mut s, .MixLoaded { id: card.id.clone(), tracks: lanes.mix_from_fixture("fixtures") })
+        assert(s.from == "playlist:0")
+        assert(s.core.queue.cursor == 1)
+    }
+}
+
+test "the sidebar edge can be dragged, keeps its width and folds when pushed far" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.send(.Move { x: 272.0, y: 500.0 })
+        b.send(.Down { x: 272.0, y: 500.0 })
+        b.send(.Move { x: 340.0, y: 500.0 })
+        assert(b.state.side_w() == 340.0)
+        assert(b.state.flow.surge > 0.5)
+        b.send(.Up { x: 340.0, y: 500.0 })
+        rest(mut b.state)
+        assert(!b.state.flow.busy())
+        assert(b.state.core.side_w == 340 && b.state.side_w() == 340.0)
+        b.state.drop_side(100.0)
+        assert(b.state.side_w() == SIDE_SMALL)
+        assert(b.state.core.side_w == 340)
+    }
+}
+
+test "folding the sidebar slides instead of jumping" {
+    provide { std.sys.Host } {
+        let s = demo_state("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Core(.ToggleSidebar), mut cmds)
+        assert(s.side_w() == 272.0)
+        for _ in 0u64..8 { s.step_flow(0.016) }
+        assert(s.side_w() < 272.0 && s.side_w() > SIDE_SMALL)
+        assert(s.flow.surge > 0.3)
+        rest(mut s)
+        assert(s.side_w() == SIDE_SMALL && !s.flow.busy())
+    }
+}
+
+test "one click on the vein seeks there" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.click(960.0, 734.0)
+        assert(b.state.held is .None)
+        assert(b.state.core.play.pos_ms == b.state.core.play.dur_ms * 3 / 4)
+    }
+}
+
+test "a folded sidebar names what the pointer is on" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.state.core.side_compact = true
+        b.state.stirs += 1
+        settle_scene(mut b.scene, b.state, b.look)
+        let tip = ui.key("window").child("tip")
+        assert(b.scene.rect_of(tip) is .None)
+        for y in [b.state.nav_top() + 62.0, b.state.side_top() + SIDE_ROW * 0.5] {
+            b.send(.Move { x: 38.0, y })
+            settle_scene(mut b.scene, b.state, b.look)
+            assert(b.scene.rect_of(tip) is .Some(_))
+        }
+        b.send(.Move { x: 600.0, y: 330.0 })
+        settle_scene(mut b.scene, b.state, b.look)
+        assert(b.scene.rect_of(tip) is .None)
+    }
+}
+
+priv fn singing(dir: str) -> State needs { std.sys.Fs } {
+    let s = demo_state(dir)
+    s.core.drawer = .Lyrics
+    demo_timed(mut s, dir)
+    s.core.play.status = .Playing
+    s.now_ns = 1_000_000_000
+    s
+}
+
+priv fn tick(mut s: State, now_ms: u64, pos_ms: u64, mut cmds: ui.Cmds<Msg>) {
+    s.now_ns = now_ms * 1_000_000
+    hear(mut s, .AudioTick { take: s.core.play.take, status: .Playing, pos_ms, dur_ms: 200_000 })
+    s.carry_on(mut cmds)
+}
+
+test "the words follow the song between the ticks of the player" {
+    provide { std.sys.Host } {
+        let s = singing("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        tick(mut s, 1_000, 11_000, mut cmds)
+        assert(s.words.verse == 3)
+        assert(s.words.at == 2.0)
+        assert(s.words.due_ns == 2_004_000_000)
+        s.now_ns = 2_004_000_000
+        on(mut s, .Verse, mut cmds)
+        assert(s.words.verse == 4)
+        assert(s.words.at == 2.0 && s.flow.ticking)
+        for _ in 0u64..100 { s.step_flow(0.016) }
+        assert(s.words.at == 3.0 && !s.words_moving())
+    }
+}
+
+test "the words hold still while paused, jump with a seek and never guess far ahead" {
+    provide { std.sys.Host } {
+        let s = singing("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        tick(mut s, 1_000, 11_500, mut cmds)
+        s.now_ns = 60_000_000_000
+        s.carry_on(mut cmds)
+        assert(s.sung_ms() == 13_000)
+        hear(mut s, .TogglePlay)
+        s.carry_on(mut cmds)
+        assert(s.sung_ms() == 11_500)
+        assert(s.words.verse == 4)
+        on(mut s, .Sing(9), mut cmds)
+        assert(s.core.play.pos_ms == 36_000)
+        assert(s.words.verse == 10)
+    }
+}
+
+test "rolling the words by hand rests for a while and then comes back to the song" {
+    provide { std.sys.Host } {
+        let s = singing("fixtures")
+        let cmds = ui.Cmds.new<Msg>()
+        tick(mut s, 1_000, 11_000, mut cmds)
+        on(mut s, .RightScroll(120.0), mut cmds)
+        assert(s.words.off == 120.0 && !s.words_moving())
+        tick(mut s, 3_000, 13_000, mut cmds)
+        assert(s.words.off == 120.0)
+        tick(mut s, 5_500, 15_500, mut cmds)
+        assert(s.words_moving())
+        for _ in 0u64..200 { s.step_flow(0.016) }
+        assert(s.words.off == 0.0)
+        on(mut s, .RightScroll(-99_999.0), mut cmds)
+        assert(s.words.off > -2_000.0)
+    }
+}
+
+test "a click on a verse sings from there" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.state.core.drawer = .Lyrics
+        demo_timed(mut b.state, "fixtures")
+        b.state.stirs += 1
+        on(mut b.state, .Nothing, mut ui.Cmds.new<Msg>())
+        settle_scene(mut b.scene, b.state, b.look)
+        b.click(1000.0, TOP_H + 56.0 + 620.0 * 0.3 + 54.0 + 27.0)
+        assert(b.state.core.play.pos_ms == 4_000)
+    }
+}
+
+priv fn Bench.reads(mut b: Bench, side: ui.Id) needs { std.sys.Fs } {
+    demo_lyrics(mut b.state, "fixtures")
+    b.redraw()
+    let words = side.child(b.state.core.now_id())
+    assert(b.shows(words) && !b.state.sings() && b.scene.scroll_of(words) == 0.0)
+    let (x, y) = b.middle(words)
+    b.send(.Wheel { x, y, dy: 100.0 })
+    assert(b.scene.scroll_of(words) == 100.0)
+    b.send(.Wheel { x, y, dy: -40.0 })
+    assert(b.scene.scroll_of(words) == 60.0)
+}
+
+test "words without times roll under the wheel and start at the top for every song" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.scene.prefer(.Instant)
+        b.state.core.drawer = .Lyrics
+        let side = ui.key("window").child("all").child("up").child("right").child("sung")
+        b.reads(side)
+        on(mut b.state, .Core(.Next), mut ui.Cmds.new<Msg>())
+        b.reads(side)
+        on(mut b.state, .Stage, mut ui.Cmds.new<Msg>())
+        let side = ui.key("window").child("stage").child("in").child("parts").child("side").child("plain")
+        b.reads(side)
+        on(mut b.state, .Core(.Next), mut ui.Cmds.new<Msg>())
+        b.reads(side)
+    }
+}
+
+test "words with times still follow the song and roll by hand in the big view" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.scene.prefer(.Instant)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut b.state, .Stage, mut cmds)
+        demo_timed(mut b.state, "fixtures")
+        b.state.core.play.status = .Playing
+        tick(mut b.state, 1_000, 11_000, mut cmds)
+        b.redraw()
+        assert(b.state.sings() && !b.state.reads() && b.state.words.verse == 3)
+        b.send(.Wheel { x: 1000.0, y: 400.0, dy: 60.0 })
+        assert(b.state.words.off == 60.0)
+        tick(mut b.state, 5_500, 15_500, mut cmds)
+        assert(b.state.words.verse > 3 && b.state.words_moving())
+    }
+}
+
+test "covers in sight now are fetched before those asked for earlier" {
+    let look = Covers.new(1.0)
+    defer look.close()
+    for i in 0u64..5 { let _ = look.get("https://x/$i", .Small) }
+    let first = look.send_out(2)
+    assert(first.len() == 2 && first[0].url == "https://x/0")
+    let _ = look.get("https://x/new", .Small)
+    assert(look.send_out(2).is_empty())
+    look.landed()
+    let next = look.send_out(2)
+    assert(next.len() == 1 && next[0].url == "https://x/new")
+    look.landed()
+    look.landed()
+    assert(look.send_out(2).len() == 2)
+}
+
+test "a cover is downloaded once, kept on disk, and the oldest are let go" {
+    provide { std.sys.Host } {
+        let cache = "out/test-covers-${std.sys.Clock.now()}"
+        tidy_covers(cache, 8)
+        defer { let _ = std.sys.Fs.remove_tree(cache) ?? {} }
+        let ahead = covers_ahead(.HomeMore { mood: "", shelves: lanes.home_from_fixture("fixtures").shelves.clone() }, 1.0)
+        assert(ahead.len() > 4 && ahead[0].grade == .Small && ahead[ahead.len() - 1].grade == .Big)
+        let shown = [w.clone() for w in ahead if fixture_picture("fixtures", w) is .Some(_)]
+        assert(!shown.is_empty())
+        let bytes = std.sys.Fs.read("fixtures/covers/${cover_key(shown[0].url)}.jpg")?
+        keep_picture(cache, shown[0], bytes)
+        provide { http.Client.Stub(.empty()) } {
+            let p = paint_cover("", cache, shown[0])?
+            assert(p.pixels.len() == shown[0].side.to_u64() * shown[0].side.to_u64() * 4)
+            assert((try paint_cover("", cache, want_of("https://x/none", .Big, 1.0))).ok() is .None)
+        }
+        for i in 0u64..12 { keep_picture(cache, want_of("https://x/$i", .Small, 1.0), bytes) }
+        tidy_covers(cache, 8)
+        assert((std.sys.Fs.list(cache) ?? []).len() == 6)
+    }
+}
+
+priv fn show(mut scene: ui.Scene<Msg>, state: State, look: Covers) -> bool {
+    !(scene.step_with(state, mut ui.FakeShell {}, ui.OutlineText { advance: 7.0 }, { s, mut v => draw(mut v, look, s) }) is .Idle)
+}
+
+priv fn calm(mut scene: ui.Scene<Msg>, mut state: State, look: Covers, mut now: u64) {
+    for _ in 0u64..12 {
+        now += 16_000_000
+        pass(mut scene, mut state, look, .Tick { now_ns: now })
+        if !show(mut scene, state, look) { return }
+    }
+}
+
+priv fn Bench.pass(mut b: Bench, input: ui.Input) { pass(mut b.scene, mut b.state, b.look, input) }
+
+priv fn Bench.calm(mut b: Bench, mut now: u64) { calm(mut b.scene, mut b.state, b.look, mut now) }
+
+priv fn rack_at(rack: u64) -> ui.Id {
+    ui.key("window").child("all").child("up").child("main").child("sheet").child("page").child("rack").index(rack)
+}
+
+priv fn card_at(rack: u64, i: u64) -> ui.Id { rack_at(rack).child("window").child("cells").index(i).index(0) }
+
+priv fn Bench.middle(b: Bench, id: ui.Id) -> (f32, f32) {
+    let .Some(r) = b.scene.rect_of(id) else { return (0.0, 0.0) }
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn covers(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+priv fn Bench.play_button_is_right(b: Bench, id: ui.Id, x: f32, y: f32) -> bool {
+    let .Some(r) = b.scene.rect_of(id) else { return true }
+    let .Some(window) = b.scene.rect_of(rack_at(2).child("window")) else { return true }
+    let on_page = covers(window, x, y) && y > TOP_H && y < 726.0
+    (on_page && covers(r, x, y)) == (b.scene.rect_of(id.child("art").child("p")) is .Some(_))
+}
+
+priv fn Bench.play_buttons_are_right(b: Bench, x: f32, y: f32) -> bool {
+    for i in 0u64..10 { if !b.play_button_is_right(card_at(2, i), x, y) { return false } }
+    true
+}
+
+priv fn dice(mut seed: u64, most: f32) -> f32 {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    (seed / 1000 % 1000).to_f32() / 1000.0 * most
+}
+
+test "the play button of a card shows exactly while the pointer is on it, also after the page moved" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        let (seed, now): (u64, u64) = (7, 1_000_000_000)
+        for i in 0u64..300 {
+            let x = 200.0 + dice(mut seed, 1100.0)
+            let y = 50.0 + dice(mut seed, 690.0)
+            b.pass(.Move { x, y })
+            if i % 3 == 0 { b.pass(.Wheel { x, y, dy: dice(mut seed, 300.0) - 150.0 }) }
+            if i % 7 == 0 { b.pass(.Wheel { x, y, dx: dice(mut seed, 900.0) - 450.0, dy: 0.0 }) }
+            b.calm(mut now)
+            assert(b.play_buttons_are_right(x, y))
+        }
+        b.state.off = b.state.main_most()
+        b.state.unwind()
+        b.send(.Move { x: 0.0, y: 0.0 })
+        let (x, y) = b.middle(card_at(2, 1).child("art"))
+        b.pass(.Move { x, y })
+        b.calm(mut now)
+        assert(b.scene.rect_of(card_at(2, 1).child("art").child("p")) is .Some(_))
+        b.pass(.Move { x: -16.0, y: -16.0 })
+        b.calm(mut now)
+        assert(b.play_buttons_are_right(-16.0, -16.0))
+    }
+}
+
+test "the player keeps being watched until a resumed song really plays" {
+    let h = lanes.Heard { state: .Playing }
+    h.follow(.SetPaused(true))
+    assert(h.busy())
+    h.state = .Paused
+    assert(!h.busy())
+    h.follow(.SetPaused(false))
+    assert(h.busy())
+}
+
+test "the photo in the bar opens the big view and closes it again" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        let photo = ui.key("window").child("low").child("bar").child("parts").child("now").child("photo")
+        let .Some(r) = b.scene.rect_of(photo) else { assert(false); return }
+        let (x, y) = (r.x + 20.0, r.y + 20.0)
+        b.state.core.drawer = .Queue
+        b.click(x, y)
+        assert(b.state.staged())
+        assert(b.state.core.asks.is_empty() && b.state.errands.contains(.Core(.FetchLyrics { video_id: b.state.core.now_id() })))
+        b.click(x, y)
+        assert(b.state.core.drawer == .Queue)
+        b.click(x, y)
+        b.send(.Key { key: .Escape })
+        assert(b.state.core.drawer == .Queue)
+        b.click(x, y)
+        let key: u8 = 'q'
+        b.send(.Key { key: .Char { ch: key.to_u32() } })
+        assert(b.state.staged() && b.state.shows_list())
+        on(mut b.state, .Go(.Liked), mut ui.Cmds.new<Msg>())
+        assert(b.state.core.drawer == .Queue)
+    }
+}
+
+test "a long playlist arrives page by page and its queue grows with it" {
+    provide { std.sys.Host } {
+        let first = std.sys.Fs.read_text("fixtures/likes.json")?
+        let more = std.sys.Fs.read_text("fixtures/likes_more.json")?
+        let desk = lanes.MixDesk {}
+        let s = demo_state("fixtures")
+        s.pending = "PL1"
+        s.core.lib.mix = core.Mix { card: core.Card { id: "PL1" }, loading: true }
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, first)
+            for msg in desk.open("PL1") { hear(mut s, msg.clone()) }
+        }
+        assert(!desk.resting())
+        assert(s.from == "PL1" && s.core.queue.items.len() == 3)
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, more)
+            for msg in desk.turn_page() { hear(mut s, msg.clone()) }
+        }
+        assert(desk.resting())
+        assert(s.core.lib.mix.tracks.len() == 6 && s.core.queue.items.len() == 5)
+        provide { http.Client.Stub(.empty()) } {
+            let hit = desk.open("PL1")
+            assert(http.ClientStubCtrl.requests().is_empty())
+            assert(hit.len() == 1 && hit[0] is .MixLoaded { tracks, .. } && tracks.len() == 6)
+        }
+    }
+}
+
+test "a row of the home page turns by its arrows, slides sideways under the fingers and stops at its ends" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        let (x, y) = b.middle(rack_at(0).child("title").child("on"))
+        b.click(x, y)
+        assert(b.state.slid_to("0") == 2.0)
+        assert(b.state.flow.reel == "0" && b.state.flow.gap == -2.0)
+        rest(mut b.state)
+        assert(b.state.flow.reel.is_empty())
+        b.click(x, y)
+        assert(b.state.slid_to("0") == 2.0)
+        let (left, _) = b.middle(rack_at(0).child("title").child("back"))
+        b.click(left, y)
+        assert(b.state.slid_to("0") == 0.0)
+        b.send(.Wheel { x: 420.0, y: 440.0, dx: 60.0, dy: 8.0 })
+        assert(b.state.slid_to("0") > 0.0 && b.state.off == 0.0)
+        b.send(.Wheel { x: 420.0, y: 440.0, dx: 9_999.0, dy: 0.0 })
+        assert(b.state.slid_to("0") == 2.0)
+        b.send(.Wheel { x: 420.0, y: 440.0, dx: -9_999.0, dy: 0.0 })
+        assert(b.state.slid_to("0") == 0.0)
+    }
+}
+
+priv fn Reel.shown(r: Reel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for col in 0..r.cols() {
+        for row in 0..r.deep { if r.item(col, row) is .Some(at) { out.push(at) } }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+test "every item of a row has one place, whatever its shape, length and width" {
+    for shape in [core.Shape.Cards, core.Shape.Songs, core.Shape.Dial] {
+        for w in [860.0f32, 1280.0, 1900.0] {
+            for count in 1u64..40 {
+                let r = State { w }.reel(shape, count)
+                assert(r.shown() == [i for i in 0..count])
+                assert(r.most() <= r.cols().to_f32())
+            }
+        }
+    }
+}
+
+test "a mood asks for its own home and a second click goes back" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        let mood = b.state.core.lib.moods[1].key.clone()
+        b.click(440.0, 177.0)
+        assert(b.state.core.mood == mood && b.state.core.lib.shelves.is_empty())
+        assert(b.state.errands.contains(.Core(.LoadHome { mood: mood.clone() })))
+        b.click(440.0, 177.0)
+        assert(b.state.core.mood.is_empty())
+        assert(b.state.errands.contains(.Core(.LoadHome { mood: "" })))
+    }
+}
+
+test "the home desk brings every page in turn and ends with the last" {
+    provide { std.sys.Host } {
+        let first = std.sys.Fs.read_text("fixtures/home_own.json")?
+        let more = std.sys.Fs.read_text("fixtures/home_more.json")?
+        let desk = lanes.HomeDesk {}
+        let s = State {}
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, first)
+            for msg in desk.open("") { hear(mut s, msg.clone()) }
+        }
+        assert(!desk.resting() && s.core.lib.shelves.len() == 3)
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, more)
+            for msg in desk.turn_page() { hear(mut s, msg.clone()) }
+        }
+        assert(desk.resting() && s.core.lib.shelves.len() == 4)
+        assert(s.core.lib.shelves[3].title == "Velvet Harbor" && s.core.lib.shelves[3].note == "Similar to")
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 500, "{}")
+            assert(desk.open("")[0] is .NetworkError { .. })
+            assert(desk.resting())
+        }
+    }
+}
+
+test "a signed in library lists only its own playlists" {
+    provide { std.sys.Host } {
+        let s = demo_state("fixtures")
+        s.core.lib.playlists = []
+        assert(s.library_things().len() > 1)
+        s.core.lib.own = [core.Card { id: "PLa", title: "Mine" }]
+        assert(s.library_things().len() == 1 && s.library_things()[0].title == "Mine")
+    }
+}
+
+test "a hidden window hears about the time rarely but about a change at once" {
+    let h = lanes.Heard { state: .Playing, second: 10 }
+    assert(h.tells(.Playing, 11, true) && !h.tells(.Playing, 10, true))
+    assert(!h.tells(.Playing, 29, false) && h.tells(.Playing, 30, false))
+    assert(h.tells(.Ended, 11, false) && h.tells(.Playing, 3, false))
+}
+
+test "changing display scale releases old sign textures" {
+    let look = Covers.new(1.0)
+    defer look.close()
+    look.put_sign(SignWant { name: "play", rgb: TEXT, side: 20 }, ui.ImageId { raw: 7 })
+    assert(look.rescale(1.0).is_empty())
+    let gone = look.rescale(2.0)
+    assert(gone.len() == 1 && gone[0].raw == 7 && look.scale == 2.0)
+}
+
+test "a prepared song that starts to sound is told at once and shown as news" {
+    let h = lanes.Heard { take: 3, state: .Playing }
+    assert(h.hear(5) && h.take == 5 && !h.hear(5))
+    h.follow(.PlayUrl { take: 6, url: "", user_agent: "" })
+    assert(!h.hear(0) && h.take == 6)
+    let s = core.State {}
+    s.play.status = .Playing
+    assert(is_quiet_tick(s, .AudioTick { take: 0, status: .Playing, pos_ms: 0, dur_ms: 0 }))
+    assert(!is_quiet_tick(s, .AudioTick { take: 1, status: .Playing, pos_ms: 0, dur_ms: 0 }))
+}
+
+priv fn ask_for(mut s: State, query: str) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Ask(query.clone()), mut cmds)
+    on(mut s, .AskNow, mut cmds)
+}
+
+priv fn songs_heard(mut s: State, query: str, count: u64) {
+    hear(mut s, .SearchLoaded { query: query.clone(), tracks: [core.Track { id: "s$i", title: "Song $i" } for i in 0..count] })
+}
+
+priv fn found_feed(title: str, mark: str, count: u64) -> core.Feed {
+    core.Feed { title: title.clone(), shape: .Cards, picks: [core.Pick.Card(core.Card { id: "$mark$i", title: "$mark $i" }) for i in 0..count] }
+}
+
+priv fn both_feeds() -> Vec<core.Feed> { [found_feed("Artists and albums", "UC", 12), found_feed("Playlists", "PL", 12)] }
+
+priv fn on_page(name: str) -> ui.Id {
+    ui.key("window").child("all").child("up").child("main").child("sheet").child("page").child(name)
+}
+
+test "a search shows its first shelf over four whole songs, moves none of them, and ends with the next shelf" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        ask_for(mut b.state, "moon")
+        songs_heard(mut b.state, "moon", 20)
+        let top = b.state.page(20).top_of_row(0)
+        hear(mut b.state, .SearchFound { query: "moon", shelves: both_feeds(), fault: "" })
+        assert(b.state.page(20).top_of_row(0) == top && top + ROW * 4.0 <= b.state.main_h())
+        settle_scene(mut b.scene, b.state, b.look)
+        let (_, shelf) = b.middle(on_page("titles").child("top").child("window"))
+        let (_, song) = b.middle(on_page("song").index(0))
+        assert(shelf < song)
+        b.send(.Wheel { x: 420.0, y: 500.0, dy: 99_999.0 })
+        let (x, y) = b.middle(card_at(0, 0).child("t"))
+        b.click(x, y)
+        assert(b.state.core.lib.mix.card.id == "PL0")
+    }
+}
+
+test "a search without songs waits for its shelves before it says that nothing was found" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        ask_for(mut b.state, "moon")
+        songs_heard(mut b.state, "moon", 0)
+        settle_scene(mut b.scene, b.state, b.look)
+        assert(b.scene.rect_of(on_page("head").child("bare").child("in").child("w")) is .None)
+        hear(mut b.state, .SearchFound { query: "moon", shelves: [], fault: "" })
+        settle_scene(mut b.scene, b.state, b.look)
+        assert(b.scene.rect_of(on_page("head").child("bare").child("in").child("w")) is .Some(_))
+    }
+}
+
+test "a page rolled to its end stays within it when no shelves come and when the search is cleared" {
+    let s = State { w: 1280.0, h: 820.0 }
+    ask_for(mut s, "moon")
+    songs_heard(mut s, "moon", 20)
+    on(mut s, .Scroll(99_999.0), mut ui.Cmds.new<Msg>())
+    let was = s.off
+    hear(mut s, .SearchFound { query: "moon", shelves: [], fault: "" })
+    assert(was > 0.0 && s.off <= s.main_most())
+    on(mut s, .ClearAsk, mut ui.Cmds.new<Msg>())
+    assert(s.off == 0.0)
+}
+
+test "a new search opens its shelves from their start and leaves those of the home page" {
+    let s = State { w: 1280.0, h: 820.0 }
+    s.turn("0", 1.0)
+    ask_for(mut s, "moon")
+    hear(mut s, .SearchFound { query: "moon", shelves: both_feeds(), fault: "" })
+    s.turn("find0", 3.0)
+    ask_for(mut s, "rain")
+    hear(mut s, .SearchFound { query: "rain", shelves: both_feeds(), fault: "" })
+    assert(s.slid_to("find0") == 0.0 && s.slid_to("0") == 1.0)
+}
+
+test "asking again while a search runs keeps its shelves and asks nothing twice" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    ask_for(mut s, "moon")
+    hear(mut s, .SearchFound { query: "moon", shelves: both_feeds(), fault: "" })
+    s.errands = []
+    on(mut s, .AskNow, mut cmds)
+    assert(s.core.lib.found.len() == 2 && s.errands.is_empty())
+    ask_for(mut s, "rain")
+    songs_heard(mut s, "rain", 0)
+    s.errands = []
+    on(mut s, .AskNow, mut cmds)
+    assert(s.errands.is_empty())
+}
+
+priv layer Unwatched: lanes.Front {
+    fn ring() {}
+    fn seen() -> bool { false }
+}
+
+priv fn catalog_news(query: str) -> Vec<core.Msg> needs { http.Client, std.tasks.Tasks, lanes.Front } {
+    let queries = std.sync.Channel.unbounded<str>()
+    let inbox = std.sync.Channel.unbounded<core.Msg>()
+    let _ = queries.try_send(query.clone())
+    std.sync.Channel.close(queries)
+    lanes.catalog_worker(queries, inbox)
+    let news: Vec<core.Msg> = []
+    let _ = inbox.drain(mut news)
+    std.sync.Channel.release(move queries)
+    std.sync.Channel.release(move inbox)
+    news
+}
+
+test "a lookup that fails late says nothing over a newer search or a loading home page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Unwatched, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 503 }))
+        let late = catalog_news("moon")
+        let s = State {}
+        ask_for(mut s, "moon")
+        ask_for(mut s, "rain")
+        hear(mut s, .SearchFailed("rain"))
+        s.core.home_loading = true
+        for msg in late { hear(mut s, msg.clone()) }
+        assert(!late.is_empty() && s.core.toast == "Search failed" && s.core.home_loading)
+    }
+}
+
+test "a guest signs in from the foot of the youtube guide" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.knows(.Out)
+        b.state.calm = true
+        on(mut b.state, .Tube(.Switch), mut ui.Cmds.new<Msg>())
+        b.redraw()
+        let foot = guide_id().child("foot").child("r")
+        assert(b.state.foot_standing().title == "Sign in")
+        b.press(foot.child("enter"))
+        assert(b.state.errands == [Errand.SignIn] && standing(b.state).title == "Signing in")
+        assert(!b.shows(foot.child("enter")) && b.shows(foot.child("me")))
+        b.knows(.In)
+        assert(b.state.foot_standing().title == "Signed in" && b.state.foot_standing().note == "Google account")
+        hear(mut b.state, .ProfileFound(core.Profile { name: "Sample Listener", handle: "@samplelistener" }))
+        b.redraw()
+        assert(b.state.foot_standing().title == "Sample Listener" && b.state.foot_standing().note == "@samplelistener")
+        assert(b.shows(foot.child("me").child("face")))
+        b.press(foot.child("me").child("exit"))
+        assert(b.state.leaving && b.shows(foot.child("leaving").child("stay")))
+        b.press(foot.child("leaving").child("leave"))
+        assert(b.state.errands == [Errand.SignOut])
+    }
+}
+
+test "the long youtube guide unfolds with a press and draws only what is in sight" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.state.tube.on = true
+        b.state.tube.kept.follows = [core.Video { id: "UC$i", kind: .Channel, title: "Channel $i" } for i in 0..90]
+        b.redraw()
+        let list = guide_id().child("list")
+        assert(b.shows(list.index(16).child("more")) && !b.shows(list.index(40)))
+        b.press(list.index(16).child("more"))
+        assert(b.state.guide_rows().contains(.Channel(89)))
+        b.state.tube.guide_off = b.state.guide_deep()
+        b.redraw()
+        assert(!b.shows(list.index(16)) && b.shows(list.index(b.state.guide_rows().len() + 1)))
+    }
+}
+
+test "the switch and the logo answer the mouse, and a page under the crossing does not" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.click(b.state.spread().switch_x + 40.0, TOP_H * 0.5)
+        assert b.state.tube.on
+        b.state.tube.here.spot = Spot { kind: .Found, id: "cats" }
+        b.click(80.0, strip_h() + 24.0)
+        assert b.state.tube.here.spot.kind == .Home
+        let page = b.state.page_key()
+        b.click(120.0, 500.0)
+        assert b.state.page_key() == page && b.state.tube.on
+        b.click(ICON_MID, strip_h() + 25.0)
+        assert b.state.core.side_compact
+        b.click(b.state.spread().switch_x + b.state.seg_w(true) + 40.0, TOP_H * 0.5)
+        assert !b.state.tube.on
+    }
+}
+
+test "typing goes to the search field of the side in view" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.state.tube.on = true
+        settle_scene(mut b.scene, b.state, b.look)
+        b.chord('l')
+        b.send(.Commit { text: "cats" })
+        assert b.state.tube.ask == "cats" && b.state.ask.is_empty()
+    }
+}
+
+priv fn aside_id() -> ui.Id { ui.key("window").child("aside").child("out").child("in") }
+
+priv fn Bench.narrow(mut b: Bench, tube: bool) {
+    b.state.calm = true
+    b.state.tube.on = tube
+    b.scene = ui.Scene.open<Msg>(1024, 700.0, 820.0)
+    b.state.w = 700.0
+    b.redraw()
+    b.click(ICON_MID, strip_h() + 25.0)
+    b.redraw()
+}
+
+test "the laid out column of either side answers the mouse and shuts on a click beside it" {
+    provide { std.sys.Host } {
+        for tube in [true, false] {
+            let b = Bench.open()
+            defer b.close()
+            b.state.tube.kept.follows = [core.Video { id: "UC$i", kind: .Channel, title: "Channel $i" } for i in 0..9]
+            b.narrow(tube)
+            assert b.state.laid_out() && b.shows(aside_id().child(if tube { "guide" } else { "side" }))
+            b.send(.Wheel { x: 120.0, y: 500.0, dy: 40.0 })
+            assert b.state.off == 0.0 && b.state.tube.here.off == 0.0
+            assert (if tube { b.state.tube.guide_off } else { b.state.side_off }) > 0.0
+            b.send(.Wheel { x: 600.0, y: 500.0, dy: 40.0 })
+            assert b.state.off == 0.0
+            b.click(600.0, 500.0)
+            assert !b.state.aside && b.state.page_key() == "home"
+            b.click(ICON_MID, strip_h() + 25.0)
+            b.click(ICON_MID, strip_h() + 25.0)
+            assert !b.state.aside
+        }
+    }
+}
+
+test "escape shuts the laid out column and the player bar below it still works" {
+    provide { std.sys.Host } {
+        for tube in [true, false] {
+            let b = Bench.open()
+            defer b.close()
+            b.narrow(tube)
+            assert b.state.aside
+            b.send(.Key { key: .Escape })
+            assert !b.state.aside && b.state.tube.on == tube
+            b.send(.Key { key: ch('b') })
+            assert b.state.aside
+            b.send(.Key { key: ch('b') })
+            assert !b.state.aside && !b.state.core.side_compact
+        }
+        let b = Bench.open()
+        defer b.close()
+        b.narrow(false)
+        let was = b.state.sounding()
+        b.press(ui.key("window").child("low").child("bar").child("parts").child("mid").child("transport").child("play"))
+        assert b.state.sounding() != was
+    }
+}
+
+test "a press in the laid out column goes there" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.narrow(false)
+        b.press(aside_id().child("side").child("nav").child("liked"))
+        assert b.state.core.page == .Liked && !b.state.aside
+        b.narrow(true)
+        b.press(aside_id().child("guide").child("list").index(5).child("past"))
+        assert b.state.tube.here.spot.kind == .Past && !b.state.aside
+    }
+}
+
+test "the arrow keys skip as far as the settings say on both sides" {
+    provide { std.sys.Host } {
+        for tube in [true, false] {
+            let b = Bench.open()
+            defer b.close()
+            b.state.prefs.skip_seconds = 10
+            b.state.tube.on = tube
+            b.state.core.tube.on = tube
+            b.state.core.play.pos_ms = 40_000
+            b.redraw()
+            b.send(.Key { key: .Right })
+            assert b.state.core.play.pos_ms == 50_000
+            b.send(.Key { key: .Left })
+            assert b.state.core.play.pos_ms == 40_000
+        }
+    }
+}
+
+test "a folded guide names what the pointer is on" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.state.tube.on = true
+        b.state.core.side_compact = true
+        b.redraw()
+        b.send(.Move { x: 38.0, y: b.state.guide_top() + 62.0 })
+        b.redraw()
+        assert b.shows(ui.key("window").child("tip"))
+    }
+}
+
+test "a search row leaves out the description when the words would not fit" {
+    let x = core.Video { by: "Someone", about: "What it is" }
+    assert !has_about_room(x, 2, 113.0) && has_about_room(x, 1, 113.0) && has_about_room(x, 2, 135.0)
+}
+
+test "the mouse opens downloads from the sidebar on both sides" {
+    provide { std.sys.Host } {
+        let b = Bench.open()
+        defer b.close()
+        b.click(100.0, 196.0)
+        assert(b.state.core.page == .Saved)
+        b.state.tube.on = true
+        b.redraw()
+        b.click(100.0, 322.0)
+        assert(b.state.tube.here.spot.kind == .Saved)
+        b.click(100.0, 154.0)
+        assert(b.state.tube.here.spot.kind == .Shorts)
+    }
+}

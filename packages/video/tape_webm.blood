@@ -1,0 +1,151 @@
+namespace video
+
+priv const SEGMENT: u64 = 0x18538067
+priv const INFO: u64 = 0x1549A966
+priv const TRACKS: u64 = 0x1654AE6B
+priv const CUES: u64 = 0x1C53BB6B
+priv const CLUSTER: u64 = 0x1F43B675
+priv const MILLION: u64 = 1_000_000
+priv const STEP_MOST: u64 = 1_000_000_000
+priv const TICKS_ROOM: u64 = 1 << 32
+priv const DAY_US: f64 = 86_400_000_000.0
+
+priv fn number(d: [u8], e: mkv.Element) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(e.size, 8) { n = n << 8 | d[e.at + i].to_u64() }
+    n
+}
+
+priv fn real(d: [u8], e: mkv.Element) -> f64 {
+    if e.size == 4 { return std.f32.from_bits(std.bytes.load_u32_be(d, e.at)).to_f64() }
+    if e.size == 8 { return std.f64.from_bits(std.bytes.load_u64_be(d, e.at)) }
+    0.0
+}
+
+priv fn parts_of(d: [u8], from: u64, end: u64) -> Vec<mkv.Element> {
+    let out: Vec<mkv.Element> = []
+    let at = from
+    while at < end {
+        let .Some(e) = mkv.element_at(d, at) else { break }
+        if !e.fits(end) { break }
+        out.push(e)
+        at = e.end()
+    }
+    out
+}
+
+priv fn part(d: [u8], within: mkv.Element, id: u64) -> Option<mkv.Element> {
+    for e in parts_of(d, within.at, within.end()) { if e.id == id { return .Some(e) } }
+    .None
+}
+
+priv fn number_in(d: [u8], within: mkv.Element, id: u64, usual: u64) -> u64 {
+    if part(d, within, id) is .Some(e) { number(d, e) } else { usual }
+}
+
+priv fn Tape.read_info(mut t: Tape, d: [u8], info: mkv.Element) {
+    t.step = std.num.clamp(number_in(d, info, 0x2AD7B1, MILLION), 1, STEP_MOST)
+    if part(d, info, 0x4489) is .Some(e) {
+        let us = real(d, e) * t.step.to_f64() / 1000.0
+        if us > 0.0 && us < DAY_US { t.dur_us = us.to_i64() }
+    }
+}
+
+priv fn Tape.read_tracks(mut t: Tape, d: [u8], tracks: mkv.Element) fails { Unreadable } {
+    let .Some(track) = part(d, tracks, 0xAE) else { fail Unreadable {} }
+    let .Some(name) = part(d, track, 0x86) else { fail Unreadable {} }
+    if !d[name.at..name.end()].eq(b"V_VP9") { fail Unreadable {} }
+    let .Some(video) = part(d, track, 0xE0) else { fail Unreadable {} }
+    t.width = number_in(d, video, 0xB0, 0)
+    t.height = number_in(d, video, 0xBA, 0)
+}
+
+priv fn Tape.read_cues(mut t: Tape, d: [u8], cues: mkv.Element, base: u64, end: u64) {
+    for cue in parts_of(d, cues.at, cues.end()) {
+        let .Some(place) = part(d, cue, 0xB7) else { continue }
+        let from = base + std.num.min(number_in(d, place, 0xF1, 0), end)
+        let start_us = (std.num.min(number_in(d, cue, 0xB3, 0), TICKS_ROOM) * t.step / 1000).to_i64()
+        if !t.pieces.is_empty() { t.pieces[t.pieces.len() - 1].to = from }
+        t.pieces.push(Piece { from, to: end, start_us })
+    }
+}
+
+priv fn segment_of(d: [u8]) -> Option<mkv.Element> {
+    let .Some(head) = mkv.element_at(d, 0) else { return .None }
+    let .Some(segment) = mkv.element_at(d, head.end()) else { return .None }
+    if segment.id == SEGMENT { .Some(segment) } else { .None }
+}
+
+fn read_webm(d: [u8], total: u64) -> Option<Tape> fails { Unreadable } {
+    let .Some(segment) = segment_of(d) else { return .None }
+    let t = Tape { codec: .Vp9, step: MILLION, timescale: SECOND }
+    let end = if segment.unknown { total } else { std.num.min(segment.end(), total) }
+    let at = segment.at
+    while at < d.len() {
+        let .Some(e) = mkv.element_at(d, at) else { return .None }
+        if e.id == CLUSTER { fail Unreadable {} }
+        if !e.fits(d.len()) { return .None }
+        if e.id == INFO { t.read_info(d, e) }
+        if e.id == TRACKS { t.read_tracks(d, e)? }
+        if e.id == CUES {
+            t.read_cues(d, e, segment.at, end)
+            return .Some(move t)
+        }
+        at = e.end()
+    }
+    .None
+}
+
+priv fn Tape.add_block(t: Tape, mut out: Vec<Sample>, d: [u8], b: mkv.Element, cluster_ticks: i64) {
+    if b.size < 4 { return }
+    let raw = std.bytes.load_u16_be(d, b.at + 1).to_i64()
+    let late = if raw >= 32768 { raw - 65536 } else { raw }
+    let us = (cluster_ticks + late) * t.step.to_i64() / 1000
+    out.push(Sample { at: b.at + 4, len: b.size - 4, us })
+}
+
+priv fn Tape.read_cluster(t: Tape, mut out: Vec<Sample>, d: [u8], from: u64, end: u64) {
+    let ticks: i64 = 0
+    for e in parts_of(d, from, end) {
+        if e.id == 0xE7 { ticks = std.num.min(number(d, e), TICKS_ROOM).to_i64() }
+        if e.id == 0xA3 { t.add_block(mut out, d, e, ticks) }
+        if e.id == 0xA0 && part(d, e, 0xA1) is .Some(b) { t.add_block(mut out, d, b, ticks) }
+    }
+}
+
+priv fn Tape.ivf_head(t: Tape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("DKIF")
+    out.push_u16_le(0)
+    out.push_u16_le(32)
+    out.push_str("VP90")
+    out.push_u16_le(t.width.to_u16())
+    out.push_u16_le(t.height.to_u16())
+    out.push_u32_le(SECOND.to_u32())
+    out.push_u32_le(1)
+    out.push_u64_le(0)
+    out
+}
+
+fn Tape.list_webm(t: Tape, d: [u8]) -> Vec<Sample> fails { Unreadable } {
+    let out: Vec<Sample> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let .Some(e) = mkv.element_at(d, at) else { break }
+        let end = if e.unknown || !e.fits(d.len()) { d.len() } else { e.end() }
+        if e.id == CLUSTER { t.read_cluster(mut out, d, e.at, end) }
+        at = end
+    }
+    if out.is_empty() { fail Unreadable {} }
+    out
+}
+
+fn Tape.pack_ivf(t: Tape, d: [u8], samples: Vec<Sample>) -> std.bytes.Bytes {
+    let out = t.ivf_head()
+    for s in samples {
+        out.push_u32_le(s.len.to_u32())
+        out.push_u64_le(s.us.to_u64())
+        out.push_bytes(d[s.at..s.at + s.len])
+    }
+    out
+}

@@ -1,0 +1,179 @@
+namespace gui
+
+pub const MINI_FOOT: f32 = 64.0
+pub const MINI_GAP: f32 = 20.0
+priv const FLOAT_GAP: f32 = 24.0
+priv const FLOAT_LEAST: f32 = 240.0
+priv const FLOAT_MOST: f32 = 0.9
+priv const SAME_SHAPE: f32 = 0.01
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Main, Float }
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Away, Stage, Watch, Mini, Float }
+
+@derive(Copy, Eq, Show)
+pub enum Corner { Middle, TopLeft, TopRight, LowLeft, LowRight }
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Frame { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+@derive(Copy, Eq)
+pub struct Grab { pub corner: Corner, pub px: f32, pub py: f32, pub frame: Frame }
+
+@derive(Copy, Eq)
+pub enum PipMsg {
+    Shut,
+    Home,
+    Over(bool),
+    Pull(Corner),
+    Let,
+    Sized { w: f32, h: f32, scale: f32 },
+    Drop,
+}
+
+pub struct Floating {
+    pub w: f32 = 400.0
+    pub h: f32 = 225.0
+    pub scale: f32 = 1.0
+    pub frame: Frame = Frame {}
+    pub last: Option<Frame> = .None
+    pub shape: f32 = 0.0
+    pub over: bool = false
+    pub pull: Corner = .Middle
+    pub pulling: bool = false
+    pub grab: Option<Grab> = .None
+    pub ready: bool = false
+    pub dressed: bool = false
+    pub home: bool = false
+    pub at: Pane = .Main
+}
+
+pub fn State.screen(s: State) -> Screen {
+    if !s.tube.on { return if s.staged() { .Stage } else { .Away } }
+    if s.shows_video() && !s.hides_reel() { s.video_screen() } else { .Away }
+}
+
+priv fn State.shows_video(s: State) -> bool { s.core.tube.on && !s.core.now_id().is_empty() }
+
+priv fn State.video_screen(s: State) -> Screen {
+    if s.tube.pip { return .Float }
+    if s.tube.here.is_film() { .Watch } else { .Mini }
+}
+
+pub fn State.mini_size(s: State) -> (f32, f32) {
+    let w = std.f32.round(std.f32.clamp(s.prefs.mini_width.to_f32(), 200.0, std.f32.max(s.tube_w() * 0.6, 200.0)))
+    (w, std.f32.round(w * 9.0 / 16.0))
+}
+
+pub fn State.mini_room(s: State) -> f32 {
+    if s.screen() != .Mini { return 0.0 }
+    let (_, h) = s.mini_size()
+    h + MINI_FOOT + MINI_GAP
+}
+
+pub fn State.film_shape(s: State) -> f32 { if s.film.wide == 0 || s.film.high == 0 { 16.0 / 9.0 } else { s.film.wide.to_f32() / s.film.high.to_f32() } }
+
+fn shaped(longest: f32, shape: f32) -> (f32, f32) {
+    if shape >= 1.0 { (std.f32.round(longest), std.f32.round(longest / shape)) } else { (std.f32.round(longest * shape), std.f32.round(longest)) }
+}
+
+priv fn overlaps(a: Frame, b: Frame) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+fn first_frame(area: Frame, last: Option<Frame>, longest: f32, shape: f32, up: bool) -> Frame {
+    if last is .Some(f) && overlaps(f, area) { return reshaped(f, shape, area) }
+    let (w, h) = shaped(longest, shape)
+    Frame { x: std.f32.round(area.x + area.w - w - FLOAT_GAP), y: std.f32.round(if up { area.y + FLOAT_GAP } else { area.y + area.h - h - FLOAT_GAP }), w, h }
+}
+
+fn reshaped(f: Frame, shape: f32, area: Frame) -> Frame {
+    let (w, h) = shaped(std.f32.max(f.w, f.h), shape)
+    let right = f.x + f.w * 0.5 > area.x + area.w * 0.5
+    let far = f.y + f.h * 0.5 > area.y + area.h * 0.5
+    Frame { x: if right { f.x + f.w - w } else { f.x }, y: if far { f.y + f.h - h } else { f.y }, w, h }
+}
+
+priv fn Corner.is_left(c: Corner) -> bool { c is .TopLeft | .LowLeft }
+
+priv fn Corner.is_low(c: Corner) -> bool { c is .LowLeft | .LowRight }
+
+priv fn Grab.growth(g: Grab, px: f32, py: f32) -> f32 {
+    let across = if g.corner.is_left() { g.px - px } else { px - g.px }
+    let along = (if g.corner.is_low() { g.py - py } else { py - g.py }) * g.frame.w / g.frame.h
+    if across.abs() > along.abs() { across } else { along }
+}
+
+fn Grab.moved(g: Grab, px: f32, py: f32, area: Frame) -> Frame {
+    let f = g.frame
+    if g.corner == .Middle || f.h <= 0.0 { return Frame { x: std.f32.round(f.x + px - g.px), y: std.f32.round(f.y + py - g.py), ..f } }
+    let shape = f.w / f.h
+    let least = if shape >= 1.0 { FLOAT_LEAST } else { FLOAT_LEAST * shape }
+    let most = std.f32.max(std.f32.min(area.w * FLOAT_MOST, area.h * FLOAT_MOST * shape), least)
+    let w = std.f32.round(std.f32.clamp(f.w + g.growth(px, py), least, most))
+    let h = std.f32.round(w / shape)
+    Frame { x: if g.corner.is_left() { f.x + f.w - w } else { f.x }, y: if g.corner.is_low() { f.y + f.h - h } else { f.y }, w, h }
+}
+
+fn State.wants_new_shape(s: State) -> bool {
+    if s.film.wide == 0 || s.floating.pulling { return false }
+    (s.film_shape() - s.floating.shape).abs() > SAME_SHAPE
+}
+
+priv fn shut_pip(mut s: State) {
+    s.tube.pip = false
+    if s.sounding() { tell_core(mut s, .TogglePlay) }
+}
+
+priv fn drop_video(mut s: State) { if s.core.tube.on { tell_core(mut s, .TradeSides) } }
+
+priv fn come_home(mut s: State) {
+    s.tube.pip = false
+    s.floating.home = true
+    s.show_watch(s.tube.watch.video.clone())
+}
+
+priv fn State.size_float(mut s: State, w: f32, h: f32, scale: f32) {
+    s.floating.w = w
+    s.floating.h = h
+    s.floating.scale = scale
+}
+
+fn on_pip(mut s: State, told: PipMsg) {
+    match told {
+        .Shut => shut_pip(mut s)
+        .Home => come_home(mut s)
+        .Drop => drop_video(mut s)
+        .Sized { w, h, scale } => s.size_float(w, h, scale)
+        other => on_float_hand(mut s, other)
+    }
+}
+
+priv fn on_float_hand(mut s: State, told: PipMsg) {
+    match told {
+        .Over(on) => {
+            s.floating.over = on
+            if on { s.peek.pointer.set(NOWHERE) }
+        }
+        .Pull(corner) => {
+            s.floating.pull = corner
+            s.floating.grab = .None
+            s.floating.pulling = true
+        }
+        _ => s.floating.pulling = false
+    }
+}
+
+fn flip_pip(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_reel() { return s.core.toast = "Shorts play on their own page only" }
+    if !s.tube.pip && s.screen() == .Away { return s.core.toast = "Play a video first" }
+    close_broad(mut s, mut cmds)
+    s.tube.pip = !s.tube.pip
+    s.tube.player.menu = .Shut
+}
+
+fn State.settle_pip(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.tube.on && s.film.broad && !s.tube.here.is_film() { close_broad(mut s, mut cmds) }
+    if s.tube.pip && s.screen() != .Float { s.tube.pip = false }
+}

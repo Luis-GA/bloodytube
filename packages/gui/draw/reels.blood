@@ -1,0 +1,68 @@
+namespace gui
+
+priv const ROUND: f32 = 48.0
+
+priv fn draw_round(mut v: ui.View<Msg>, look: Covers, key: str, name: str, label: str, count: str, move msg: Msg) {
+    v.col(key, ui.Box { w: px(REEL_BUTTONS), h: px(if count.is_empty() { ROUND } else { ROUND + 22.0 }), gap: 3.0, align: .Center }) { v =>
+        press_box(mut v, "c", ui.Box { w: px(ROUND), h: px(ROUND) }, label, capsule(CHIP, CHIP_OVER), msg) { v =>
+            v.spacer("s", px(13.0), px(1.0))
+            sign(mut v, look, "i", name, 22.0, 21.0, PALE)
+        }
+        if !count.is_empty() { v.text_box("n", count, .Fill, px(18.0), v.style(ui.Style { color: .Some(ink(PALE)), font: ui.Font.aligned(12.5, MEDIUM, .Center) })) }
+    }
+}
+
+priv fn draw_reel_votes(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let liked = s.likes_video(s.tube.playing)
+    draw_round(mut v, look, "like", if liked { "thumbed" } else { "thumb" }, if liked { "Remove the like" } else { "Like this Short" }, s.tube.watch.likes, .Tube(.Like))
+    draw_round(mut v, look, "talk", "chat", "Description and comments", "", .Tube(.Beside))
+    draw_round(mut v, look, "share", "share", "Copy the link", "", .Tube(.Player(.Share)))
+    let m = s.save_mark(.Videos, s.tube.playing, .Save(.Video(s.shown_video())))
+    draw_round(mut v, look, "save", m.sign, m.label, "", m.msg.clone())
+}
+
+priv fn draw_reel_buttons(mut v: ui.View<Msg>, look: Covers, s: State, h: f32) {
+    v.col("side", ui.Box { w: px(REEL_BUTTONS), h: px(h), gap: 14.0, align: .End, justify: .End }) { v =>
+        if !s.reel_beside() { draw_reel_votes(mut v, look, s) }
+        if s.tube.here.at > 0 { draw_round(mut v, look, "up", "up", "Previous Short", "", .Tube(.Reel(-1))) }
+        draw_round(mut v, look, "down", "down", "Next Short", "", .Tube(.Reel(1)))
+    }
+}
+
+priv fn draw_reel_wait(mut v: ui.View<Msg>, s: State) {
+    v.col("wait", ui.Box { h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { v =>
+        if s.tube.here.loading { return spinner(mut v, "w", 48.0, GREY) }
+        let bad = s.tube.here.trouble
+        word(mut v, "n", if bad.is_empty() { "There are no Shorts to show here" } else { bad }, type_of(16.0, MEDIUM, GREY))
+        draw_chip(mut v, "again", "Try again", false, 36.0, .Tube(.Retry))
+    }
+}
+
+priv fn draw_reel_player(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let (w, h) = s.reel_size()
+    v.row("reel", ui.Box { w: px(w + REEL_BUTTONS), h: px(h), gap: 0.0 }) { v =>
+        draw_player(mut v, look, s, w, h, 14.0)
+        draw_reel_buttons(mut v, look, s, h)
+    }
+    rolls(mut v) { dy => .Tube(.Wheel(dy)) }
+}
+
+priv fn draw_reel_panel(mut v: ui.View<Msg>, look: Covers, s: State, bare_back: bool) {
+    let st = ui.Style { radius: 14.0, clip_children: true, bg: if bare_back { .None } else { .Some(ink(RAISED)) } }
+    let edge: f32 = if bare_back { 0.0 } else { 14.0 }
+    v.row("told", ui.Box { w: px(s.reel_panel_w() + edge * 2.0), h: .Fill, pad: ui.Insets.xy(edge, 0.0), style: v.style(st) }) { v => draw_left(mut v, look, s) }
+    rolls(mut v) { dy => .Scroll(dy) }
+}
+
+fn draw_reels(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.tube.here.items.is_empty() { return draw_reel_wait(mut v, s) }
+    let beside = s.reel_beside()
+    v.row("reels", ui.Box { h: .Fill, gap: 0.0, pad: pad(s.reel_x(), 0.0, 0.0, 0.0) }) { v =>
+        draw_reel_player(mut v, look, s)
+        if !beside { return }
+        v.spacer("g", px(GAP), px(1.0))
+        draw_reel_panel(mut v, look, s, true)
+    }
+    if beside || !s.tube.reels.open { return }
+    v.row("above", ui.Box { h: .Fill, justify: .End, pad: pad(0.0, 0.0, REEL_BUTTONS + GAP, REEL_GAP) }) { v => draw_reel_panel(mut v, look, s, false) }
+}

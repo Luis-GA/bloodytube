@@ -1,0 +1,25 @@
+namespace gui
+
+priv fn draw_hint(mut v: ui.View<Msg>, look: Covers, s: State, i: u64) {
+    let st = ui.Style { bg: .Some(white(if s.hints.at == i.to_i64() { 0.12 } else { 0.0 })), hover_bg: .Some(white(0.08)) }
+    press_box(mut v, "hint$i", ui.Box { h: px(HINT_ROW) }, s.hints.list[i], st, .Hint(.Take(i))) { v =>
+        v.spacer("s", px(16.0), px(1.0))
+        sign(mut v, look, "i", "search", 20.0, 17.0, DIM)
+        v.spacer("g", px(12.0), px(1.0))
+        line(mut v, "t", s.hints.list[i], .Fill, type_of(15.5, MEDIUM, TEXT))
+        v.spacer("e", px(14.0), px(1.0))
+    }
+}
+
+fn draw_hints(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if !s.hints_shown() { return }
+    let at = s.spread()
+    let n = s.hints.list.len()
+    put(mut v, "off-hints", 0.0, TOP_H, s.w, s.h - TOP_H) { v => unseen(mut v, "b", "Close the suggestions", bare(), .Hint(.Shut)) }
+    let st = ui.Style { radius: 14.0, clip_children: true, bg: .Some(ink(0x211b1d)), border_w: 1.0, border: .Some(white(0.14)), shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.6 }
+    put(mut v, "hints", at.ask_x, TOP_H - 4.0, at.ask_w, n.to_f32() * HINT_ROW + 16.0) { v =>
+        v.col("list", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets.xy(0.0, 8.0), style: v.style(st) }) { v =>
+            for i in 0..n { draw_hint(mut v, look, s, i) }
+        }
+    }
+}

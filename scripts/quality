@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+cd "$(dirname "$0")/.." || exit 1
+
+GATE_ON_HOST="${GATE_ON_HOST:-0}"
+SRC_DIR="${SRC_DIR:-packages}"
+
+in_container() {
+  [ -n "${LEAN_CODE_IN_CONTAINER:-}" ] || [ -f /.dockerenv ] || [ -f /run/.containerenv ]
+}
+
+has_devcontainer() {
+  [ -f .devcontainer/devcontainer.json ] || [ -f .devcontainer.json ]
+}
+
+rerun_in_container() {
+  if ! command -v devcontainer >/dev/null; then
+    echo "quality: FAIL (the repo has a dev container but the devcontainer CLI is missing: npm install -g @devcontainers/cli)"
+    exit 1
+  fi
+  devcontainer up --workspace-folder . >/dev/null || { echo "quality: FAIL (devcontainer up failed)"; exit 1; }
+  exec devcontainer exec --workspace-folder . --remote-env LEAN_CODE_IN_CONTAINER=1 scripts/quality "$@"
+}
+
+if [ "$GATE_ON_HOST" != 1 ] && has_devcontainer && ! in_container; then
+  rerun_in_container "$@"
+fi
+
+turn_start() {
+  cat "$(git rev-parse --git-path lean-code-turn)" 2>/dev/null
+}
+
+is_ancestor() {
+  [ -n "$1" ] && git merge-base --is-ancestor "$1" HEAD 2>/dev/null
+}
+
+trunk_fork() {
+  local trunk
+  trunk="$(git symbolic-ref -q --short refs/remotes/origin/HEAD)" || return 1
+  git merge-base HEAD "$trunk"
+}
+
+base_commit() {
+  [ -n "${QUALITY_BASE:-}" ] && git merge-base HEAD "$QUALITY_BASE" 2>/dev/null && return
+  is_ancestor "$(turn_start)" && { turn_start; return; }
+  trunk_fork 2>/dev/null && return
+  git rev-parse -q --verify HEAD || git hash-object -t tree /dev/null
+}
+
+quoted() {
+  while IFS= read -r file; do printf '%q ' "$file"; done
+}
+
+present_files() {
+  { git diff --name-only --no-renames --diff-filter=d "$BASE"; git ls-files -o --exclude-standard; } 2>/dev/null | grep -v '^vendor/' | sort -u
+}
+
+removed_files() {
+  git diff --name-only --no-renames --diff-filter=D "$BASE" 2>/dev/null
+}
+
+BASE=""
+REMOVED=""
+COMPLEXITY_SCOPE=""
+if [ "${1:-}" = --all ] || ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  FILES="$(printf '%s\nscripts\n' "$SRC_DIR" | quoted)"
+  echo "scope: all"
+else
+  BASE="$(base_commit)"
+  FILES="$(present_files | quoted)"
+  REMOVED="$(removed_files | head -n 1)"
+  COMPLEXITY_SCOPE="--base $BASE"
+  echo "scope: changes since ${BASE:0:12}"
+fi
+
+if [ -z "$FILES" ] && [ -z "$REMOVED" ]; then
+  echo "quality: PASS (nothing changed)"
+  exit 0
+fi
+
+export NO_COLOR=1 FORCE_COLOR=0
+LOG="$(git rev-parse --git-path quality.log 2>/dev/null || echo "${TMPDIR:-/tmp}/quality.log")"
+: > "$LOG"
+
+steps=()
+if [ -n "$FILES" ]; then
+  steps+=(
+    "complexity|python3 scripts/complexity.py $COMPLEXITY_SCOPE $FILES"
+    "comments|python3 scripts/no_comments.py $FILES"
+  )
+fi
+steps+=(
+  "check|blood check"
+  "lint|blood lint $SRC_DIR"
+  "tests|blood test$(in_container && echo " --skip-tag sound")"
+  "usage|scripts/run_usage.sh"
+)
+
+failed=()
+
+brief() {
+  grep -E '^ *(FAIL|×|✗|error) ' <<<"$1" | head -n 10
+  tail -n 8 <<<"$1"
+}
+
+run_step() {
+  local name="${1%%|*}"
+  local cmd="${1#*|}"
+  local out status
+  out="$(bash -c "$cmd" 2>&1)"
+  status=$?
+  printf '── %s: %s\n%s\n' "$name" "$cmd" "$out" >> "$LOG"
+  if [ "$status" -eq 0 ]; then
+    echo "✓ $name"
+    return
+  fi
+  echo "✗ $name"
+  brief "$out" | awk '!seen[$0]++' | cut -c1-240 | sed 's/^/    /'
+  failed+=("$name")
+}
+
+for step in "${steps[@]}"; do
+  run_step "$step"
+done
+
+echo
+if [ ${#failed[@]} -eq 0 ]; then
+  echo "quality: PASS"
+  exit 0
+fi
+echo "quality: FAIL (${failed[*]}) — full log: $LOG"
+exit 1

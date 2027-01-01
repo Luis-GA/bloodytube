@@ -1,0 +1,305 @@
+namespace gui
+
+fn State.player_note(s: State) -> str {
+    if s.core.play.status == .Failed { return if s.core.play.trouble.is_empty() { "This video would not play" } else { s.core.play.trouble.replace("YouTube Music", "YouTube") } }
+    s.film_note()
+}
+
+priv fn draw_poster(mut v: ui.View<Msg>, look: Covers, s: State, w: f32, h: f32) {
+    let (pw, ph) = if s.on_shorts() { (w, h) } else { fit_film(w, h, 16, 9) }
+    let id = look.get(core.still_of(s.tube.here.spot.id), if s.on_shorts() { .Tall } else { .Still })
+    v.col("poster", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+        if !id.is_none() { v.image("i", ui.Size { w: pw, h: ph }, id) }
+    }
+}
+
+priv fn draw_begin(mut v: ui.View<Msg>, look: Covers) {
+    let st = ui.Style { radius: 14.0, bg: .Some(ink(RED)) }
+    v.row("start", ui.Box { w: px(76.0), h: px(54.0), align: .Center, justify: .Center, style: v.style(st) }) { v => sign(mut v, look, "i", "play", 36.0, 28.0, 0xffffff) }
+}
+
+priv fn draw_player_note(mut v: ui.View<Msg>, note: str) {
+    let st = type_of(16.0, MEDIUM, PALE)
+    v.row("note", ui.Box { w: px(wide(mut v, note, st) + 36.0), h: px(44.0), pad: ui.Insets.xy(18.0, 0.0), align: .Center, style: v.style(ui.Style { radius: 10.0, bg: .Some(ink_a(0x000000, 0.82)) }) }) { v =>
+        word(mut v, "n", note, st)
+    }
+}
+
+priv fn draw_player_wait(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let note = s.player_note()
+    if !note.is_empty() { return draw_player_note(mut v, note) }
+    if !s.is_live_page() { return draw_begin(mut v, look) }
+    if s.core.play.status == .Loading { spinner(mut v, "w", 64.0, 0xffffff) }
+}
+
+fn draw_fitted_film(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    let (pw, ph) = fit_film(w, h, s.film.wide, s.film.high)
+    v.col("film", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => v.image("p", ui.Size { w: pw, h: ph }, ui.ImageId.external(FILM_SLOT)) }
+}
+
+priv fn draw_player_picture(mut v: ui.View<Msg>, look: Covers, s: State, w: f32, h: f32, radius: f32) {
+    let live = s.is_live_page()
+    if live && s.tube.pip { return draw_pip_plate(mut v, look) }
+    let moving = live && s.has_picture()
+    if moving { draw_fitted_film(mut v, s, w, h) } else { draw_poster(mut v, look, s, w, h) }
+    pour_over(mut v, s, FILM_SPOT, w, h, radius, (w * 0.5, h * 0.5))
+    if !moving { v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v => draw_player_wait(mut v, look, s) } }
+}
+
+priv fn State.pointed_ms(s: State) -> Option<u64> {
+    let at = if s.held is .Some(x) { x } else if s.tube.player.aim is .Some(x) { x } else { return .None }
+    .Some(s.ms_at(at))
+}
+
+priv fn draw_tip(mut v: ui.View<Msg>, s: State, w: f32) {
+    let .Some(ms) = s.pointed_ms() else { return }
+    let (from, to) = s.core.span()
+    if to <= from { return }
+    let (clock, name) = (s.name_place(ms), s.chapter_name(ms))
+    let st = type_of(13.0, MEDIUM, 0xffffff)
+    let wide_most = std.f32.min(wide(mut v, name, st), w - 40.0)
+    let tip = std.f32.max(if name.is_empty() { 0.0 } else { wide_most }, wide(mut v, clock, st)) + 18.0
+    let x = std.f32.clamp(s.part_of(ms) * w - tip * 0.5, 0.0, w - tip)
+    let tall: f32 = if name.is_empty() { 26.0 } else { 46.0 }
+    v.row("tip", ui.Box { h: px(tall + 6.0), pad: pad(x, 0.0, 0.0, 6.0) }) { v =>
+        v.col("t", ui.Box { w: px(tip), h: px(tall), gap: 1.0, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(ink_a(0x000000, 0.8)) }) }) { v =>
+            if !name.is_empty() { line(mut v, "n", name, px(tip - 18.0), st) }
+            word(mut v, "c", clock, st)
+        }
+    }
+}
+
+priv fn draw_pieces(mut v: ui.View<Msg>, s: State, w: f32, x: f32, thick: f32) {
+    v.row("l", ui.Box { h: .Fill, align: .Center, gap: 2.0 }) { v =>
+        v.decorative()
+        for (from, to) in pieces(s.tube.player.chapters, s.core.play.dur_ms, w, 2.0) {
+            let done = std.f32.clamp(x - from, 0.0, to - from)
+            v.row("p${from.to_u64()}", ui.Box { w: px(to - from), h: px(thick), gap: 0.0 }) { v =>
+                v.rect("on", ui.Box { w: px(done), h: px(thick), style: v.style(ui.Style { bg: .Some(ink(RED)) }) })
+                v.rect("off", ui.Box { h: px(thick), style: v.style(ui.Style { bg: .Some(white(0.45)) }) })
+            }
+        }
+    }
+}
+
+priv fn aim_reply(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => .Send(to_player(.Aim(e.x / std.f32.max(e.rect.w, 1.0))))
+        .Leave => .Send(to_player(.AimOff))
+        _ => .Pass
+    }
+}
+
+priv fn draw_progress(mut v: ui.View<Msg>, s: State, w: f32) {
+    let over = s.tube.player.aim is .Some(_) || s.held is .Some(_)
+    let x = s.done() * w
+    v.stack("line", ui.Box { w: px(w), h: px(16.0) }) { v =>
+        unseen(mut v, "b", "Place in the video", bare(), .Nothing)
+        v.describe(0, s.clock())
+        v.on_drag { e => vein_drag(e) }
+        draw_pieces(mut v, s, w, x, if over { 5.0 } else { 3.0 })
+        if !over { return }
+        v.row("head", ui.Box { h: .Fill, align: .Center, pad: pad(std.f32.clamp(x - 7.0, 0.0, w - 14.0), 0.0, 0.0, 0.0) }) { v =>
+            v.decorative()
+            v.rect("k", ui.Box { w: px(14.0), h: px(14.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink(RED)) }) })
+        }
+    }
+    v.on_input { move e => aim_reply(e) }
+}
+
+priv fn draw_air_button(mut v: ui.View<Msg>, s: State) {
+    let late = s.core.is_behind()
+    let st = type_of(14.0, MEDIUM, if late { 0xe2e2e2 } else { 0xffffff })
+    let text = s.clock()
+    let over = hot(mut v, "air")
+    v.stack("air", ui.Box { w: px(wide(mut v, text, st) + 32.0), h: px(30.0) }) { v =>
+        let bg = white(if over { 0.16 } else { 0.0 })
+        unseen(mut v, "b", if late { "Go to live" } else { "Live" }, ui.Style { corners: .Capsule, bg: .Some(bg), ..bare() }, to_player(.GoLive))
+        v.row("in", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: pad(9.0, 0.0, 9.0, 0.0) }) { v =>
+            v.decorative()
+            v.rect("dot", ui.Box { w: px(8.0), h: px(8.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink(if late { 0xbdbdbd } else { RED })) }) })
+            word(mut v, "t", text, st)
+        }
+    }
+}
+
+priv fn draw_buttons(mut v: ui.View<Msg>, look: Covers, s: State, w: f32) {
+    let live = s.sounding()
+    v.row("buttons", ui.Box { h: px(44.0), gap: 4.0, align: .Center }) { v =>
+        icon(mut v, look, "play", if live { "pause" } else { "play" }, if live { "Pause video" } else { "Play video" }, Glyph { box: 40.0, size: 22.0, rgb: 0xffffff }, .Tube(.Press))
+        icon(mut v, look, "next", "next", "Next video", Glyph { box: 40.0, size: 20.0, rgb: 0xffffff }, .Core(.Next))
+        icon(mut v, look, "mute", loud_sign(s), "Mute", Glyph { box: 40.0, size: 21.0, rgb: 0xffffff }, .Core(.ToggleMute))
+        if w >= 620.0 { draw_volume(mut v, s.loudness(), 70.0) }
+        v.spacer("g", px(6.0), px(1.0))
+        if s.core.on_air() { draw_air_button(mut v, s) } else { word(mut v, "time", s.clock(), digits(14.0, 0xffffff, .Left)) }
+        draw_chapter_name(mut v, s, w)
+        v.space()
+        draw_choices(mut v, look, s, w)
+        draw_size_buttons(mut v, look, s)
+    }
+}
+
+priv fn draw_chapter_name(mut v: ui.View<Msg>, s: State, w: f32) {
+    let name = s.chapter_name(s.core.play.pos_ms)
+    if name.is_empty() || w < 720.0 { return }
+    let st = type_of(14.0, REGULAR, 0xffffff)
+    line(mut v, "chapter", "• $name", px(std.f32.min(wide(mut v, "• $name", st), w - 610.0)), st)
+}
+
+priv fn draw_auto_knob(mut v: ui.View<Msg>, look: Covers, on: bool) {
+    let (track, knob, icon): (f32, u32, str) = if on { (0.7, 0xffffff, "play") } else { (0.5, 0xb8b8b8, "pause") }
+    v.stack("t", ui.Box { w: px(34.0), h: px(20.0) }) { v =>
+        v.col("c", ui.Box { h: .Fill, justify: .Center }) { v => v.rect("r", ui.Box { h: px(14.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(white(track)) }) }) }
+        v.row("k", ui.Box { h: .Fill, justify: if on { .End } else { .Start } }) { v =>
+            v.stack("o", ui.Box { w: px(20.0), h: px(20.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink(knob)) }) }) { v => sign(mut v, look, "i", icon, 20.0, 12.0, 0x0f0f0f) }
+        }
+    }
+}
+
+priv fn draw_autoplay(mut v: ui.View<Msg>, look: Covers, on: bool) {
+    v.stack("auto", ui.Box { w: px(48.0), h: px(40.0) }) { v =>
+        unseen(mut v, "b", if on { "Autoplay is on" } else { "Autoplay is off" }, bare(), .Tube(.Autoplay))
+        v.row("in", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+            v.decorative()
+            draw_auto_knob(mut v, look, on)
+        }
+    }
+}
+
+priv fn draw_captions_button(mut v: ui.View<Msg>, look: Covers, on: bool) {
+    v.stack("cc", ui.Box { w: px(40.0), h: px(40.0) }) { v =>
+        icon(mut v, look, "b", "captions", if on { "Turn captions off" } else { "Turn captions on" }, Glyph { box: 40.0, size: 23.0, rgb: 0xffffff }, to_player(.Captions))
+        if !on { return }
+        v.col("u", ui.Box { h: .Fill, align: .Center, justify: .End, pad: pad(0.0, 0.0, 0.0, 4.0) }) { v =>
+            v.decorative()
+            v.rect("l", ui.Box { w: px(22.0), h: px(3.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink(RED)) }) })
+        }
+    }
+}
+
+priv fn draw_choices(mut v: ui.View<Msg>, look: Covers, s: State, w: f32) {
+    if w >= 560.0 { draw_autoplay(mut v, look, s.tube.kept.autoplay) }
+    draw_captions_button(mut v, look, s.tube.kept.captions)
+    v.stack("set", ui.Box { w: px(40.0), h: px(40.0) }) { v =>
+        icon(mut v, look, "b", "gear", "Settings", Glyph { box: 40.0, size: 22.0, rgb: 0xffffff }, to_player(.Menu(.Main)))
+        let mark = height_mark(s.film.height())
+        if mark.is_empty() { return }
+        v.row("m", ui.Box { h: px(17.0), justify: .End, pad: pad(0.0, 4.0, 0.0, 0.0) }) { v =>
+            v.decorative()
+            v.col("t", ui.Box { w: px(17.0), h: px(12.0), justify: .Center, style: v.style(ui.Style { radius: 3.0, bg: .Some(ink(RED)) }) }) { v => v.text_box("n", mark, .Fill, px(11.0), v.style(ui.Style { color: .Some(ink(0xffffff)), font: ui.Font.aligned(8.5, BOLD, .Center) })) }
+        }
+    }
+    if w >= 560.0 { icon(mut v, look, "pip", "pip", "Picture in picture", Glyph { box: 40.0, size: 22.0, rgb: 0xffffff }, .Tube(.Pip)) }
+}
+
+priv fn State.loudness(s: State) -> f32 { if s.core.play.muted { 0.0 } else { s.core.play.volume.to_f32() / 100.0 } }
+
+priv fn draw_size_buttons(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let (shape, tip) = if s.film.broad { ("shrink", "Default view") } else { ("wide", "Theatre mode") }
+    icon(mut v, look, "broad", shape, tip, Glyph { box: 40.0, size: 20.0, rgb: 0xffffff }, .Broad)
+    icon(mut v, look, "full", "expand", if s.tube.full { "Leave full screen" } else { "Full screen" }, Glyph { box: 40.0, size: 18.0, rgb: 0xffffff }, .FullScreen)
+}
+
+priv fn draw_controls(mut v: ui.View<Msg>, look: Covers, s: State, w: f32) {
+    let fade = ui.Gradient { from: ink_a(0x000000, 0.0), to: ink_a(0x000000, 0.72), vertical: true }
+    v.col("controls", ui.Box { h: px(76.0), gap: 0.0, justify: .End, pad: pad(12.0, 14.0, 12.0, 2.0), style: v.style(ui.Style { gradient: .Some(fade) }) }) { v =>
+        draw_progress(mut v, s, w - 24.0)
+        draw_buttons(mut v, look, s, w)
+    }
+}
+
+priv fn press_reply(kind: ui.InputKind) -> ui.Reply<Msg> {
+    match kind {
+        .Down { button: .Left, clicks } => .Send(to_player(if clicks == 2 { .Twice } else { .HoldDown }))
+        .Up { .. } => .Send(to_player(.HoldUp))
+        .Cancel => .Send(to_player(.HoldOff))
+        _ => .Pass
+    }
+}
+
+priv fn draw_caption(mut v: ui.View<Msg>, s: State, w: f32, h: f32, low: f32) {
+    let text = s.caption()
+    if text.is_empty() { return }
+    let size = std.f32.round(std.f32.clamp(h * 0.044, 14.0, 40.0))
+    let st = type_of(size, REGULAR, 0xffffff)
+    let tall = std.f32.round(size * 1.42)
+    v.col("words", ui.Box { h: .Fill, gap: 0.0, align: .Center, justify: .End, pad: pad(0.0, 0.0, 0.0, low + h * 0.035) }) { v =>
+        let rows = wrap(text, size, w * 0.8, 4)
+        for i in 0..rows.len() {
+            v.row_at("r", i, ui.Box { w: px(wide(mut v, rows[i], st) + 14.0), h: px(tall), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ink_a(0x080808, 0.75)) }) }) { v => word(mut v, "t", rows[i], st) }
+        }
+    }
+}
+
+priv fn draw_fast(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.tube.player.earlier == 0 { return }
+    v.col("fast", ui.Box { h: .Fill, align: .Center, pad: pad(0.0, 14.0, 0.0, 0.0) }) { v =>
+        v.row("b", ui.Box { w: px(70.0), h: px(32.0), gap: 6.0, align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink_a(0x000000, 0.65)) }) }) { v =>
+            word(mut v, "t", "2x", type_of(14.5, HALF, 0xffffff))
+            sign(mut v, look, "i", "next", 16.0, 14.0, 0xffffff)
+        }
+    }
+}
+
+priv fn draw_flash(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let p = s.tube.player
+    if !p.flash_on { return }
+    v.col("flash", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+        v.stack("disc", ui.Box { w: px(76.0), h: px(76.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink_a(0x000000, 0.55)) }) }) { v =>
+            v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+                if p.flash.ends_with("x") { word(mut v, "t", p.flash, type_of(19.0, HALF, 0xffffff)) } else { sign(mut v, look, "i", p.flash, 40.0, 34.0, 0xffffff) }
+            }
+        }
+    }
+}
+
+priv fn draw_press_area(mut v: ui.View<Msg>, h: f32) {
+    v.col("press", ui.Box { h: px(h) }) { v => v.rect("r", ui.Box { h: .Fill }) }
+    v.on_input { move e => press_reply(e.kind) }
+}
+
+priv fn draw_over_line(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    if !s.show_controls() { return }
+    v.col("above", ui.Box { h: px(h - 60.0), justify: .End, pad: pad(12.0, 0.0, 12.0, 0.0) }) { v => draw_tip(mut v, s, w - 24.0) }
+}
+
+priv fn watch_near(mut v: ui.View<Msg>, s: State) {
+    if s.tube.near && s.now_ns < s.tube.near_ns + 900_000_000 { return }
+    v.on_input { move e => if e.kind is .Move { .Send(.Tube(.Near)) } else { .Pass } }
+}
+
+fn draw_player(mut v: ui.View<Msg>, look: Covers, s: State, w: f32, h: f32, radius: f32) {
+    let shown = s.show_controls()
+    let bar: f32 = if shown { 76.0 } else { 0.0 }
+    v.stack("player", ui.Box { w: px(w), h: px(h), style: v.style(ui.Style { radius, clip_children: true, bg: .Some(ink(0x000000)) }) }) { v =>
+        draw_player_picture(mut v, look, s, w, h, radius)
+        if !s.tube.pip { draw_caption(mut v, s, w, h, bar) }
+        draw_fast(mut v, look, s)
+        draw_flash(mut v, look, s)
+        v.col("over", ui.Box { h: .Fill, gap: 0.0 }) { v =>
+            draw_press_area(mut v, h - bar)
+            if shown { draw_controls(mut v, look, s, w) }
+        }
+        draw_over_line(mut v, s, w, h)
+        watch_near(mut v, s)
+    }
+}
+
+priv fn draw_timed_line(mut v: ui.View<Msg>, i: u64, text: str, h: f32, st: ui.Style) {
+    let marks = stamps_in(text)
+    if marks.is_empty() { return v.text_box("$i", text, .Fill, px(h), v.style(st)) }
+    let from: u64 = 0
+    v.row("$i", ui.Box { h: px(h), gap: 0.0 }) { v =>
+        for x in marks {
+            if x.from > from { v.text_box("w$from", text[from..x.from], px(v.measure_text(text[from..x.from], st.font)), px(h), v.style(st)) }
+            v.col("t${x.from}", ui.Box { w: .Hug, h: px(h) }) { v => v.text_box("t", text[x.from..x.end], px(wide(mut v, text[x.from..x.end], st)), px(h), v.style(ui.Style { color: .Some(ink(BRIGHT)), ..st })) }
+            v.on_click(to_player(.Seek(x.ms)))
+            from = x.end
+        }
+        if from < text.len() { v.text_box("e", text[from..text.len()], .Fill, px(h), v.style(st)) }
+    }
+}
+
+fn timed_lines(mut v: ui.View<Msg>, key: str, rows: Vec<str>, h: f32, st: ui.Style) {
+    v.col(key, ui.Box { gap: 0.0 }) { v => for i in 0..rows.len() { draw_timed_line(mut v, i, rows[i], h, st) } }
+}

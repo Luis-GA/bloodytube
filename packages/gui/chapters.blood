@@ -1,0 +1,116 @@
+namespace gui
+
+priv const CHAPTERS_LEAST: u64 = 3
+
+@derive(Eq)
+pub struct Chapter { pub at_ms: u64 = 0, pub name: str = "" }
+
+@derive(Eq, Copy)
+pub struct Stamp { pub from: u64, pub end: u64, pub ms: u64 }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_digit(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn number(text: str, from: u64, end: u64) -> u64 { (try std.num.parse_u64(text[from..end])).ok() ?? 0 }
+
+priv fn joins_digit(text: str, i: u64) -> bool { i < text.len() && text.byte(i) == ':' && i + 1 < text.len() && is_digit(text.byte(i + 1)) }
+
+priv fn sixty_at(text: str, end: u64) -> Option<u64> {
+    let next = digits_end(text, end + 1)
+    if next - end != 3 { return .None }
+    let n = number(text, end + 1, next)
+    if n > 59 { .None } else { .Some(n) }
+}
+
+priv fn stamp_at(text: str, from: u64) -> Option<Stamp> {
+    let end = digits_end(text, from)
+    if end - from > 2 || !joins_digit(text, end) { return .None }
+    let secs = number(text, from, end)
+    let parts: u64 = 1
+    while joins_digit(text, end) && parts < 3 {
+        let .Some(n) = sixty_at(text, end) else { return .None }
+        secs = secs * 60 + n
+        end += 3
+        parts += 1
+    }
+    .Some(Stamp { from, end, ms: secs * 1000 })
+}
+
+pub fn stamps_in(text: str) -> Vec<Stamp> {
+    let out: Vec<Stamp> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_digit(text.byte(i)) { i += 1; continue }
+        if stamp_at(text, i) is .Some(x) { out.push(x); i = x.end } else { i = digits_end(text, i) }
+    }
+    out
+}
+
+priv fn marks() -> Vec<str> { ["-", "|", ":", ")", "(", "]", "[", ".", ",", "–", "—", "•"] }
+
+priv fn cut_front(text: str) -> str {
+    for x in marks() { if text.starts_with(x) { return text[x.len()..text.len()].trim() } }
+    text.clone()
+}
+
+priv fn cut_back(text: str) -> str {
+    for x in marks() { if !")].".contains(x) && text.ends_with(x) { return text[0..text.len() - x.len()].trim() } }
+    text.clone()
+}
+
+priv fn bare_name(text: str) -> str {
+    let out = text.trim()
+    loop {
+        let next = cut_back(cut_front(out))
+        if next.len() == out.len() { return out }
+        out = next
+    }
+}
+
+priv fn chapter_in(row: str) -> Option<Chapter> {
+    let found = stamps_in(row)
+    if found.is_empty() { return .None }
+    let x = found[0]
+    let after = bare_name(row[x.end..row.len()])
+    let name = if after.is_empty() { bare_name(row[0..x.from]) } else { after }
+    if name.is_empty() { .None } else { .Some(Chapter { at_ms: x.ms, name }) }
+}
+
+priv fn comes_next(out: Vec<Chapter>, at_ms: u64) -> bool {
+    if out.is_empty() { at_ms == 0 } else { at_ms > out[out.len() - 1].at_ms }
+}
+
+pub fn chapters_of(about: str) -> Vec<Chapter> {
+    let out: Vec<Chapter> = []
+    for row in about.split("\n") {
+        let .Some(x) = chapter_in(row) else { continue }
+        if comes_next(out, x.at_ms) { out.push(x) }
+    }
+    if out.len() < CHAPTERS_LEAST { [] } else { out }
+}
+
+pub fn chapter_at(list: Vec<Chapter>, ms: u64) -> str {
+    let name = ""
+    for x in list { if x.at_ms <= ms { name = x.name.clone() } }
+    name
+}
+
+priv fn piece_starts(list: Vec<Chapter>, dur_ms: u64, w: f32, gap: f32) -> Vec<f32> {
+    let starts: Vec<f32> = [0.0]
+    for x in list {
+        let at = std.f32.round((x.at_ms.to_f64() / dur_ms.to_f64()).to_f32() * w)
+        if at - starts[starts.len() - 1] > gap * 2.0 && at < w - gap * 2.0 { starts.push(at) }
+    }
+    starts
+}
+
+pub fn pieces(list: Vec<Chapter>, dur_ms: u64, w: f32, gap: f32) -> Vec<(f32, f32)> {
+    if dur_ms == 0 { return [(0.0, w)] }
+    let starts = piece_starts(list, dur_ms, w, gap)
+    [(starts[i], if i + 1 < starts.len() { starts[i + 1] - gap } else { w }) for i in 0..starts.len()]
+}

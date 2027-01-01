@@ -1,0 +1,160 @@
+namespace gui
+
+pub const TUBE_TOP: f32 = 56.0
+pub const GUIDE_SMALL: f32 = SIDE_SMALL
+pub const GAP: f32 = 24.0
+pub const REC_H: f32 = 102.0
+priv const CARD_WORDS: f32 = 116.0
+priv const TUBE_CARD: f32 = 290.0
+priv const TITLE_LINE: f32 = 28.0
+pub const ABOUT_LINE: f32 = 21.0
+priv const ABOUT_SHORT: u64 = 3
+pub const REMARK_LINE: f32 = 20.0
+pub const PIN_H: f32 = 22.0
+pub const BRANCH_H: f32 = 44.0
+pub const OWNER_H: f32 = 56.0
+pub const VOTES_H: f32 = 48.0
+
+@derive(Copy, Eq)
+pub enum Part { Player, Title, Owner, About, Rec(u64), TalkHead, Remark(u64), Branch(u64), Reply(u64, u64), BranchEnd(u64), Tail }
+
+pub fn State.guide_small(s: State) -> bool { !s.laid_out() && s.guide_folded() }
+
+pub fn State.guide_folded(s: State) -> bool {
+    s.narrow() || (if s.tube.here.spot.kind == .Watch { !s.tube.here.guide } else { s.core.side_compact })
+}
+
+pub fn State.guide_w(s: State) -> f32 { if s.guide_folded() { GUIDE_SMALL } else { s.full_w() } }
+
+pub fn State.guide_top(s: State) -> f32 { strip_h() + brand_h(if s.guide_small() { 0.0 } else { 1.0 }) }
+
+pub fn State.tube_w(s: State) -> f32 { s.w - s.guide_w() }
+
+pub fn State.tube_h(s: State) -> f32 { s.h - TUBE_TOP }
+
+pub fn State.tube_inner(s: State) -> f32 { s.tube_w() - GAP * 2.0 }
+
+pub fn Shown.listed(x: Shown) -> bool { x.spot.kind is .Found | .Past | .Likes | .List }
+
+pub fn State.tube_shorts(s: State) -> bool {
+    let items = s.tube.here.items
+    s.tube.here.spot.kind == .Channel && !items.is_empty() && items[0].kind == .Short
+}
+
+pub fn State.tube_cards(s: State) -> (u64, f32) {
+    let least = if s.tube_shorts() { 170.0 } else { TUBE_CARD }
+    let n = std.num.max(((s.tube_inner() + 16.0) / (least + 16.0)).to_u64(), 1)
+    (n, std.f32.floor((s.tube_inner() + 16.0) / n.to_f32() - 16.0))
+}
+
+pub fn State.found_thumb(s: State) -> f32 { std.f32.clamp(s.tube_inner() * 0.34, 200.0, 360.0) }
+
+pub fn State.tube_row_h(s: State) -> f32 {
+    if s.tube.here.listed() { return std.f32.round(s.found_thumb() * 9.0 / 16.0) + 16.0 }
+    let (_, w) = s.tube_cards()
+    if s.tube_shorts() { std.f32.round(w * 16.0 / 9.0) + 84.0 } else { std.f32.round(w * 9.0 / 16.0) + CARD_WORDS }
+}
+
+pub fn State.tube_across(s: State) -> u64 {
+    if s.tube.here.listed() { return 1 }
+    let (n, _) = s.tube_cards()
+    n
+}
+
+pub fn State.banner_h(s: State) -> f32 { if s.tube.here.head.banner.is_empty() { 0.0 } else { std.f32.round(s.tube_inner() * 175.0 / 1060.0) } }
+
+pub fn State.tube_head_h(s: State) -> f32 {
+    match s.tube.here.spot.kind {
+        .Home | .Topic => 60.0
+        .Found => s.found_head_h()
+        .Channel => s.banner_h() + 204.0
+        _ => if s.tube.here.plays_whole() { 148.0 } else { 76.0 }
+    }
+}
+
+pub fn State.tube_page(s: State) -> Page {
+    if s.tube.here.spot.kind == .Saved { return s.saves_page() }
+    let n = s.tube_across()
+    let rows = (s.tube.here.items.len() + n - 1) / n
+    let h = s.tube_row_h()
+    Page { hero: s.tube_head_h(), racks: [h for _ in 0..rows], end: if rows == 0 { 320.0 } else { 90.0 + s.mini_room() } }
+}
+
+pub fn State.tube_two(s: State) -> bool { !s.on_shorts() && s.tube_w() >= 1000.0 }
+
+pub fn State.recs_w(s: State) -> f32 { std.f32.clamp(s.tube_w() * 0.31, 330.0, 410.0) }
+
+pub fn State.watch_w(s: State) -> f32 { if s.on_shorts() { s.reel_panel_w() } else if s.tube_two() { s.tube_w() - GAP * 3.0 - s.recs_w() } else { s.tube_w() - GAP * 2.0 } }
+
+pub fn State.owner_split(s: State) -> bool { s.watch_w() < 700.0 }
+
+pub fn State.player_size(s: State) -> (f32, f32) {
+    if s.film.broad { return (s.w, s.h) }
+    if s.on_shorts() { return s.reel_size() }
+    let w = s.watch_w()
+    (w, std.f32.round(std.f32.clamp(w * 9.0 / 16.0, 160.0, std.f32.max(s.tube_h() - 120.0, 170.0))))
+}
+
+pub fn State.title_rows(s: State) -> Vec<str> { wrap(s.tube.watch.video.title, 21.0, s.watch_w(), 2) }
+
+pub fn State.about_rows(s: State) -> Vec<str> {
+    let rows = wrap(s.tube.watch.video.about, 14.5, s.watch_w() - 24.0, 400)
+    if s.tube.open_about || rows.len() <= ABOUT_SHORT { rows } else { rows.slice(0, ABOUT_SHORT) }
+}
+
+pub fn State.about_long(s: State) -> bool { wrap(s.tube.watch.video.about, 14.5, s.watch_w() - 24.0, ABOUT_SHORT + 1).len() > ABOUT_SHORT }
+
+priv fn State.about_h(s: State) -> f32 {
+    if s.tube.watch_loading { return 80.0 }
+    12.0 + 22.0 + s.about_rows().len().to_f32() * ABOUT_LINE + if s.about_long() { 28.0 } else { 0.0 } + 12.0 + 20.0
+}
+
+pub fn State.remark_rows(s: State, i: u64) -> Vec<str> { wrap(s.tube.talk.remarks[i].text, 14.5, s.watch_w() - 56.0, 12) }
+
+pub fn State.reply_rows(s: State, x: innertube.Remark) -> Vec<str> { wrap(x.text, 14.5, s.watch_w() - 96.0, 12) }
+
+priv fn talk_h(rows: u64, pinned: bool) -> f32 { 24.0 + rows.to_f32() * REMARK_LINE + 26.0 + 16.0 + if pinned { PIN_H } else { 0.0 } }
+
+priv fn State.remark_h(s: State, i: u64) -> f32 { talk_h(s.remark_rows(i).len(), !s.tube.talk.remarks[i].pinned.is_empty()) }
+
+priv fn State.talk_parts(s: State, i: u64, mut out: Vec<(Part, f32)>) {
+    let x = s.tube.talk.remarks[i]
+    out.push((.Remark(i), s.remark_h(i)))
+    if x.thread.is_empty() || x.replies.is_empty() { return }
+    out.push((.Branch(i), BRANCH_H))
+    if s.branch(x.id) is .Some(b) && b.open { s.reply_parts(i, b, mut out) }
+}
+
+priv fn State.reply_parts(s: State, i: u64, b: Branch, mut out: Vec<(Part, f32)>) {
+    for j in 0..b.remarks.len() { out.push((.Reply(i, j), talk_h(s.reply_rows(b.remarks[j]).len(), false))) }
+    if b.state is .Loading | .Failed || !b.next.is_empty() { out.push((.BranchEnd(i), BRANCH_H)) }
+}
+
+priv fn State.recs_below(s: State) -> u64 { if s.tube_two() || s.on_shorts() { 0 } else { s.tube.watch.ahead.items.len() } }
+
+pub fn State.watch_parts(s: State) -> Vec<(Part, f32)> {
+    let (_, tall) = s.player_size()
+    let out: Vec<(Part, f32)> = [(.Player, if s.on_shorts() { 0.0 } else { tall + 14.0 }), (.Title, s.title_rows().len().to_f32() * TITLE_LINE + 8.0), (.Owner, if s.owner_split() { OWNER_H + VOTES_H } else { OWNER_H }), (.About, s.about_h())]
+    for i in 0..s.recs_below() { out.push((.Rec(i), REC_H)) }
+    out.push((.TalkHead, 56.0))
+    for i in 0..s.tube.talk.remarks.len() { s.talk_parts(i, mut out) }
+    out.push((.Tail, 60.0))
+    out
+}
+
+fn stack_page(sizes: Vec<f32>) -> Page { Page { racks: sizes.clone(), end: 0.0 } }
+
+pub fn State.left_page(s: State) -> Page { stack_page([h for (_, h) in s.watch_parts()]) }
+
+pub fn State.right_page(s: State) -> Page { Page { hero: 0.0, racks: [REC_H for _ in 0..s.tube.watch.ahead.items.len()], end: 60.0 } }
+
+pub fn State.tube_most(s: State) -> f32 {
+    let tall = if !s.tube.here.is_film() { s.tube_page().height() } else if s.tube_two() { std.f32.max(s.left_page().height(), s.right_page().height()) } else { s.left_page().height() }
+    std.f32.max(tall - s.tube_h(), 0.0)
+}
+
+pub fn own_off(p: Page, off: f32, view: f32) -> f32 { std.f32.min(off, std.f32.max(p.height() - view, 0.0)) }
+
+pub fn State.is_live_page(s: State) -> bool { s.core.tube.on && s.core.now_id() == s.tube.here.spot.id }
+
+pub fn State.show_controls(s: State) -> bool { s.is_live_page() && (s.tube.near || s.tube.player.menu != .Shut || s.held is .Some(_) || !s.sounding()) }

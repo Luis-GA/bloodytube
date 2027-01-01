@@ -1,0 +1,77 @@
+namespace gui
+
+priv fn State.album_w(s: State) -> f32 { if s.main_w() > 760.0 { s.main_w() * 0.26 } else { 0.0 } }
+
+fn draw_titles(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let st = type_of(13.0, REGULAR, FAINT)
+    v.col("t", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0, 0.0) }) { v =>
+        v.row("r", ui.Box { h: px(26.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { v =>
+            v.text_box("n", "#", px(30.0), px(19.0), v.style(digits(13.0, FAINT, .Center)))
+            line(mut v, "t", "Title", .Fill, st)
+            if s.album_w() > 0.0 { line(mut v, "a", "Album", px(s.album_w()), st) }
+            v.spacer("s", px(if s.main_w() < 620.0 { 48.0 } else { 130.0 }), px(1.0))
+            v.row("c", ui.Box { w: px(56.0), justify: .End }) { v => sign(mut v, look, "i", "clock", 18.0, 16.0, FAINT) }
+        }
+        v.rect("l", ui.Box { h: px(1.0), style: v.style(ui.Style { bg: .Some(white(0.07)) }) })
+    }
+}
+
+priv fn draw_number(mut v: ui.View<Msg>, look: Covers, s: State, i: u64, over: bool, playing: bool) {
+    let live = playing && s.sounding()
+    v.stack("n", ui.Box { w: px(30.0), h: px(30.0) }) { v =>
+        v.decorative()
+        if over { return sign(mut v, look, "p", if live { "pause" } else { "play" }, 30.0, 17.0, TEXT) }
+        if playing { return sign(mut v, look, "on", if live { "wave" } else { "pause" }, 30.0, 20.0, BLOOD) }
+        v.col("c", ui.Box { h: .Fill, justify: .Center }) { v => v.text_box("t", "${i + 1}", .Fill, px(21.0), v.style(digits(14.5, FAINT, .Center))) }
+    }
+}
+
+priv fn draw_name(mut v: ui.View<Msg>, look: Covers, s: State, t: core.Track, playing: bool) {
+    v.stack("art", ui.Box { w: px(44.0), h: px(44.0) }) { v =>
+        cover(mut v, look, "c", t.cover_url, t.album, 44.0, 4.0)
+        pour_over(mut v, s, "row/${t.id}", 44.0, 44.0, 4.0, (22.0, 22.0))
+    }
+    v.col("w", ui.Box { gap: 0.0 }) { v =>
+        line(mut v, "t", t.title, .Fill, type_of(16.0, REGULAR, if playing { BRIGHT } else { TEXT }))
+        line(mut v, "a", t.artist, .Fill, type_of(14.0, REGULAR, DIM))
+    }
+}
+
+priv fn draw_enqueue(mut v: ui.View<Msg>, look: Covers, idx: u32, over: bool, w: f32) {
+    if !over || w == 0.0 { return v.spacer("add", px(w), px(1.0)) }
+    icon(mut v, look, "add", "enqueue", "Add to queue", Glyph { box: w, size: 19.0 }, .Enqueue(idx))
+}
+
+priv fn draw_song_save(mut v: ui.View<Msg>, look: Covers, s: State, idx: u32, t: core.Track, over: bool) {
+    if s.main_w() < 620.0 { return }
+    let m = s.save_mark(.Songs, t.id, .Save(.Song(idx)))
+    if m.on || over { draw_save_mark(mut v, look, "k", m, 34.0, 20.0) } else { v.spacer("k", px(34.0), px(1.0)) }
+}
+
+priv fn draw_tail(mut v: ui.View<Msg>, look: Covers, s: State, idx: u32, t: core.Track, over: bool) {
+    if s.album_w() > 0.0 { line(mut v, "al", t.album, px(s.album_w()), type_of(14.5, REGULAR, DIM)) }
+    draw_enqueue(mut v, look, idx, over, if s.main_w() < 620.0 { 0.0 } else { 34.0 })
+    draw_song_save(mut v, look, s, idx, t, over)
+    let on = s.core.lib.is_liked(idx)
+    if on || over { heart(mut v, look, "h", on, 34.0, 20.0, .Core(.ToggleLike(idx))) } else { v.spacer("h", px(34.0), px(1.0)) }
+    let clock = if t.duration_ms > 0 { core.format_clock(t.duration_ms) } else { "" }
+    v.text_box("l", clock, px(56.0), px(20.0), v.style(digits(14.0, FAINT, .Right)))
+}
+
+fn draw_song(mut v: ui.View<Msg>, look: Covers, s: State, rows: Vec<u32>, i: u64) {
+    let idx = rows[i]
+    let .Some(t) = s.track(idx) else { return }
+    let over = v.hover_within(v.id_at("song", i))
+    let playing = s.core.play.track == .Some(idx)
+    let picked = s.picked && s.core.selected == i
+    let play = if playing { Play.Toggle } else { Play.From { key: s.page_key(), tracks: rows.clone(), at: i } }
+    v.row_at("song", i, ui.Box { h: px(ROW), pad: ui.Insets.xy(20.0, 1.0) }) { v =>
+        let st = ui.Style { radius: 8.0, bg: .Some(white(if picked { 0.13 } else if over { 0.06 } else { 0.0 })) }
+        v.row("r", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(st) }) { v =>
+            v.on_click(.Press { spot: "row/${t.id}", play })
+            draw_number(mut v, look, s, i, over, playing)
+            draw_name(mut v, look, s, t, playing)
+            draw_tail(mut v, look, s, idx, t, over)
+        }
+    }
+}

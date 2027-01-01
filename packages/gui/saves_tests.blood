@@ -1,0 +1,123 @@
+namespace gui
+
+priv fn song(id: str, step: SaveStep, own: bool = true) -> Saved { Saved { id: id.clone(), title: "Song $id", by: "Someone", ms: 120_000, size: 3_000_000, step, own } }
+
+priv fn film_item(id: str) -> Saved { Saved { side: .Videos, id: id.clone(), title: "Film $id", ms: 60_000 } }
+
+test "one download runs at a time, oldest first, and the next starts when it ends" {
+    let b = Saves {}
+    assert b.add([song("a", .Waiting), song("b", .Waiting)]) == 2
+    assert b.add([song("a", .Waiting)]) == 0
+    b.start_next()
+    b.start_next()
+    assert b.busy == "song-a" && b.orders.len() == 1 && b.turn == 1
+    assert !b.hear(SaveNews { turn: 1, got: 50, size: 100 })
+    assert b.all[0].percent() == 50
+    assert b.hear(SaveNews { turn: 1, step: .Done, got: 100, size: 100 })
+    b.start_next()
+    assert b.busy == "song-b" && b.turn == 2
+    assert b.hear(SaveNews { turn: 2, step: .Failed, trouble: "The connection was lost" })
+    b.again("song-b")
+    b.start_next()
+    assert b.busy == "song-b" && b.turn == 3 && b.all[1].trouble.is_empty()
+}
+
+test "removing what is being downloaded stops it and late news is dropped" {
+    let b = Saves {}
+    let _ = b.add([song("a", .Waiting), song("b", .Waiting)])
+    b.start_next()
+    b.drop_one("song-a")
+    assert b.busy.is_empty() && b.all.len() == 1
+    assert !b.hear(SaveNews { turn: 1, step: .Done })
+    b.start_next()
+    assert b.busy == "song-b" && b.all[0].step == .Loading
+}
+
+test "a list is removed with what is here only for it" {
+    let b = Saves {}
+    let _ = b.add([song("own", .Waiting)])
+    let _ = b.add_pack(Pack { id: "one", title: "One" }, [song("own", .Waiting), song("x", .Waiting), song("both", .Waiting), song("x", .Waiting)])
+    let _ = b.add_pack(Pack { id: "two", title: "Two" }, [song("both", .Waiting)])
+    assert b.all.len() == 3 && b.packs[0].id == "two" && b.packs[1].holds == ["own", "x", "both"]
+    b.drop_pack("song-one")
+    assert [x.id.clone() for x in b.all] == ["own", "both"]
+    b.drop_one("song-both")
+    assert b.packs.is_empty() && b.all.len() == 1
+}
+
+test "songs and videos keep apart and a strange id is refused" {
+    let b = Saves {}
+    assert b.add([song("a", .Waiting), film_item("a"), song("../b", .Waiting), song("", .Waiting)]) == 2
+    assert b.on_side(.Songs).len() == 1 && b.on_side(.Videos).len() == 1
+}
+
+test "what is downloaded plays from this computer without asking youtube" {
+    let s = State {}
+    s.saves.dir = "/saved"
+    let _ = s.saves.add([song("a", .Waiting), song("b", .Waiting)])
+    s.saves.start_next()
+    s.hear_saves(SaveNews { turn: 1, step: .Done, got: 9, size: 9 })
+    tell_tube(mut s, .Save(.Play { pack: "", at: "", mixed: false }))
+    assert s.core.now_id() == "a"
+    let played = false
+    for o in s.core.orders { if o is .PlayUrl { url, .. } && url == "/saved/song-a.sound" { played = true } }
+    assert played
+    for e in s.errands { assert !(e is .Core(.ResolveAndPlay { .. })) }
+}
+
+test "a downloaded video gives its picture file" {
+    let b = Saves { dir: "/saved" }
+    let _ = b.add([film_item("v")])
+    assert b.picture("v") is .None
+    b.start_next()
+    let _ = b.hear(SaveNews { turn: 1, step: .Done, wide: 1920, high: 1080 })
+    let .Some(film) = b.picture("v") else { assert false; return }
+    assert film.picture.url == "/saved/video-v.picture" && film.heights == [1080]
+}
+
+test "a second press removes and any other press forgets the first" {
+    let s = State {}
+    let _ = s.saves.add([song("a", .Waiting)])
+    tell_tube(mut s, .Save(.Drop("song-a")))
+    assert s.saves.all.len() == 1 && s.saves.doubt == "song-a"
+    tell_tube(mut s, .Save(.Fold("song-x")))
+    tell_tube(mut s, .Save(.Drop("song-a")))
+    assert s.saves.all.len() == 1
+    tell_tube(mut s, .Save(.Drop("song-a")))
+    assert s.saves.all.is_empty()
+}
+
+test "downloading a list keeps growing with it" {
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .List, id: "PL1", name: "Harbors" })))
+    s.tube.here.items = [core.Video { id: "a", title: "A", length: "1:00" }, core.Video { id: "live", title: "L", live: true }]
+    tell_tube(mut s, .Save(.List))
+    assert s.saves.packs[0].holds == ["a"] && s.saves.packs[0].title == "Harbors"
+    s.tube.here.items.push(core.Video { id: "b", title: "B", length: "2:00" })
+    s.tend_saves()
+    assert s.saves.packs[0].holds == ["a", "b"] && s.saves.all.len() == 2
+    assert s.save_rows() == [.Pack(0)]
+    tell_tube(mut s, .Save(.Fold("video-PL1")))
+    assert s.save_rows().len() == 3
+}
+
+test "downloads come back after a restart and a missing file is told" {
+    provide { std.sys.MemFs } {
+        let s = State {}
+        s.saves.dir = "/cfg/saved"
+        let _ = s.saves.add([song("a", .Done), song("b", .Done), song("c", .Loading)])
+        s.saves.keep("/cfg")
+        std.sys.Fs.make_dir_all("/cfg/saved")?
+        std.sys.Fs.write_atomic("/cfg/saved/song-a.sound", std.bytes.of_str("x").view_of())?
+        let next = State {}
+        next.load_saves("/cfg")
+        assert [x.step for x in next.saves.all] == [.Done, .Failed, .Waiting]
+        assert next.core.files.contains("a") && !next.core.files.contains("b")
+    }
+}
+
+test "sizes and facts read well" {
+    assert size_words(4_260_000) == "4.2 MB" && size_words(48_900_000) == "48 MB" && size_words(1_540_000_000) == "1.5 GB"
+    assert saves_facts([song("a", .Done), song("b", .Waiting)], .Songs) == "2 songs  •  4 min  •  3.0 MB  •  1 downloaded"
+}

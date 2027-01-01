@@ -1,0 +1,141 @@
+namespace bloodytube
+
+test "renders layout, vein bar, and palette" {
+    provide { std.sys.Host } {
+        let s = seed_demo_state("fixtures")
+        core.on(mut s, .ActivateSelected)
+        core.on(mut s, .AudioTick { take: s.play.take, status: .Playing, pos_ms: 60_000, dur_ms: 430_000 })
+        let app = tui.TestApp.new<core.Msg>(120, 36)
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("BloodyTube")
+        assert app.contains("Paper Lanterns")
+        assert app.contains("QUEUE")
+        assert app.contains("1:00 / 7:10")
+        core.on(mut s, .OpenPalette)
+        core.on(mut s, .PaletteInput("paper"))
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("⌘K")
+    }
+}
+
+test "a home of only cards shows its sections, opens a card and comes back to it" {
+    let s = core.State {}
+    let cards: Vec<core.Pick> = [core.Pick.Card(core.Card { id: "PL1", title: "Slow Sunday", by: "Playlist" }), core.Pick.Card(core.Card { id: "PL2", title: "Night Shift", by: "Album" })]
+    core.on(mut s, .HomeLoaded { mood: "", moods: [], shelves: [core.Feed { title: "Fresh playlists", picks: cards }] })
+    let app = tui.TestApp.new<core.Msg>(120, 36)
+    let _ = app.draw { mut v => draw_app(s, mut v) }
+    assert app.contains("Fresh playlists")
+    assert app.contains("Slow Sunday")
+    assert app.contains("Night Shift")
+    core.on(mut s, .MoveSelection(1))
+    core.on(mut s, .ActivateSelected)
+    assert s.page == .Mix && s.lib.mix.card.id == "PL2"
+    core.on(mut s, .CloseOverlay)
+    assert s.page == .Home && s.selected == 1
+}
+
+test "renders cleanly on narrow terminal without drawer" {
+    provide { std.sys.Host } {
+        let s = seed_demo_state("fixtures")
+        let app = tui.TestApp.new<core.Msg>(80, 24)
+        let _ = app.draw { mut v => draw_app(s, mut v) }
+        assert app.contains("BloodyTube")
+        assert app.contains("Paper Lanterns")
+    }
+}
+
+test "keyboard shortcuts map to core messages" {
+    let s = core.State {}
+    let ev_down = terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS, key: 'j' }
+    assert map_event(s, ev_down) == .Some(.MoveSelection(1))
+    let ev_pal = terminal.Event.Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'k' }
+    assert map_event(s, ev_pal) == .Some(.OpenPalette)
+    core.on(mut s, .OpenSearch)
+    let ev_a = terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_PRESS, key: 'a' }
+    assert map_event(s, ev_a) == .Some(.SearchInput("a"))
+    let ev_accent = terminal.Event.Key { code: 'ã', mods: 0, kind: terminal.KEY_PRESS, key: 'ã' }
+    assert map_event(s, ev_accent) == .Some(.SearchInput("ã"))
+    s.query = "pae\u{301}"
+    let ev_back = terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS, key: terminal.KEY_BACKSPACE }
+    assert map_event(s, ev_back) == .Some(.SearchInput("pa"))
+}
+
+test "full headless replay exercises innertube, core, tui, and ffmpeg" {
+    provide { std.sys.Host, audio.Native } {
+        let rep = run_replay("fixtures")
+        assert rep.tracks_loaded >= 6
+        assert rep.search_hits == 6
+        assert rep.lyrics_len > 100
+        assert rep.rendered_bytes > 500
+        assert rep.frames_decoded >= 4800
+        assert rep.stream_is_opus
+    }
+}
+
+test "songs to play and songs ahead go to their own lanes, and the rest to the library" {
+    provide { std.sys.Host, std.tasks.PoolTasks, innertube.JscUnlock, innertube.SixLine.Canned("") } {
+        provide { http.Client.Stub(.empty()) } {
+            let format = "{\"url\":\"https://media.example.invalid/play?clen=5000\",\"mimeType\":\"audio/webm\",\"bitrate\":1000}"
+            http.ClientStubCtrl.on_post("/youtubei/v1/visitor_id", 200, "{\"responseContext\":{\"visitorData\":\"g1\"}}")
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, "{\"playabilityStatus\":{\"status\":\"OK\"},\"streamingData\":{\"adaptiveFormats\":[$format]}}")
+            http.ClientStubCtrl.on_get("/play", 206, "ab")
+            let l = lanes.Lanes.open()
+            defer l.release()
+            let s = core.State { asks: [.ResolveAndPlay { track_idx: 1, video_id: "p1" }, .Prefetch { video_id: "p2" }, .FetchNext { video_id: "p1" }] }
+            flush_effects(mut s, l)
+            let desk = innertube.Desk {}
+            assert (l.streams.now.next(mut desk) ?? [])[0] is .StreamResolved { track_idx: 1, .. }
+            assert (l.streams.ahead.next(mut desk) ?? [])[0] is .StreamResolved { video_id: "p2", .. }
+            assert l.library.len() == 1
+        }
+    }
+}
+
+test "a like in the terminal is on disk before the session ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let l = lanes.Lanes.open()
+        defer l.release()
+        let s = core.State.load_dir("/cfg")
+        let idx = s.lib.intern(core.Track { id: "song" })
+        let _ = handle_msg(mut s, .ToggleLike(idx), l, "/cfg")
+        assert core.State.load_dir("/cfg").lib.is_liked(0)
+    }
+}
+
+test "the live check tells a refusal of this network from a change at YouTube" {
+    assert judge(.Account { detail: "LOGIN_REQUIRED" }) == .Blocked
+    assert judge(.Refused) == .Blocked
+    assert judge(.Offline { detail: "" }) == .Blocked
+    assert judge(.Unplayable { detail: "" }) == .Broken
+    assert judge(innertube.change_in("search")) == .Broken
+    assert worst([.Good, .Blocked]) == .Blocked
+    assert worst([.Blocked, .Broken, .Good]) == .Broken
+    assert worst([.Good, .Good]).code() == 0
+}
+
+test "the terminal app names what it could not read and still ends its searches and lyrics" {
+    provide { std.sys.Host, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str("{\"contents\":{\"renamedRenderer\":{}}}") }))
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let l = lanes.Lanes.open()
+        defer l.release()
+        l.take(.Core(.Search { query: "a" }))
+        l.take(.Core(.FetchLyrics { video_id: "n1" }))
+        l.take(.Core(.FetchNext { video_id: "n1" }))
+        l.take(.Core(.LoadHome { mood: "" }))
+        l.close()
+        provide { FromTerminal(wake.waker()) } {
+            lanes.fast_worker("", l)
+            lanes.words_worker(l)
+            lanes.library_worker("", l)
+        }
+        let heard: Vec<core.Msg> = []
+        let _ = l.inbox.drain(mut heard)
+        assert heard.len() == 6
+        assert heard[0] is .SearchFailed(_) && heard[2] is .LyricsLoaded { .. }
+        for (at, part) in [(1u64, "search"), (3, "up next"), (4, "up next"), (5, "home")] {
+            assert heard[at] is .NetworkError { detail } && detail.contains(part)
+        }
+    }
+}

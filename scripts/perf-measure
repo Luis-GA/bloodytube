@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+import json
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RSS_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
+
+
+def ensure_binary():
+    out = Path("out/bloodytube")
+    if out.exists():
+        return
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["blood", "build", "bloodytube.main", "--opt", "3", "-o", str(out)], check=True)
+
+
+def run_timed(args):
+    start = time.perf_counter()
+    proc = subprocess.run(
+        ["/usr/bin/time", "-v", "./out/bloodytube", *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    match = RSS_RE.search(proc.stderr)
+    peak_mb = int(match.group(1)) / 1024.0 if match else 0.0
+    report = json.loads(proc.stdout.strip())
+    return elapsed_ms, peak_mb, report
+
+
+def measure_load(runs):
+    run_timed(["--replay", "fixtures"])
+    times = []
+    peaks = []
+    last_rep = None
+    for _ in range(runs):
+        ms, mb, rep = run_timed(["--replay", "fixtures"])
+        times.append(ms)
+        peaks.append(mb)
+        last_rep = rep
+    return statistics.median(times), statistics.median(peaks), last_rep
+
+
+def measure_growth():
+    proc = subprocess.run(
+        ["./out/bloodytube", "--growth", "fixtures", "100"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return int(proc.stdout.strip()) / 1024.0
+
+
+def main():
+    ensure_binary()
+    load_ms, peak_mb, rep = measure_load(5)
+    growth_mb = measure_growth()
+    metrics = {
+        "load_ms": round(load_ms, 2),
+        "peak_mb": round(peak_mb, 2),
+        "growth_mb": round(growth_mb, 2),
+        "tracks_loaded": rep["tracks_loaded"],
+        "search_hits": rep["search_hits"],
+        "rendered_bytes": rep["rendered_bytes"],
+        "frames_decoded": rep["frames_decoded"],
+    }
+    print(json.dumps(metrics))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,542 @@
+/// Painting a picture from its script: prediction, coefficients and the filter, one row of superblocks after the other.
+///
+/// The functions calculate without overflow checks. Places follow from the picture's size, whose limits are in the header, and
+/// from the script, whose places are those of blocks inside the picture. Every access to memory is checked.
+namespace vp9
+
+/// What painting one picture needs. It goes with the picture from thread to thread.
+pub struct Worker {
+    priv h: Header = Header {}
+    priv shape: Shape = Shape { width: 0, height: 0, depth: 8, stride: 0, high: 0 }
+    /// The band that is being painted; its superblocks begin at row [[LIFT]].
+    priv band: Band = Band {}
+    /// The last rows of the superblocks above as they were before the filter: luma, Cb and Cr.
+    priv line: Vec<u8> = []
+    priv row: u64 = 0
+    /// For the filter: the settings of each 8x8 block of this row of superblocks, as in the script without the place. Eight rows.
+    priv marks: Vec<u32> = []
+    /// Shares of the references' bands: reference * high + band. The references count from 0.
+    priv near_bands: Vec<Option<std.sync.Shared<Band>>> = Vec.new_linear()
+    priv levels: Vec<i32>
+    priv waves: Waves
+    priv rim: Line
+    priv fault: bool = false
+    // For prediction from other pictures: samples of the reference, and two predictions.
+    priv room: Vec<u8>
+    priv half: Vec<u8>
+    priv source: Vec<u16>
+    priv one: Vec<u16>
+    priv two: Vec<u16>
+}
+
+priv const SOURCE_LINE: u64 = 160
+
+pub fn Worker.new() -> Worker {
+    Worker { levels: Vec.filled(1024, 0), waves: Waves.new(), rim: Line.new(), room: Vec.zeroed_u8(ROOM_LINE * ROOM_ROWS),
+        half: Vec.zeroed_u8(ROOM_LINE * ROOM_ROWS), source: Vec.filled(SOURCE_LINE * SOURCE_LINE, 0), one: Vec.filled(4096, 0), two: Vec.filled(4096, 0) }
+}
+
+pub fn Worker.close(move w: Worker) {
+    let Worker { near_bands, .. } = move w
+    near_bands.drain_with { move b => if move b is .Some(h) { h.release() } }
+}
+
+/// The references of a picture: their samples and whether they have its size.
+pub struct Refs { priv stores: Vec<std.sync.Shared<Store>> = Vec.new_linear() }
+
+/// Prepares for a picture.
+pub fn Worker.begin(mut w: Worker, h: Header, shape: Shape) {
+    w.h = h
+    if w.shape != shape || w.line.is_empty() {
+        if shape.depth > 8 && w.room.len() < 2 * ROOM_LINE * ROOM_ROWS {
+            w.room = Vec.zeroed_u8(2 * ROOM_LINE * ROOM_ROWS)
+            w.half = Vec.zeroed_u8(2 * ROOM_LINE * ROOM_ROWS)
+        }
+        w.shape = shape
+        w.line = Vec.zeroed_u8(2 * shape.stride * shape.unit() + 64)
+        w.marks = Vec.filled(shape.stride, 0)
+    }
+    w.fault = false
+    // A damaged picture may have left something here.
+    w.levels = Vec.filled(1024, 0)
+}
+
+/// Gives all shares back.
+pub fn Worker.let_go(mut w: Worker, shelf: Shelf) {
+    while (try w.near_bands.pop_linear()).ok() is .Some(b) {
+        if move b is .Some(h) { shelf.drop_band(move h) }
+    }
+}
+
+/// Makes sure that this thread has a share of band `k` of reference `r`. False when there is none.
+@inline
+@overflow(wrap)
+pub fn Worker.reach(mut w: Worker, refs: Refs, r: u64, k: u64) -> bool {
+    let at = r * MOST_BANDS + k
+    if at < w.near_bands.len() { if w.near_bands[at] is .Some(_) { return true } }
+    w.reach_far(refs, r, k)
+}
+
+/// The highest picture has 1024 rows of superblocks.
+priv const MOST_BANDS: u64 = 1024
+
+@inline(never)
+pub fn Worker.reach_far(mut w: Worker, refs: Refs, r: u64, k: u64) -> bool {
+    if r >= refs.stores.len() || k >= MOST_BANDS { return false }
+    let at = r * MOST_BANDS + k
+    while w.near_bands.len() <= at { w.near_bands.push(.None) }
+    let got = refs.stores[r].with { s => if k < s.shape.high { s.share(k) } else { Option<std.sync.Shared<Band>>.None } }
+    let .Some(h) = move got else { return false }
+    let old = std.mem.replace(mut w.near_bands[at], .Some(move h))
+    if move old is .Some(x) { x.release() }
+    true
+}
+
+/// Paints row `row` of superblocks from its leaves, one for each column of tiles.
+@overflow(wrap)
+pub fn Worker.paint_row(mut w: Worker, j: Job, shelf: Shelf, drawer: Drawer, row: u64) -> bool {
+    w.row = row
+    if row == 0 { shelf.keep(std.mem.replace(mut w.band, shelf.band(w.shape))) }
+    for t in 0..1u64 << w.h.tile_cols {
+        let .Some(l) = j.script.with { s => s.take(t, row, drawer) } else { return false }
+        w.paint_leaf(l, j.refs, tile_start(t, w.h.cols, w.h.tile_cols))
+        drawer.take_leaf(move l)
+        if w.fault { return false }
+    }
+    w.keep_line()
+    if w.h.level > 0 { w.filter_fast() }
+    // The rows that the filter of the next row still changes go over to a new band.
+    let next = Band {}
+    if row + 1 < w.shape.high {
+        next = shelf.band(w.shape)
+        w.lift(mut next)
+    }
+    let h = std.sync.Shared.new(std.mem.replace(mut w.band, move next))
+    j.own.with { own => own.publish(row, h) }
+    h.release()
+    true
+}
+
+/// Copies the last rows of the present band to the top of the next one.
+@overflow(wrap)
+pub fn Worker.lift(w: Worker, mut next: Band) {
+    let unit = w.shape.unit()
+    for c in 0..3 {
+        let (from, stride) = plane_at(w.shape.stride, c)
+        let rows: u64 = if c == 0 { 64 } else { 32 }
+        let n = LIFT * stride * unit
+        let _ = std.slice.copy_from(mut next.samples.slice_mut(from * unit, from * unit + n), w.band.samples.view_of()[(from + rows * stride) * unit..(from + rows * stride) * unit + n])
+    }
+}
+
+/// Keeps the last row of this row of superblocks before it is filtered: prediction in the next row needs it as it is.
+@overflow(wrap)
+pub fn Worker.keep_line(mut w: Worker) {
+    let unit = w.shape.unit()
+    for c in 0..3 {
+        let (from, stride) = plane_at(w.shape.stride, c)
+        let at = (from + ((if c == 0 { 64u64 } else { 32 }) + LIFT - 1) * stride) * unit
+        let to = line_at(w.shape.stride, c) * unit
+        let _ = std.slice.copy_from(mut w.line.slice_mut(to, to + stride * unit), w.band.samples.view_of()[at..at + stride * unit])
+    }
+}
+
+/// Where plane `c` begins in [[Worker.line]].
+@inline(always)
+@overflow(wrap)
+priv fn line_at(stride: u64, c: u64) -> u64 { if c == 0 { 0 } else if c == 1 { stride } else { stride / 2 * 3 } }
+
+pub fn Shelf.keep(s: Shelf, move b: Band) { if !b.samples.is_empty() { s.bands.with { mut l => l.push(move b) } } }
+
+/// A block as the script describes it.
+@derive(Copy)
+pub struct Block {
+    /// Its place in the picture in units of 8 samples, and its size by number.
+    col: u64
+    row: u64
+    size: u64
+    inter: bool
+    skip: bool
+    tx: u64
+    /// The first column of its tile.
+    first: u64
+}
+
+@overflow(wrap)
+pub fn Worker.paint_leaf(mut w: Worker, l: Leaf, refs: Refs, first: u64) {
+    let (i, at): (u64, u64) = (0, 0)
+    let words: [u32] = l.blocks
+    while i + 1 < words.len() {
+        let (x, y) = (words[i], words[i + 1])
+        i += 2
+        let b = Block {
+            col: (x & 0x1FFF).to_u64(), row: w.row * 8 + ((x >> 13) & 7).to_u64(), size: ((x >> 16) & 15).to_u64(),
+            inter: (x >> 20) & 1 == 1, skip: (x >> 21) & 1 == 1, tx: ((x >> 22) & 3).to_u64(), first,
+        }
+        w.mark(b, x >> 16)
+        if b.inter {
+            let lists: u64 = if (y >> 2) & 3 != 0 { 2 } else { 1 }
+            let each: u64 = if b.size < BLOCK_8X8 { 4 } else { 1 }
+            let v: [u32; 8] = [0; 8]
+            for l in 0..lists { for k in 0..4 { v[l * 4 + k] = words[i + l * each + (if each == 4 { k } else { 0 })] } }
+            i += lists * each
+            w.predict(b, refs, y, v)
+            if w.fault { return }
+            if !b.skip { w.add_block(b, l.coefs, mut at) }
+        } else {
+            w.paint_intra(b, y, l.coefs, mut at)
+        }
+    }
+}
+
+/// Notes the settings of a block for the filter.
+@inline
+@overflow(wrap)
+pub fn Worker.mark(mut w: Worker, b: Block, x: u32) {
+    let wide = w.shape.stride / 8
+    let n = std.num.min(WIDE_8[b.size].to_u64(), wide - b.col)
+    for y in 0..HIGH_8[b.size].to_u64() {
+        let at = (((b.row + y) & 7) * wide) + b.col
+        for i in 0..n { w.marks[at + i] = x }
+    }
+}
+
+/// How many transform blocks a block has in plane `c`, and how many of them begin inside the picture; all in units of 4 samples.
+@derive(Copy)
+pub struct Grid { tx: u64, step: u64, w: u64, n: u64, in_x: u64, in_y: u64, x: u64, y: u64 }
+
+@inline
+@overflow(wrap)
+pub fn Worker.grid(w: Worker, b: Block, c: u64) -> Grid {
+    let sub: u64 = if c == 0 { 0 } else { 1 }
+    let tx = if c == 0 { b.tx } else if b.size < BLOCK_8X8 { 0 } else { std.num.min(b.tx, MOST_TX_UV[b.size].to_u64()) }
+    Grid {
+        tx, step: 1u64 << tx, w: (WIDE_8[b.size].to_u64() * 2) >> sub, n: (HIGH_8[b.size].to_u64() * 2) >> sub,
+        in_x: ((w.h.cols - b.col) * 2) >> sub, in_y: ((w.h.rows - b.row) * 2) >> sub, x: (b.col * 2) >> sub, y: ((b.row & 7) * 2) >> sub,
+    }
+}
+
+/// Adds the coefficients of a block that other pictures predict.
+@overflow(wrap)
+pub fn Worker.add_block(mut w: Worker, b: Block, coefs: [u32], mut at: u64) {
+    for c in 0..3 {
+        let g = w.grid(b, c)
+        let (from, stride) = plane_at(w.shape.stride, c)
+        let y: u64 = 0
+        while y < g.n && y < g.in_y {
+            let x: u64 = 0
+            while x < g.w && x < g.in_x {
+                w.add(coefs, mut at, from + (LIFT + (g.y + y) * 4) * stride + (g.x + x) * 4, stride, g.tx, 0)
+                x += g.step
+            }
+            y += g.step
+        }
+    }
+}
+
+/// Takes the coefficients of the next transform block and adds what they give to the samples at `to`.
+@overflow(wrap)
+pub fn Worker.add(mut w: Worker, coefs: [u32], mut at: u64, to: u64, stride: u64, tx: u64, kind: u64) {
+    let head = coefs[at]
+    at += 1
+    let many = (head >> 16).to_u64()
+    if head & 0xFFFF == 0 { return }
+    if w.shape.depth == 8 && !w.h.lossless {
+        w.waves.add(coefs[at..at + many], tx + 2, kind, mut w.band.samples, to, stride)
+        at += many
+        return
+    }
+    if !w.h.lossless && kind == 0 && many == 1 && coefs[at] & 1023 == 0 {
+        add_deep_dc(mut w.band.samples, to, stride, tx + 2, w.shape.depth, coefs[at].to_i32() >> 10)
+        at += 1
+        return
+    }
+    for x in coefs[at..at + many] { w.levels[(x & 1023).to_u64()] = x.to_i32() >> 10 }
+    at += many
+    let n = tx + 2
+    let size = 1u64 << n
+    let wide = w.shape.depth > 8
+    let top = (1i32 << w.shape.depth.to_i32()) - 1
+    plain_transform(mut w.levels, n, if w.h.lossless { 4 } else { kind })
+    for i in 0..size {
+        for j in 0..size {
+            let k = to + i * stride + j
+            let v = sample(w.band.samples, k, wide) + w.levels[i * size + j]
+            put(mut w.band.samples, k, wide, limit(v, top))
+            w.levels[i * size + j] = 0
+        }
+    }
+}
+
+/// Paints a block that is predicted inside the picture (8.5.1), one transform block after the other.
+@overflow(wrap)
+pub fn Worker.paint_intra(mut w: Worker, b: Block, modes: u32, coefs: [u32], mut at: u64) {
+    let wide = w.shape.depth > 8
+    if !wide {
+        w.paint_intra_8(b, modes, coefs, mut at)
+        return
+    }
+    for c in 0..3 {
+        let g = w.grid(b, c)
+        let (from, stride) = plane_at(w.shape.stride, c)
+        let line = line_at(w.shape.stride, c)
+        let size = 4 * g.step
+        // The last sample that is painted in each direction; rows count inside the superblocks.
+        let last_x = (g.x + g.in_x) * 4 - 1
+        let last_y = (g.y + g.in_y) * 4 - 1
+        let part: u64 = 0
+        let y: u64 = 0
+        while y < g.n {
+            let x: u64 = 0
+            while x < g.w {
+                if x < g.in_x && y < g.in_y {
+                    let mode = ((modes >> (if c > 0 { 16u64 } else if b.size < BLOCK_8X8 { part * 4 } else { 0 }).to_u32()) & 15).to_u64()
+                    let (px, py) = ((g.x + x) * 4, (g.y + y) * 4)
+                    let r = Rim { has_above: b.row > 0 || y > 0, has_left: b.col > b.first || x > 0 }
+                    let base = (1i32 << (w.shape.depth.to_i32() - 1))
+                    let to = from + (LIFT + py) * stride + px
+                    // The row above lies in the line that was kept when the superblock begins here.
+                    let up = if py == 0 { line } else { to - px - stride }
+                    let many = if g.tx == 0 && x + g.step < g.w { 2 * size } else { size }
+                    for i in 0..2 * size {
+                        r.above[i + 1] = if !r.has_above {
+                            base - 1
+                        } else if i >= many {
+                            r.above[size]
+                        } else {
+                            let k = up + std.num.min(px + i, last_x)
+                            if py == 0 { sample(w.line, k, wide) } else { sample(w.band.samples, k, wide) }
+                        }
+                    }
+                    r.above[0] = if r.has_above && r.has_left {
+                        if py == 0 { sample(w.line, up + px - 1, wide) } else { sample(w.band.samples, up + px - 1, wide) }
+                    } else if r.has_above { base + 1 } else { base - 1 }
+                    for i in 0..size {
+                        r.left[i] = if r.has_left { sample(w.band.samples, to - px + (std.num.min(py + i, last_y) - py) * stride + px - 1, wide) } else { base + 1 }
+                    }
+                    let out: [i32; 1024] = [0; 1024]
+                    plain_intra(mode, r, size, w.shape.depth, mut out)
+                    for i in 0..size { for j in 0..size { put(mut w.band.samples, to + i * stride + j, wide, out[i * size + j]) } }
+                    if !b.skip {
+                        let kind = if c > 0 || g.tx == 3 { 0 } else { MODE_TRANSFORM[mode].to_u64() }
+                        w.add(coefs, mut at, to, stride, g.tx, kind)
+                    }
+                }
+                x += g.step
+                part += 1
+            }
+            y += g.step
+        }
+    }
+}
+
+/// The same with vectors, for 8 bits.
+@overflow(wrap)
+pub fn Worker.paint_intra_8(mut w: Worker, b: Block, modes: u32, coefs: [u32], mut at: u64) {
+    for c in 0..3 {
+        let g = w.grid(b, c)
+        let (from, stride) = plane_at(w.shape.stride, c)
+        let size = 4 * g.step
+        let last_x = (g.x + g.in_x) * 4 - 1
+        let last_y = (g.y + g.in_y) * 4 - 1
+        let y: u64 = 0
+        while y < g.n && y < g.in_y {
+            let x: u64 = 0
+            while x < g.w && x < g.in_x {
+                let mode = ((modes >> (if c > 0 { 16u64 } else if b.size < BLOCK_8X8 { (y * 2 + x) * 4 } else { 0 }).to_u32()) & 15).to_u64()
+                let (px, py) = ((g.x + x) * 4, (g.y + y) * 4)
+                let (has_above, has_left) = (b.row > 0 || y > 0, b.col > b.first || x > 0)
+                let to = from + (LIFT + py) * stride + px
+                if !has_above {
+                    all_8(127).store(mut w.rim.line, ABOVE - 1)
+                    all_8(127).store(mut w.rim.line, ABOVE + 31)
+                    all_8(127).store(mut w.rim.line, ABOVE + 63)
+                } else {
+                    let many = if g.tx == 0 && x + g.step < g.w { 2 * size } else { size }
+                    if py == 0 { take_above(w.line, line_at(w.shape.stride, c) + px, many, last_x + 1 - px, size, has_left, mut w.rim) } else { take_above(w.band.samples, to - stride, many, last_x + 1 - px, size, has_left, mut w.rim) }
+                }
+                if has_left {
+                    let rows = last_y + 1 - py
+                    for i in 0..size {
+                        let v = w.band.samples[to - 1 + (if i < rows { i } else { rows - 1 }) * stride]
+                        w.rim.left[i] = v
+                        w.rim.line[ABOVE - 2 - i] = v
+                    }
+                } else {
+                    all_8(129).store(mut w.rim.left, 0)
+                    all_8(129).store(mut w.rim.line, 0)
+                }
+                paint_square(mode, w.rim, size, has_above, has_left, mut w.band.samples, to, stride)
+                if !b.skip { w.add(coefs, mut at, to, stride, g.tx, if c > 0 || g.tx == 3 { 0 } else { MODE_TRANSFORM[mode].to_u64() }) }
+                x += g.step
+            }
+            y += g.step
+        }
+    }
+}
+
+/// Fills the part of the rim above a square of `size` samples from the row whose first sample above the square is `at`. Only the first `inside` of
+/// them lie in the picture, and only `many` may be used; the last good one stands for the rest.
+@inline
+@overflow(wrap)
+pub fn take_above(s: [u8], at: u64, many: u64, inside: u64, size: u64, has_left: bool, mut r: Line) {
+    let good = std.num.min(many, inside)
+    std.simd.u8x32.load(s, at).store(mut r.line, ABOVE)
+    r.line[ABOVE - 1] = if has_left { s[at - 1] } else { 129 }
+    // What the square itself does not have directly above it repeats the last sample above it.
+    if good < 2 * size {
+        let last = r.line[ABOVE + good - 1]
+        all_8(last).store(mut r.line, ABOVE + good)
+        all_8(last).store(mut r.line, ABOVE + good + 32)
+    }
+}
+
+/// Paints the prediction of a block from other pictures (8.5.2). `how` has the references and the filter, `v` four vectors for each.
+@overflow(wrap)
+pub fn Worker.predict(mut w: Worker, b: Block, refs: Refs, how: u32, v: [u32; 8]) {
+    let lists: u64 = if (how >> 2) & 3 != 0 { 2 } else { 1 }
+    let taps = ((how >> 4) & 3).to_u64()
+    let fits = true
+    for l in 0..lists { if !refs.same_size(ref_of(how, l), w.shape) { fits = false } }
+    if fits { return w.move_block(b, refs, how, v, lists, taps) }
+    let wide = w.shape.depth > 8
+    for c in 0..3 {
+        let sub: u64 = if c == 0 { 0 } else { 1 }
+        let (from, stride) = plane_at(w.shape.stride, c)
+        let (px, py) = ((b.col * 8) >> sub, (b.row * 8) >> sub)
+        let small = b.size < BLOCK_8X8
+        let (bw, bn) = ((WIDE_8[b.size].to_u64() * 8) >> sub, (HIGH_8[b.size].to_u64() * 8) >> sub)
+        let parts: u64 = if small && c == 0 { 4 } else { 1 }
+        for part in 0..parts {
+            let (x, y, pw, pn) = if parts == 4 { (px + part % 2 * 4, py + part / 2 * 4, 4u64, 4u64) } else { (px, py, bw, bn) }
+            for l in 0..lists {
+                let m = if small && c > 0 { mean_of(v, l * 4) } else { v[l * 4 + part] }
+                let r = ref_of(how, l)
+                if !w.predict_part(b, refs, r, l, c, x, y, pw, pn, m, taps) {
+                    w.fault = true
+                    return
+                }
+            }
+            let to = from + (LIFT + y - ((w.row * 64) >> sub)) * stride + x
+            for i in 0..pn {
+                for j in 0..pw {
+                    let s = w.one[i * 64 + j].to_i32()
+                    if lists == 2 { s = (s + w.two[i * 64 + j].to_i32() + 1) >> 1 }
+                    put(mut w.band.samples, to + i * stride + j, wide, s)
+                }
+            }
+        }
+    }
+}
+
+/// Which reference a block has in list `l`, from 0.
+@inline(always)
+@overflow(wrap)
+priv fn ref_of(how: u32, l: u64) -> u64 { (((how >> (2 * l).to_u32()) & 3).to_u64() + 3) & 3 }
+
+pub fn Refs.same_size(r: Refs, k: u64, s: Shape) -> bool { if k < r.stores.len() { r.stores[k].with { x => x.shape == s } } else { true } }
+
+/// [[Worker.predict]] for references of the same size.
+@overflow(wrap)
+pub fn Worker.move_block(mut w: Worker, b: Block, refs: Refs, how: u32, v: [u32; 8], lists: u64, taps: u64) {
+    let small = b.size < BLOCK_8X8
+    let (x, y) = (b.col * 8, b.row * 8)
+    let (bw, bn) = (WIDE_8[b.size].to_u64() * 8, HIGH_8[b.size].to_u64() * 8)
+    for l in 0..lists {
+        let r = ref_of(how, l)
+        let good = true
+        if small {
+            for k in 0..4 { if !w.move_part(b, refs, r, 0, x + k % 2 * 4, y + k / 2 * 4, 4, 4, v[l * 4 + k], taps, l > 0) { good = false } }
+        } else {
+            good = w.move_part(b, refs, r, 0, x, y, bw, bn, v[l * 4], taps, l > 0)
+        }
+        let m = if small { mean_of(v, l * 4) } else { v[l * 4] }
+        for c in 1..3 { if good && !w.move_part(b, refs, r, c, x / 2, y / 2, bw / 2, bn / 2, m, taps, l > 0) { good = false } }
+        if !good {
+            w.fault = true
+            return
+        }
+    }
+}
+
+/// The mean of four vectors, for chroma (8.5.2.1).
+@overflow(wrap)
+priv fn mean_of(v: [u32; 8], at: u64) -> u32 {
+    let (x, y) = (0i32, 0i32)
+    for k in 0..4 {
+        x += across(v[(at + k) & 7])
+        y += down(v[(at + k) & 7])
+    }
+    vector((if x < 0 { x - 2 } else { x + 2 }) / 4, (if y < 0 { y - 2 } else { y + 2 }) / 4)
+}
+
+/// Clause 8.5.2.2: x and y of a vector in sixteenths of a sample of the plane, kept near the picture.
+@inline
+@overflow(wrap)
+pub fn Worker.kept_vector(w: Worker, b: Block, sub: i64, v: u32) -> (i64, i64) {
+    let (bw, bn) = (WIDE_8[b.size].to_i64(), HIGH_8[b.size].to_i64())
+    let (col, row, cols, rows) = (b.col.to_i64(), b.row.to_i64(), w.h.cols.to_i64(), w.h.rows.to_i64())
+    let (room_x, room_y) = ((4 + ((bw * 8) >> sub)) << 4, (4 + ((bn * 8) >> sub)) << 4)
+    (
+        keep_64((2 * across(v).to_i64()) >> sub, ((0 - col * 128) >> sub) - room_x, (((cols - bw - col) * 128) >> sub) + room_x - 16),
+        keep_64((2 * down(v).to_i64()) >> sub, ((0 - row * 128) >> sub) - room_y, (((rows - bn - row) * 128) >> sub) + room_y - 16),
+    )
+}
+
+/// Clauses 8.5.2.2 to 8.5.2.4: `pw` x `pn` samples at `x`, `y` of plane `c` from reference `r`, into the first or the second buffer.
+@overflow(wrap)
+pub fn Worker.predict_part(mut w: Worker, b: Block, refs: Refs, r: u64, l: u64, c: u64, x: u64, y: u64, pw: u64, pn: u64, v: u32, taps: u64) -> bool {
+    let sub: i64 = if c == 0 { 0 } else { 1 }
+    let (mx, my) = w.kept_vector(b, sub, v)
+    let .Some(shape) = refs.shape(r) else { return false }
+    let (px, py) = (x.to_i64(), y.to_i64())
+    let scale_x = ((shape.width << 14) / w.h.width).to_i64()
+    let scale_y = ((shape.height << 14) / w.h.height).to_i64()
+    let frac_x = ((16 * (px << sub) * scale_x) >> 14) & 15
+    let frac_y = ((16 * (py << sub) * scale_y) >> 14) & 15
+    let at_x = (((px * scale_x) >> 14) << 4) + ((mx * scale_x) >> 14) + frac_x
+    let at_y = (((py * scale_y) >> 14) << 4) + ((my * scale_y) >> 14) + frac_y
+    let (step_x, step_y) = ((16 * scale_x) >> 14, (16 * scale_y) >> 14)
+    let (fx, fy) = ((at_x & 15).to_u64(), (at_y & 15).to_u64())
+    let many_x = (((pw - 1) * step_x.to_u64() + fx) >> 4) + 8
+    let many_y = (((pn - 1) * step_y.to_u64() + fy) >> 4) + 8
+    if many_x > SOURCE_LINE || many_y > SOURCE_LINE { return false }
+    if !w.load(refs, shape, r, c, (at_x >> 4) - 3, (at_y >> 4) - 3, many_x, many_y) { return false }
+    if l == 0 {
+        plain_inter(w.source, SOURCE_LINE, taps, fx, fy, step_x.to_u64(), step_y.to_u64(), pw, pn, w.shape.depth, mut w.one)
+    } else {
+        plain_inter(w.source, SOURCE_LINE, taps, fx, fy, step_x.to_u64(), step_y.to_u64(), pw, pn, w.shape.depth, mut w.two)
+    }
+    true
+}
+
+@inline(always)
+priv fn keep_64(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+pub fn Refs.shape(r: Refs, k: u64) -> Option<Shape> { if k < r.stores.len() { .Some(r.stores[k].with { s => s.shape }) } else { .None } }
+
+/// Copies `many_x` x `many_y` samples of plane `c` of reference `r` from `x`, `y` on. Outside the picture the nearest sample inside counts.
+@overflow(wrap)
+pub fn Worker.load(mut w: Worker, refs: Refs, shape: Shape, r: u64, c: u64, x: i64, y: i64, many_x: u64, many_y: u64) -> bool {
+    let wide = shape.depth > 8
+    let sub: u64 = if c == 0 { 0 } else { 1 }
+    let last_x = ((shape.width + sub) >> sub).to_i64() - 1
+    let last_y = ((shape.height + sub) >> sub).to_i64() - 1
+    let (from, stride) = plane_at(shape.stride, c)
+    let rows = 64u64 >> sub
+    for i in 0..many_y {
+        let py = keep_64(y + i.to_i64(), 0, last_y).to_u64()
+        let k = std.num.min((py + LIFT) / rows, shape.high - 1)
+        if !w.reach(refs, r, k) { return false }
+        let line = from + (py + LIFT - k * rows) * stride
+        load_row(w.near_bands.view_of()[r * MOST_BANDS + k..r * MOST_BANDS + k + 1], line, x, last_x, many_x, wide, mut w.source, i * SOURCE_LINE)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn load_row(from: [Option<std.sync.Shared<Band>>], line: u64, x: i64, last: i64, many: u64, wide: bool, mut out: [u16], to: u64) {
+    if from[0] is .Some(h) {
+        h.with { band => for j in 0..many { out[to + j] = sample(band.samples, line + keep_64(x + j.to_i64(), 0, last).to_u64(), wide).to_u16() } }
+    }
+}

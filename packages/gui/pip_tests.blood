@@ -1,0 +1,277 @@
+namespace gui
+
+priv fn tell_pip(mut s: State, msg: Msg) { on(mut s, msg.clone(), mut ui.Cmds.new<Msg>()) }
+
+priv fn clip(id: str) -> core.Video { core.Video { id: id.clone(), title: "Video $id", by: "Someone", length: "2:00" } }
+
+priv fn watching() -> State {
+    let s = State { w: 1280.0, h: 820.0, calm: true }
+    tell_pip(mut s, .Tube(.Switch))
+    tell_pip(mut s, .Tube(.Open(clip("v1"))))
+    s.core.play.status = .Playing
+    s
+}
+
+priv fn browsing() -> State {
+    let s = watching()
+    tell_pip(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    s
+}
+
+test "picture in picture needs a video of this side" {
+    let s = State {}
+    tell_pip(mut s, .Tube(.Switch))
+    tell_pip(mut s, .Tube(.Pip))
+    assert !s.tube.pip && s.core.toast == "Play a video first"
+}
+
+test "picture in picture goes on while other pages are browsed" {
+    let s = watching()
+    tell_pip(mut s, .Tube(.Pip))
+    assert s.screen() == .Float && s.film_id() == "v1"
+    tell_pip(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    assert s.screen() == .Float && s.film_id() == "v1" && s.mini_room() == 0.0
+    tell_pip(mut s, .Tube(.Pip))
+    assert s.screen() == .Mini && s.core.play.status == .Playing
+}
+
+test "closing picture in picture pauses the video at its place" {
+    let s = watching()
+    s.core.play.pos_ms = 31_000
+    tell_pip(mut s, .Tube(.Pip))
+    tell_pip(mut s, .Pip(.Shut))
+    assert !s.tube.pip && s.core.play.status == .Paused && s.core.play.pos_ms == 31_000 && s.core.now_id() == "v1"
+    tell_pip(mut s, .Tube(.Pip))
+    tell_pip(mut s, .Pip(.Shut))
+    assert s.core.play.status == .Paused
+}
+
+test "back to the app opens the watch page and keeps playing" {
+    let s = browsing()
+    tell_pip(mut s, .Tube(.Pip))
+    tell_pip(mut s, .Pip(.Home))
+    assert !s.tube.pip && s.floating.home && s.screen() == .Watch && s.tube.here.spot.id == "v1" && s.core.play.status == .Playing
+}
+
+test "going to music ends picture in picture" {
+    let s = watching()
+    tell_pip(mut s, .Tube(.Pip))
+    tell_pip(mut s, .Tube(.Switch))
+    assert !s.tube.pip && !s.tube.on && s.film_id() == ""
+}
+
+test "the small player shows on other pages, opens the video again and stops it when closed" {
+    let s = browsing()
+    assert s.screen() == .Mini && s.film_id() == "v1" && s.mini_room() > 200.0
+    tell_pip(mut s, .Tube(.Show))
+    assert s.screen() == .Watch && s.mini_room() == 0.0
+    tell_pip(mut s, .Back)
+    assert s.screen() == .Mini
+    tell_pip(mut s, .Pip(.Drop))
+    assert s.screen() == .Away && !s.core.tube.on && s.film_id() == "" && s.core.play.status != .Playing
+}
+
+test "a smaller picture asks for less room" {
+    let s = watching()
+    s.scale = 2.0
+    let full = s.film_room()
+    tell_pip(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    let mini = s.film_room()
+    tell_pip(mut s, .Tube(.Pip))
+    s.floating.scale = 1.0
+    assert full > mini && mini == 406 && s.film_room() == 225
+}
+
+test "a chosen height wins over the room" {
+    assert height_for(225, 0, 2160, 10, true) <= 360
+    assert height_for(225, 1080, 2160, 10, true) == 1080
+    assert height_for(2000, 0, 720, 10, true) <= 720
+}
+
+test "a smaller video is asked for only after a while, a larger one at once" {
+    assert next_height(1080, 360, 1_000_000_000, true) == 0
+    assert next_height(1080, 360, 5_000_000_000, true) == 360
+    assert next_height(1080, 360, 5_000_000_000, false) == 0
+    assert next_height(360, 1080, 0, false) == 1080
+    assert next_height(720, 720, 9_000_000_000, true) == 0
+}
+
+priv const DESK: Frame = Frame { x: 0.0, y: 50.0, w: 1440.0, h: 800.0 }
+
+test "the floating window starts in the bottom right corner and comes back where it was" {
+    let up = first_frame(DESK, .None, 400.0, 16.0 / 9.0, true)
+    assert up == Frame { x: 1016.0, y: 74.0, w: 400.0, h: 225.0 }
+    assert first_frame(DESK, .None, 400.0, 16.0 / 9.0, false).y == 601.0
+    let kept = Frame { x: 100.0, y: 500.0, w: 480.0, h: 270.0 }
+    assert first_frame(DESK, .Some(kept), 400.0, 16.0 / 9.0, true) == kept
+    assert first_frame(DESK, .Some(Frame { x: 5000.0, ..kept }), 400.0, 16.0 / 9.0, true) == up
+}
+
+test "a tall video turns the window and keeps its corner" {
+    let up = first_frame(DESK, .None, 400.0, 16.0 / 9.0, true)
+    let tall = reshaped(up, 9.0 / 16.0, DESK)
+    assert tall == Frame { x: 1191.0, y: 74.0, w: 225.0, h: 400.0 }
+    assert reshaped(tall, 16.0 / 9.0, DESK) == up
+}
+
+test "dragging moves the window and its corners resize it in shape" {
+    let f = Frame { x: 1000.0, y: 100.0, w: 400.0, h: 225.0 }
+    let g = Grab { corner: .Middle, px: 1100.0, py: 200.0, frame: f }
+    assert g.moved(1090.0, 230.0, DESK) == Frame { x: 990.0, y: 130.0, ..f }
+    let c = Grab { corner: .TopLeft, ..g }
+    let big = c.moved(1020.0, 200.0, DESK)
+    assert big == Frame { x: 920.0, y: 100.0, w: 480.0, h: 270.0 }
+    assert c.moved(1900.0, 200.0, DESK).w == 240.0
+    assert c.moved(-9000.0, 200.0, DESK).h <= 721.0
+    let low = Grab { corner: .LowRight, ..g }
+    assert low.moved(1180.0, 200.0, DESK) == Frame { x: 1000.0, y: 55.0, w: 480.0, h: 270.0 }
+}
+
+priv fn show_pane(mut w: ui.Scene<Msg>, s: State, look: Covers, pane: Pane) {
+    w.invalidate()
+    let _ = w.step_with(s, mut ui.FakeShell {}, ui.OutlineText { advance: 7.0 }, { s, mut v => draw_pane(mut v, look, look, s, pane) })
+}
+
+priv fn send_pane(mut w: ui.Scene<Msg>, mut s: State, look: Covers, pane: Pane, input: ui.Input) {
+    w.input_with(mut s, input, { s, mut v => draw_pane(mut v, look, look, s, pane) }) { mut s, move m, move c =>
+        on(mut s, move m, mut c)
+        c
+    }
+    show_pane(mut w, s, look, pane)
+}
+
+priv fn tap_pane(mut w: ui.Scene<Msg>, mut s: State, look: Covers, pane: Pane, x: f32, y: f32) {
+    send_pane(mut w, mut s, look, pane, .Move { x, y })
+    send_pane(mut w, mut s, look, pane, .Down { x, y })
+    send_pane(mut w, mut s, look, pane, .Up { x, y })
+}
+
+test "the floating window answers the pointer" {
+    let s = watching()
+    tell_pip(mut s, .Tube(.Pip))
+    let look = Covers.new(1.0)
+    defer look.close()
+    let w = ui.Scene.open<Msg>(256, 400.0, 225.0)
+    show_pane(mut w, s, look, .Float)
+    send_pane(mut w, mut s, look, .Float, .Move { x: 120.0, y: 150.0 })
+    assert s.floating.over
+    send_pane(mut w, mut s, look, .Float, .Move { x: -16.0, y: -16.0 })
+    assert !s.floating.over
+    send_pane(mut w, mut s, look, .Float, .Move { x: 120.0, y: 150.0 })
+    s.core.play.dur_ms = 120_000
+    s.core.play.pos_ms = 30_000
+    tap_pane(mut w, mut s, look, .Float, 265.0, 112.0)
+    assert s.core.play.pos_ms == 40_000
+    tap_pane(mut w, mut s, look, .Float, 135.0, 112.0)
+    assert s.core.play.pos_ms == 30_000
+    tap_pane(mut w, mut s, look, .Float, 200.0, 112.0)
+    assert s.core.play.status == .Paused
+    send_pane(mut w, mut s, look, .Float, .Down { x: 100.0, y: 170.0 })
+    send_pane(mut w, mut s, look, .Float, .Move { x: 130.0, y: 180.0 })
+    assert s.floating.pulling && s.floating.pull == .Middle
+    send_pane(mut w, mut s, look, .Float, .Up { x: 130.0, y: 180.0 })
+    assert !s.floating.pulling && s.core.play.status == .Paused
+    send_pane(mut w, mut s, look, .Float, .Down { x: 396.0, y: 221.0 })
+    send_pane(mut w, mut s, look, .Float, .Move { x: 380.0, y: 200.0 })
+    assert s.floating.pull == .LowRight
+    send_pane(mut w, mut s, look, .Float, .Up { x: 380.0, y: 200.0 })
+    tap_pane(mut w, mut s, look, .Float, 25.0, 25.0)
+    assert !s.tube.pip && s.floating.home && s.screen() == .Watch
+    tell_pip(mut s, .Tube(.Pip))
+    show_pane(mut w, s, look, .Float)
+    tap_pane(mut w, mut s, look, .Float, 375.0, 25.0)
+    assert !s.tube.pip && s.core.play.status == .Paused
+}
+
+test "the small player answers clicks and nothing under it does" {
+    let s = browsing()
+    let look = Covers.new(1.0)
+    defer look.close()
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 820.0)
+    show_pane(mut w, s, look, .Main)
+    tap_pane(mut w, mut s, look, .Main, 1160.0, 769.0)
+    assert s.core.play.status == .Paused && s.screen() == .Mini
+    tap_pane(mut w, mut s, look, .Main, 1080.0, 640.0)
+    assert s.screen() == .Watch
+    tell_pip(mut s, .Back)
+    show_pane(mut w, s, look, .Main)
+    tap_pane(mut w, mut s, look, .Main, 1236.0, 769.0)
+    assert s.screen() == .Away && !s.core.tube.on
+}
+
+priv linear struct Panes { runner: ui.app.Runner<Pane, Msg>, booth: Booth, look: Covers, small: Covers, show: Projector, state: State }
+
+priv fn Panes.step(mut d: Panes) needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, Glass } {
+    d.runner.wake_now()
+    let more = d.runner.next(
+        mut d.state,
+        { s, mut sh => declare_windows(mut sh, s, ui.Size.new(1280.0, 820.0), -1) },
+        { id, s, mut v => draw_pane(mut v, d.look, d.small, s, id) },
+        { mut s, move m, mut c => on(mut s, move m, mut c) },
+    )
+    assert more
+    tend_float(mut d.runner, mut d.state, mut d.small)
+    carry_picture(mut d.runner, d.booth, mut d.show, mut d.state)
+}
+
+priv fn Panes.turn(mut d: Panes) needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip, Glass } { for _ in 0u64..3 { d.step() } }
+
+priv fn Panes.close(move d: Panes) needs { ui.WindowHost } {
+    let Panes { runner, booth, look, small, .. } = move d
+    runner.close()
+    Booth.release(move booth)
+    look.close()
+    small.close()
+}
+
+test "the second window lives only while picture in picture is on" {
+    provide { ui.WindowHost, ui.MacUnsafeHost, video.Chip, Glass, std.sys.Host } {
+        let booth = Booth { deck: video.Deck.open(true), asks: std.sync.Channel.unbounded(), news: std.sync.Channel.unbounded(), chip: false, cores: 4, tallest: 1080 }
+        let d = Panes { runner: ui.app.Runner.open_headless<Pane, Msg>(), booth, look: Covers.new(1.0), small: Covers.new(1.0), show: Projector {}, state: watching() }
+        defer d.close()
+        d.step()
+        assert d.runner.is_open(.Main)
+        d.turn()
+        assert d.runner.open_count() == 1 && d.state.floating.at == .Main
+        for _ in 0u64..2 {
+            tell_pip(mut d.state, .Tube(.Pip))
+            d.turn()
+            assert d.runner.open_count() == 2 && d.runner.is_open(.Float) && d.state.floating.at == .Float
+            assert d.state.w == 1280.0 && d.state.floating.w == 400.0 && d.state.floating.h == 225.0
+            tell_pip(mut d.state, .Pip(.Shut))
+            d.turn()
+            assert d.runner.open_count() == 1 && !d.runner.is_open(.Float) && d.state.floating.at == .Main && !d.state.floating.ready
+        }
+    }
+}
+
+test "letting go outside the window hides its buttons" {
+    let s = State {}
+    let frame = Frame { x: 100.0, y: 100.0, w: 240.0, h: 135.0 }
+    s.floating.over = true
+    s.let_float_go(FloatFacts { px: 150.0, py: 150.0, frame })
+    assert s.floating.over && !s.floating.pulling
+    s.let_float_go(FloatFacts { px: 50.0, py: 150.0, frame })
+    assert !s.floating.over
+}
+
+test "the page beside the small player still scrolls and opens videos" {
+    let s = browsing()
+    s.hear_tube(TubeNews { slot: .Page, turn: s.tube.page_turn, got: .Page { head: innertube.TubeHead {}, feed: innertube.TubeFeed { items: [clip("r$i") for i in 0..30] } } })
+    let look = Covers.new(1.0)
+    defer look.close()
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 820.0)
+    show_pane(mut w, s, look, .Main)
+    send_pane(mut w, mut s, look, .Main, .Move { x: 500.0, y: 300.0 })
+    send_pane(mut w, mut s, look, .Main, .Wheel { x: 500.0, y: 300.0, dx: 0.0, dy: 120.0 })
+    assert s.tube.here.off > 0.0
+    tap_pane(mut w, mut s, look, .Main, 500.0, 300.0)
+    assert s.screen() == .Watch && s.core.now_id() != "v1"
+}
+
+test "a card under the floating window does not stay lit" {
+    let s = State {}
+    s.peek.pointer.set((40.0, 40.0))
+    tell_tube(mut s, .Pip(.Over(true)))
+    assert s.floating.over && s.peek.pointer.get() == NOWHERE
+}

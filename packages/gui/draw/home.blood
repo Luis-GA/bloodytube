@@ -1,0 +1,61 @@
+namespace gui
+
+fn draw_home_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.col("h", ui.Box { h: .Fill, pad: pad(MARGIN, PAGE_TOP, MARGIN, 0.0) }) { v =>
+        v.text_box("hello", "Fresh blood", .Fill, px(64.0), v.style(type_of(60.0, TITLES, 0xffffff)))
+        v.describe_heading()
+        v.spacer("s", .Fill, px(16.0))
+        if !s.core.lib.moods.is_empty() { draw_moods(mut v, look, s) }
+        if s.core.lib.shelves.is_empty() { draw_home_wait(mut v, look, s) }
+    }
+}
+
+priv fn draw_home_wait(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.col("wait", ui.Box { h: px(260.0), gap: 16.0, align: .Center, justify: .Center }) { v =>
+        if s.core.home_loading { return spinner(mut v, "s", 48.0, BLOOD) }
+        sign(mut v, look, "i", "note", 64.0, 50.0, 0x6a5f61)
+        v.text("t", "YouTube Music did not answer", v.style(ui.Style { color: .Some(ink(DIM)), font: ui.Font.aligned(15.5, REGULAR, .Center) }))
+        pill(mut v, "again", "Try again", .Reload)
+    }
+}
+
+fn Thing.press(x: Thing, spot: str) -> Msg { .Press { spot: spot.clone(), play: if x.lit { .Toggle } else { x.play.clone() } } }
+
+fn Thing.tap(x: Thing, spot: str) -> Msg { if x.open is .Nothing { .Press { spot: spot.clone(), play: x.play.clone() } } else { x.open.clone() } }
+
+fn Thing.name_ink(x: Thing) -> u32 { if x.lit { BRIGHT } else { TEXT } }
+
+priv fn draw_mood(mut v: ui.View<Msg>, s: State, i: u64) {
+    let mood = s.core.lib.moods[i]
+    let on = s.core.mood == mood.key
+    let st = if on { ui.Style { corners: .Capsule, bg: .Some(ink(BLOOD)) } } else { ui.Style { corners: .Capsule, bg: .Some(white(0.08)), hover_bg: .Some(white(0.15)), pressed_bg: .Some(white(0.2)) } }
+    v.row_ix(i, ui.Box { w: .Hug, h: px(34.0), align: .Center, pad: ui.Insets.xy(15.0, 0.0), style: v.style(st) }) { v =>
+        v.on_click(.Core(.ChooseMood(mood.key.clone())))
+        word(mut v, "t", mood.name, type_of(14.0, MEDIUM, if on { 0xffffff } else { TEXT }))
+    }
+}
+
+priv fn moods_shown(mut v: ui.View<Msg>, s: State, first: u64, room: f32) -> u64 {
+    let used: f32 = 0.0
+    let end = first
+    while end < s.core.lib.moods.len() {
+        used += wide(mut v, s.core.lib.moods[end].name, type_of(14.0, MEDIUM, TEXT)) + 38.0
+        if used > room { break }
+        end += 1
+    }
+    end
+}
+
+priv fn draw_moods(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let count = s.core.lib.moods.len()
+    let first = std.num.min(s.slid_to(MOODS).to_u64(), count)
+    let end = moods_shown(mut v, s, first, s.inner_w() - 76.0)
+    let whole = first == 0 && end == count
+    v.row("moods", ui.Box { h: px(MOODS_H), gap: 8.0 }) { v =>
+        for i in first..end { draw_mood(mut v, s, i) }
+        if whole { return }
+        v.space()
+        turner(mut v, look, "back", "left", "Back", first > 0, .Turn { key: MOODS, to: 0.0 })
+        turner(mut v, look, "on", "right", "More", end < count, .Turn { key: MOODS, to: end.to_f32() })
+    }
+}

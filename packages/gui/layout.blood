@@ -1,0 +1,221 @@
+namespace gui
+
+pub const SIDE_SMALL: f32 = 76.0
+pub const RIGHT_WIDE: f32 = 372.0
+pub const PAGE_LEAST: f32 = 480.0
+pub const BAR_H: f32 = 88.0
+pub const TOP_H: f32 = 56.0
+pub const PAGE_TOP: f32 = 80.0
+pub const ROW: f32 = 60.0
+pub const HEAD: f32 = 34.0
+pub const HERO_ART: f32 = 180.0
+pub const HERO_H: f32 = 352.0
+pub const SEARCH_ART: f32 = 64.0
+pub const SEARCH_H: f32 = 152.0
+pub const CARD_LEAST: f32 = 176.0
+pub const SEARCH_CARD_LEAST: f32 = 110.0
+pub const SIDE_ROW: f32 = 58.0
+pub const BRAND_H: f32 = 58.0
+pub const NAV_ROW: f32 = 40.0
+pub const NAV_GAP: f32 = 2.0
+pub const NAV_H: f32 = 132.0
+pub const BRAND_MORE: f32 = 40.0
+pub const ICON_MID: f32 = 38.0
+pub const SHELF_H: f32 = 44.0
+pub const ACCOUNT_H: f32 = 124.0
+pub const ACCOUNT_SMALL: f32 = 64.0
+pub const UPDATE_H: f32 = 42.0
+pub const QUEUE_ROW: f32 = 60.0
+pub const QUEUE_TOP: f32 = 246.0
+pub const MARGIN: f32 = 32.0
+pub const MOODS_H: f32 = 40.0
+pub const STAGE_TOP: f32 = 72.0
+
+pub struct Page {
+    pub hero: f32 = 0.0
+    pub head: f32 = 0.0
+    pub rows: u64 = 0
+    pub racks: Vec<f32> = []
+    pub end: f32 = 40.0
+}
+
+@derive(Copy)
+pub struct Span { pub first: u64, pub end: u64, pub top: f32 }
+
+pub fn Page.blocks(p: Page) -> u64 { 3 + p.rows + p.racks.len() }
+
+pub fn Page.top_of_row(p: Page, i: u64) -> f32 { p.hero + p.head + i.to_f32() * ROW }
+
+pub fn Page.height(p: Page) -> f32 {
+    let h = p.top_of_row(p.rows) + p.end
+    for x in p.racks { h += x }
+    h
+}
+
+pub fn Page.size(p: Page, block: u64) -> f32 {
+    if block == 0 { return p.hero }
+    if block == 1 { return p.head }
+    if block < 2 + p.rows { return ROW }
+    let k = block - 2 - p.rows
+    if k < p.racks.len() { p.racks[k] } else { p.end }
+}
+
+priv fn Page.jump(p: Page, off: f32) -> (u64, f32) {
+    if off <= p.hero + p.head || p.rows == 0 { return (0, 0.0 - off) }
+    let k = std.num.min(((off - p.hero - p.head) / ROW).to_u64(), p.rows)
+    (2 + k, p.top_of_row(k) - off)
+}
+
+pub fn Page.span(p: Page, off: f32, view: f32) -> Span {
+    let (i, y) = p.jump(off)
+    while i + 1 < p.blocks() && y + p.size(i) <= 0.0 {
+        y += p.size(i)
+        i += 1
+    }
+    let (first, top) = (i, y)
+    while i < p.blocks() && y < view {
+        y += p.size(i)
+        i += 1
+    }
+    Span { first, end: i, top }
+}
+
+pub fn cards(w: f32, least: f32) -> (u64, f32) {
+    let n = std.num.max(((w + 20.0) / (least + 20.0)).to_u64(), 2)
+    (n, (w + 20.0) / n.to_f32() - 20.0)
+}
+
+pub fn State.slim(s: State) -> bool { s.w < 860.0 }
+
+pub fn strip_h() -> f32 { if on_mac() { 34.0 } else { 6.0 } }
+
+pub fn brand_h(open: f32) -> f32 { BRAND_H + BRAND_MORE * (1.0 - open) }
+
+pub fn State.nav_top(s: State) -> f32 { strip_h() + brand_h(s.side_open()) }
+
+pub fn State.side_top(s: State) -> f32 { s.nav_top() + NAV_H + SHELF_H }
+
+pub fn State.account_h(s: State) -> f32 {
+    if s.core.account == .Off { return 0.0 }
+    ACCOUNT_SMALL + (ACCOUNT_H - ACCOUNT_SMALL) * s.side_open()
+}
+
+pub fn State.update_h(s: State) -> f32 { if s.update == .Off { 0.0 } else { UPDATE_H } }
+
+pub fn State.side_view(s: State) -> f32 { std.f32.max(s.main_h() - s.side_top() - s.update_h() - s.account_h(), 0.0) }
+
+pub fn State.staged(s: State) -> bool { s.core.drawer == .Now }
+
+pub fn State.panel(s: State) -> core.Drawer { if s.staged() { s.under } else { s.core.drawer } }
+
+pub fn State.right_alone(s: State) -> bool { s.slim() && s.panel() != .Hidden }
+
+pub fn State.right_w(s: State) -> f32 {
+    if s.panel() == .Hidden { return 0.0 }
+    if s.right_alone() { return s.w - s.side_w() }
+    std.f32.clamp(s.w - s.side_w() - PAGE_LEAST, 260.0, RIGHT_WIDE)
+}
+
+pub fn State.main_w(s: State) -> f32 { s.w - s.side_w() - s.right_w() }
+
+pub fn State.main_h(s: State) -> f32 { s.h - BAR_H }
+
+pub fn State.inner_w(s: State) -> f32 { s.main_w() - MARGIN * 2.0 }
+
+pub fn State.tiles_across(s: State) -> u64 {
+    let w = s.inner_w()
+    if w > 860.0 { 4 } else if w > 620.0 { 3 } else { 2 }
+}
+
+priv fn State.home_page(s: State) -> Page {
+    if s.core.lib.shelves.is_empty() { return Page { hero: 510.0 } }
+    let hero = PAGE_TOP + 80.0 + if s.core.lib.moods.is_empty() { 0.0 } else { MOODS_H + 6.0 }
+    Page { hero, racks: [s.reel(x.shape, x.items.len()).height() for x in s.core.lib.shelves] }
+}
+
+pub fn State.page(s: State, rows: u64) -> Page {
+    match s.core.page {
+        .Home => s.home_page()
+        .Search => s.search_page(rows)
+        .Saved => s.saves_page()
+        _ => plain_page(rows)
+    }
+}
+
+priv fn plain_page(rows: u64) -> Page {
+    if rows == 0 { Page { hero: 470.0 } } else { Page { hero: HERO_H, head: HEAD, rows } }
+}
+
+priv fn State.search_page(s: State, rows: u64) -> Page {
+    if s.search_blank() { return plain_page(0) }
+    let names = if rows == 0 { 0.0 } else { HEAD }
+    let racks = [s.found_h(i) for i in 1..std.num.max(s.core.lib.found.len(), 1)]
+    Page { hero: SEARCH_H, head: s.top_rack_h() + names, rows, racks }
+}
+
+pub fn State.search_blank(s: State) -> bool {
+    !s.core.searching && !s.core.finding && s.core.lib.search_ids.is_empty() && s.core.lib.found.is_empty()
+}
+
+pub fn State.card_least(s: State) -> f32 { if s.core.page == .Search { SEARCH_CARD_LEAST } else { CARD_LEAST } }
+
+priv fn State.found_h(s: State, i: u64) -> f32 {
+    let shelf = s.core.lib.found[i]
+    s.reel(shelf.shape, shelf.items.len()).height()
+}
+
+pub fn State.top_rack_h(s: State) -> f32 {
+    if s.core.page != .Search { return 0.0 }
+    if !s.core.lib.found.is_empty() { return s.found_h(0) }
+    if s.core.finding { s.reel(.Cards, 1).height() } else { 0.0 }
+}
+
+pub fn State.shelf(s: State, i: u64) -> view core.Shelf from { s } {
+    if s.core.page == .Search { s.core.lib.found[i] } else { s.core.lib.shelves[i] }
+}
+
+pub fn State.side_most(s: State) -> f32 {
+    let all = s.library_things().len().to_f32() * SIDE_ROW + 12.0
+    std.f32.max(all - s.side_view(), 0.0)
+}
+
+pub fn State.queue_top(s: State) -> f32 { if s.staged() { STAGE_TOP + 48.0 } else { QUEUE_TOP } }
+
+pub fn State.right_most(s: State) -> f32 {
+    let all = s.queue_top() + s.core.queue.upcoming(500).len().to_f32() * QUEUE_ROW + 24.0
+    std.f32.max(all - s.main_h(), 0.0)
+}
+
+pub fn State.main_most(s: State) -> f32 {
+    std.f32.max(s.page(s.rows().len()).height() - s.main_h(), 0.0)
+}
+
+pub fn State.rows(s: State) -> Vec<u32> { if s.core.page == .Home { [] } else { s.core.visible_tracks() } }
+
+pub fn State.show_row(mut s: State, i: u64) {
+    let page = s.page(s.rows().len())
+    let y = page.top_of_row(i)
+    s.off = std.f32.clamp(s.off, y + ROW + 20.0 - s.main_h(), std.f32.max(y - TOP_H - 20.0, 0.0))
+}
+
+priv fn State.place_now(s: State) -> u64 {
+    let songs = s.core.lib.mix.tracks.len() + s.core.lib.search_ids.len() + s.core.lib.liked.len() + s.core.lib.own.len()
+    let drawn: Vec<u64> = [bits(s.off), bits(s.side_off), bits(s.right_off), bits(s.w), bits(s.h), bits(s.side_w()), bits(s.words.at), bits(s.words.off)]
+    drawn.push(s.back.len() * 64 + s.ahead.len())
+    drawn.push(songs * 64 + s.core.lib.shelves.len())
+    drawn.push(s.core.lib.found.len() * 2 + flag(s.core.finding))
+    drawn.push(s.slips)
+    drawn.push(s.saves.rev)
+    drawn.push(flag(s.films()) + flag(s.film.broad) * 2 + s.film_room() * 4)
+    drawn.push(bits(s.flow.gap))
+    drawn.push(s.tube_place())
+    drawn.push(flag(s.staged()) + flag(s.stage_list) * 2 + flag(s.panel() == .Hidden) * 4 + flag(s.core.palette is .None) * 8 + flag(s.aside) * 16)
+    stamp(drawn)
+}
+
+pub fn State.note_place(mut s: State) {
+    let now = s.place_now()
+    if now == s.place { return }
+    s.place = now
+    s.shifts += 1
+}

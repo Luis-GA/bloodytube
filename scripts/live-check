@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+helper="$PWD/linux/bloodytube-unlock"
+if [ "$(uname -s)" = Darwin ]; then
+  mkdir -p "$dir/MacOS" "$dir/Resources"
+  cp -R assets/solver "$dir/Resources/solver"
+  clang -fobjc-arc -O2 -mmacosx-version-min=15.0 -framework Foundation -framework JavaScriptCore \
+    macos/unlock.m -o "$dir/MacOS/bloodytube-unlock"
+  helper="$dir/MacOS/bloodytube-unlock"
+fi
+blood build bloodytube.main -o "$dir/bloodytube" >"$dir/build.log" 2>&1 || { cat "$dir/build.log" >&2; exit 1; }
+"$dir/bloodytube" --live-check "$helper"

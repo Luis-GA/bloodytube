@@ -1,0 +1,374 @@
+namespace gui
+
+priv fn press_guide(mut s: State, msg: Msg) { on(mut s, msg.clone(), mut ui.Cmds.new<Msg>()) }
+
+priv fn a_fan(id: str) -> core.Video { core.Video { id: id.clone(), kind: .Channel, title: "Channel $id", face: "https://yt3.ggpht.com/$id" } }
+
+priv fn a_list(id: str) -> core.Video { core.Video { id: "P$id", kind: .List, title: "List $id" } }
+
+priv fn some(made: str -> core.Video, first: u64, end: u64) -> Vec<core.Video> { [made("n$i") for i in first..end] }
+
+priv fn feed_got(items: Vec<core.Video>, next: str) -> TubeGot {
+    .Page { head: innertube.TubeHead {}, feed: innertube.TubeFeed { items: items.clone(), next: next.clone() } }
+}
+
+priv fn answer_own(mut s: State, items: Vec<core.Video>, next: str) {
+    s.hear_tube(TubeNews { slot: .Own, turn: s.tube.own.turn, got: feed_got(items, next) })
+}
+
+priv fn miss_one(mut s: State) { s.hear_tube(TubeNews { slot: .Own, turn: s.tube.own.turn, got: .Failed("No internet") }) }
+
+priv fn ids(list: Vec<core.Video>) -> Vec<str> { [x.id.clone() for x in list] }
+
+priv fn asked_for(s: State) -> str {
+    if s.tube.asks.is_empty() { return "" }
+    match s.tube.asks[s.tube.asks.len() - 1].want {
+        .Guide => "guide"
+        .Load(.Page { id, .. }) => id.clone()
+        .Load(.Token(next)) => next.clone()
+        _ => "other"
+    }
+}
+
+priv fn a_guest() -> State {
+    let s = State {}
+    hear(mut s, .AccountChanged(.Out))
+    press_guide(mut s, .Tube(.Switch))
+    s
+}
+
+priv fn a_member() -> State {
+    let s = a_guest()
+    hear(mut s, .AccountChanged(.In))
+    s
+}
+
+priv fn a_member_with(channels: Vec<core.Video>, lists: Vec<core.Video>) -> State {
+    let s = a_member()
+    answer_own(mut s, channels, "")
+    answer_own(mut s, lists, "")
+    answer_own(mut s, channels, "")
+    s.tube.asks = []
+    s
+}
+
+test "one sign in gives both sides the same account" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, std.sys.ProcSys, std.os.Libc } {
+        let l = Lines.open(Launch {})
+        defer l.release()
+        let who = innertube.Account { cookie: "SAPISID=k", key: "k", page_id: "77" }
+        l.admit(who)
+        let tube: Vec<TubeAsk> = []
+        let music: Vec<lanes.Call> = []
+        let likes: Vec<lanes.Call> = []
+        let fast: Vec<lanes.Call> = []
+        let _ = l.tube_asks.drain(mut tube)
+        let _ = l.lanes.library.drain(mut music)
+        let _ = l.likes.drain(mut likes)
+        let _ = l.lanes.fast.drain(mut fast)
+        assert tube.len() == 1 && music.len() == 1 && likes.len() == 1 && fast.len() == 1
+        assert tube[0].want is .Session(a) && a == who
+        assert music[0] == lanes.Call.Session(who) && likes[0] == music[0] && fast[0] == music[0]
+    }
+}
+
+test "signing in on the youtube side loads the member's own home and lists" {
+    let s = a_guest()
+    s.tube.asks = []
+    press_guide(mut s, .Account)
+    assert s.errands[s.errands.len() - 1] == Errand.SignIn && standing(s).title == "Signing in"
+    hear(mut s, .AccountChanged(.In))
+    let homes = [x.turn for x in s.tube.asks if x.want is .Load(.Page { id, .. }) && id == "FEwhat_to_watch"]
+    assert homes.len() == 1 && s.core.toast == "Signed in to YouTube"
+    assert asked_for(s) == "guide" && s.tube.on
+}
+
+test "the lists are not asked for before the youtube side is opened" {
+    let s = State {}
+    hear(mut s, .AccountChanged(.In))
+    assert s.tube.asks.is_empty()
+    press_guide(mut s, .Tube(.Switch))
+    assert asked_for(s) == "guide"
+    press_guide(mut s, .Tube(.Switch))
+    let n = s.tube.asks.len()
+    press_guide(mut s, .Tube(.Switch))
+    assert s.tube.asks.len() == n
+}
+
+test "the lists come page by page and the guide shows them" {
+    let s = a_member()
+    let first = some(a_fan, 0, 9)
+    first.push(core.Video { id: "LL", kind: .List, title: "Liked videos" })
+    answer_own(mut s, first, "")
+    assert s.tube.own.channels.len() == 9 && asked_for(s) == "FEplaylist_aggregation"
+    answer_own(mut s, some(a_list, 0, 3), "browse a")
+    assert asked_for(s) == "browse a" && s.tube.own.lists.is_empty()
+    answer_own(mut s, some(a_list, 2, 5), "")
+    assert ids(s.tube.own.lists) == ["Pn0", "Pn1", "Pn2", "Pn3", "Pn4"] && asked_for(s) == "FEchannels"
+    answer_own(mut s, some(a_fan, 7, 12), "")
+    assert s.tube.own.channels.len() == 12 && s.tube.own.step == .Rest
+    let rows = s.guide_rows()
+    assert rows.contains(GuideRow.Head("Playlists")) && rows.contains(.List(4)) && rows.contains(.Channel(6)) && !rows.contains(.Channel(7))
+    assert rows.contains(.More(.Channels)) && !rows.contains(.More(.Lists)) && !rows.contains(.Invite)
+}
+
+test "paging ends when a page is empty and never runs for ever" {
+    let s = a_member()
+    answer_own(mut s, [], "")
+    answer_own(mut s, [], "browse a")
+    assert asked_for(s) == "FEchannels"
+    for i in 0u64..200 { if s.tube.own.step == .Channels { answer_own(mut s, [a_fan("p$i")], "browse on") } }
+    assert s.tube.own.step == .Rest && s.tube.own.channels.len() == 30
+}
+
+test "answers that fail or say nothing make no noise and never show the guest's channels" {
+    let s = a_guest()
+    press_guide(mut s, .Tube(.Follow(a_fan("local"))))
+    hear(mut s, .AccountChanged(.In))
+    s.core.toast = ""
+    miss_one(mut s)
+    miss_one(mut s)
+    miss_one(mut s)
+    assert s.tube.own.step == .Rest && s.core.toast.is_empty() && s.tube.here.trouble.is_empty()
+    assert s.fans().is_empty() && !s.follows("local")
+    s.load_own()
+    for _ in 0u64..3 { answer_own(mut s, [], "") }
+    assert s.fans().is_empty() && !s.guide_rows().contains(.Channel(0))
+    hear(mut s, .AccountChanged(.Out))
+    assert ids(s.fans()) == ["local"] && s.guide_rows().contains(.Channel(0))
+}
+
+test "a refresh that breaks off keeps what was known" {
+    let s = a_member_with(some(a_fan, 0, 4), some(a_list, 0, 2))
+    s.load_own()
+    answer_own(mut s, [a_fan("n1")], "")
+    assert asked_for(s) == "FEchannels"
+    miss_one(mut s)
+    assert ids(s.fans()) == ["n1", "n0", "n2", "n3"] && s.tube.own.lists.len() == 2
+}
+
+test "signing out drops the account's lists and brings the local ones back" {
+    let s = a_guest()
+    press_guide(mut s, .Tube(.Follow(a_fan("local"))))
+    hear(mut s, .AccountChanged(.In))
+    let old = s.tube.own.turn
+    answer_own(mut s, some(a_fan, 0, 3), "")
+    assert !s.follows("local") && s.follows("n1")
+    hear(mut s, .AccountChanged(.Out))
+    assert ids(s.fans()) == ["local"] && s.tube.own.lists.is_empty() && s.guide_rows().contains(.Invite)
+    s.hear_tube(TubeNews { slot: .Own, turn: old, got: feed_got(some(a_fan, 0, 3), "") })
+    assert s.tube.own.channels.is_empty() && s.tube.own.step == .Rest
+}
+
+test "switching the channel drops the lists at once and loads the new ones" {
+    let s = a_member_with(some(a_fan, 0, 3), some(a_list, 0, 2))
+    hear(mut s, .ChannelsFound([core.Channel {}, core.Channel { page_id: "77", who: core.Profile { name: "Sample Band" } }]))
+    let old = s.tube.own.turn
+    press_guide(mut s, .OpenChannels)
+    assert s.core.palette is .Some(_)
+    press_guide(mut s, .Pick(0))
+    assert s.tube.own.lists.is_empty() && s.tube.own.channels.is_empty() && s.core.account == .Waiting
+    s.hear_tube(TubeNews { slot: .Own, turn: old, got: feed_got(some(a_fan, 0, 3), "") })
+    assert s.tube.own.channels.is_empty()
+    hear(mut s, .AccountChanged(.In))
+    assert asked_for(s) == "guide"
+}
+
+test "escape closes the channel list on the youtube side" {
+    let s = a_member()
+    hear(mut s, .ChannelsFound([core.Channel {}, core.Channel { page_id: "77" }]))
+    press_guide(mut s, .OpenChannels)
+    press_guide(mut s, .Escape)
+    assert s.core.palette is .None && s.tube.on
+}
+
+test "pages of the old account are forgotten and a video stays" {
+    let s = a_member()
+    press_guide(mut s, .Tube(.Visit(Spot { kind: .Past })))
+    s.hear_tube(TubeNews { slot: .Page, turn: s.tube.page_turn, got: feed_got([core.Video { id: "v", title: "Seen" }], "") })
+    press_guide(mut s, .Tube(.Open(core.Video { id: "v", title: "Seen" })))
+    hear(mut s, .AccountChanged(.Out))
+    assert s.tube.here.spot.kind == .Watch && s.tube.here.spot.id == "v"
+    for x in s.tube.back { assert x.items.is_empty() }
+    press_guide(mut s, .Tube(.Switch))
+    hear(mut s, .AccountChanged(.In))
+    assert s.tube.here.spot.kind == .Watch
+}
+
+test "a page asked for by the old account is not shown after a switch from the music side" {
+    let s = a_member()
+    let old = s.tube.page_turn
+    press_guide(mut s, .Tube(.Switch))
+    hear(mut s, .AccountChanged(.Out))
+    s.hear_tube(TubeNews { slot: .Page, turn: old, got: feed_got([core.Video { id: "v", title: "Private" }], "") })
+    assert s.tube.here.items.is_empty() && !s.tube.here.asked
+}
+
+test "subscribing shows at once, is told to youtube and is then checked" {
+    let s = a_member_with(some(a_fan, 0, 9), [])
+    assert s.follows("n8")
+    press_guide(mut s, .Tube(.Follow(a_fan("new"))))
+    assert ids(s.fans())[0] == "new" && s.tube.asks.len() == 1 && s.tube.asks[0].slot == .Act
+    wait_until(mut s, 45)
+    assert s.tube.asks.len() == 2 && asked_for(s) == "FEchannels"
+    answer_own(mut s, some(a_fan, 0, 9), "")
+    assert s.follows("new") && s.fans().len() == 10
+    s.load_own()
+    for _ in 0u64..3 { answer_own(mut s, some(a_fan, 0, 9), "") }
+    assert !s.follows("new") && s.fans().len() == 9
+    press_guide(mut s, .Tube(.Follow(a_fan("n3"))))
+    assert !s.follows("n3")
+    assert s.tube.asks[s.tube.asks.len() - 1].want is .Follow { id, on } && id == "n3" && !on
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn wait_until(mut s: State, second: u64) {
+    s.now_ns = second * SECOND_NS
+    press_guide(mut s, .Tube(.CheckOwn))
+}
+
+priv fn own_asks(s: State) -> u64 { [x.turn for x in s.tube.asks if x.slot == .Own].len() }
+
+test "many clicks on subscribe are checked once, after a quiet time" {
+    let s = a_member_with(some(a_fan, 0, 9), [])
+    for i in 0u64..3 {
+        wait_until(mut s, i * 20)
+        press_guide(mut s, .Tube(.Follow(a_fan("new$i"))))
+    }
+    wait_until(mut s, 84)
+    assert own_asks(s) == 0 && s.fans().len() == 12
+    wait_until(mut s, 85)
+    assert own_asks(s) == 1 && asked_for(s) == "FEchannels"
+    answer_own(mut s, some(a_fan, 0, 9), "browse on")
+    answer_own(mut s, [], "")
+    wait_until(mut s, 9_000)
+    assert own_asks(s) == 2 && s.tube.own.step == .Rest && s.fans().len() == 12
+}
+
+test "a click while the channels are being read is kept, can be refused and is checked later" {
+    let s = a_member()
+    answer_own(mut s, some(a_fan, 0, 3), "")
+    answer_own(mut s, [], "")
+    assert asked_for(s) == "FEchannels"
+    press_guide(mut s, .Tube(.Follow(a_fan("n1"))))
+    answer_own(mut s, some(a_fan, 0, 3), "")
+    assert !s.follows("n1") && s.follows("n2")
+    s.hear_tube(TubeNews { slot: .Act, turn: s.tube.own.change_turn, got: .Failed("no") })
+    assert s.follows("n1")
+    let n = own_asks(s)
+    wait_until(mut s, 45)
+    assert own_asks(s) == n + 1 && asked_for(s) == "FEchannels"
+}
+
+test "the check waits for the youtube side" {
+    let s = a_member_with(some(a_fan, 0, 3), [])
+    press_guide(mut s, .Tube(.Follow(a_fan("new"))))
+    press_guide(mut s, .Tube(.Switch))
+    wait_until(mut s, 60)
+    assert own_asks(s) == 0
+    press_guide(mut s, .Tube(.Switch))
+    assert own_asks(s) == 1 && asked_for(s) == "FEchannels"
+}
+
+test "lists that failed to load are asked for again, with a longer pause each time" {
+    let s = a_member()
+    for _ in 0u64..3 { miss_one(mut s) }
+    s.tube.asks = []
+    wait_until(mut s, 29)
+    assert own_asks(s) == 0
+    wait_until(mut s, 30)
+    assert own_asks(s) == 1 && asked_for(s) == "FEplaylist_aggregation"
+    miss_one(mut s)
+    miss_one(mut s)
+    s.tube.asks = []
+    wait_until(mut s, 89)
+    assert own_asks(s) == 0
+    wait_until(mut s, 90)
+    answer_own(mut s, some(a_list, 0, 2), "")
+    answer_own(mut s, some(a_fan, 0, 3), "")
+    assert s.tube.own.lists.len() == 2 && s.fans().len() == 3
+    s.tube.asks = []
+    wait_until(mut s, 9_000)
+    assert own_asks(s) == 0
+}
+
+test "retry and opening the side ask for failed lists sooner, but not at once" {
+    for msg in [TubeMsg.Retry, TubeMsg.Switch] {
+        let s = a_member()
+        answer_own(mut s, some(a_fan, 0, 3), "")
+        answer_own(mut s, some(a_list, 0, 2), "")
+        miss_one(mut s)
+        s.tube.asks = []
+        if msg == .Switch { press_guide(mut s, .Tube(.Switch)) }
+        s.now_ns = 2 * SECOND_NS
+        press_guide(mut s, .Tube(msg.clone()))
+        assert own_asks(s) == 0
+        wait_until(mut s, 5)
+        assert own_asks(s) == 1 && asked_for(s) == "FEchannels" && s.tube.own.lists.len() == 2
+    }
+}
+
+test "a member's click subscribes on youtube and leaves the guest's channels alone" {
+    let s = a_guest()
+    press_guide(mut s, .Tube(.Follow(a_fan("local"))))
+    hear(mut s, .AccountChanged(.In))
+    press_guide(mut s, .Tube(.Follow(a_fan("local"))))
+    assert s.tube.asks[s.tube.asks.len() - 1].want is .Follow { id, on } && id == "local" && on
+    press_guide(mut s, .Tube(.Follow(a_fan("mine"))))
+    assert s.follows("local") && s.follows("mine") && ids(s.tube.kept.follows) == ["local"]
+    answer_own(mut s, some(a_fan, 0, 3), "")
+    assert s.fans().len() == 5
+    s.hear_tube(TubeNews { slot: .Act, turn: s.tube.own.change_turn, got: .Failed("no") })
+    assert !s.follows("mine") && ids(s.tube.kept.follows) == ["local"]
+}
+
+test "a click while the account is still coming is not put on the guest's list" {
+    let s = a_guest()
+    s.core.account = .Waiting
+    press_guide(mut s, .Tube(.Follow(a_fan("early"))))
+    assert s.tube.kept.follows.is_empty() && s.tube.asks.len() == 1 && s.core.toast.contains("signing in")
+}
+
+test "a subscription youtube refuses is taken back" {
+    let s = a_member_with(some(a_fan, 0, 3), [])
+    press_guide(mut s, .Tube(.Follow(a_fan("new"))))
+    s.hear_tube(TubeNews { slot: .Act, turn: s.tube.own.change_turn, got: .Failed("YouTube did not take the change") })
+    assert !s.follows("new") && s.core.toast.contains("did not take") && s.tube.kept.follows.is_empty()
+    press_guide(mut s, .Tube(.Follow(a_fan("n1"))))
+    s.hear_tube(TubeNews { slot: .Act, turn: s.tube.own.change_turn, got: .Failed("no") })
+    assert s.follows("n1")
+}
+
+test "the guide unfolds, scrolls to its end and folds back" {
+    let s = a_member_with(some(a_fan, 0, 60), some(a_list, 0, 2))
+    assert s.more_label(.Channels) == "Show 53 more"
+    press_guide(mut s, .Tube(.Unfold(.Channels)))
+    assert s.tube.on && s.guide_rows().contains(.Channel(59)) && s.more_label(.Channels) == "Show less"
+    let stirs = s.stirs
+    let page = s.tube.here.off
+    press_guide(mut s, .SideScroll(9_999.0))
+    assert s.tube.guide_off > 1_000.0 && s.tube.here.off == page && s.side_off == 0.0 && s.stirs == stirs
+    let long = guide_page(s.guide_rows())
+    let sp = long.span(s.tube.guide_off, s.guide_h())
+    assert sp.end == long.blocks() && sp.end - sp.first < 25
+    press_guide(mut s, .Tube(.Unfold(.Channels)))
+    assert s.tube.guide_off == s.guide_deep() && !s.guide_rows().contains(.Channel(7))
+}
+
+test "how many entries show before the rest can be chosen" {
+    let s = a_member_with(some(a_fan, 0, 9), [])
+    s.prefs = read_prefs("{\"guide_rows\":3}") ?? Prefs {}
+    assert s.guide_rows().contains(.Channel(2)) && !s.guide_rows().contains(.Channel(3))
+    assert (read_prefs("{}") ?? Prefs { guide_rows: 1 }).guide_rows == 7
+}
+
+test "each kind of question is only outrun by its own kind" {
+    let own = TubeAsk { slot: .Own, turn: 2, want: .Guide }
+    let page = TubeAsk { slot: .Page, turn: 9, want: .Talk("x") }
+    let talk = TubeAsk { slot: .Talk, turn: 9, want: .Talk("x") }
+    assert !is_stale([TubeAsk { slot: .Page, turn: 9, want: .Talk("x") }, TubeAsk { slot: .Talk, turn: 9, want: .Talk("x") }], own)
+    assert is_stale([TubeAsk { slot: .Own, turn: 3, want: .Guide }], own)
+    assert !is_stale([TubeAsk { slot: .Own, turn: 30, want: .Guide }], page)
+    assert is_stale([TubeAsk { slot: .Watch, turn: 10, want: .Watch("y") }], talk)
+}

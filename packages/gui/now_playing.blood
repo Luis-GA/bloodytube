@@ -1,0 +1,211 @@
+namespace gui
+
+pub const CAN_PLAY: u32 = 1
+pub const CAN_NEXT: u32 = 2
+pub const CAN_PREV: u32 = 4
+pub const CAN_SEEK: u32 = 8
+const ON_AIR: u32 = 16
+priv const DRIFT_MS: u64 = 1_000
+
+@repr(C)
+@derive(Copy)
+pub struct NowFacts {
+    pos_ms: u64 = 0
+    dur_ms: u64 = 0
+    state: u32 = 0
+    allows: u32 = 0
+    speed: u32 = 100
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NowOrder {
+    pos_ms: u64 = 0
+    kind: u32 = 0
+    spare: u32 = 0
+}
+
+pub shareable extern service NowCenter {
+    fn open(wake_fd: i32) -> i32 = "bym_now_open"
+    fn close() = "bym_now_close"
+    fn show(title: [u8], artist: [u8], album: [u8], facts: NowFacts) = "bym_now_show"
+    fn art(rgba: [u8], side: u32) = "bym_now_art"
+    fn take(mut out: NowOrder) -> i32 = "bym_now_take"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Remote { Play, Pause, Toggle, Next, Prev, Seek(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum Stand { Stopped, Waiting, Playing, Paused }
+
+@derive(Eq)
+pub struct Face {
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub stand: Stand = .Stopped
+    pub pos_ms: u64 = 0
+    pub dur_ms: u64 = 0
+    pub allows: u32 = 0
+    pub take: u64 = 0
+    pub speed: u32 = 100
+}
+
+pub struct Deck {
+    pub live: bool = false
+    pub cover: str = ""
+    priv face: Face = Face {}
+    priv at_ns: u64 = 0
+    priv heard_ms: u64 = 0
+    priv stamp: u64 = 0
+    priv owes: bool = false
+}
+
+priv fn stand_of(status: core.PlayStatus) -> Stand {
+    match status {
+        .Loading => .Waiting
+        .Playing => .Playing
+        .Paused => .Paused
+        _ => .Stopped
+    }
+}
+
+priv fn Deck.place(d: Deck, now_ns: u64) -> u64 {
+    if d.face.stand != .Playing || now_ns < d.at_ns { return d.face.pos_ms }
+    let on = d.face.pos_ms + (now_ns - d.at_ns) * d.face.speed.to_u64() / 100_000_000
+    if d.face.dur_ms > 0 { std.num.min(on, d.face.dur_ms) } else { on }
+}
+
+priv fn Deck.holds(d: Deck, next: Face, now_ns: u64) -> bool {
+    let was = d.face.clone()
+    was.pos_ms = next.pos_ms
+    if was != next { return false }
+    let place = d.place(now_ns)
+    let gap = std.num.max(place, next.pos_ms) - std.num.min(place, next.pos_ms)
+    gap <= if next.stand == .Playing { DRIFT_MS } else { 0 }
+}
+
+pub fn Deck.accept(mut d: Deck, p: Painted) -> bool {
+    if p.pixels.is_empty() || p.want.url != d.cover { return false }
+    d.owes = true
+    true
+}
+
+priv fn State.live_pos(s: State) -> u64 {
+    let known = s.core.play.take == s.deck.face.take && s.core.play.pos_ms == s.deck.heard_ms
+    if known { s.deck.place(s.now_ns) } else { s.core.play.pos_ms }
+}
+
+priv fn State.can_play(s: State) -> bool {
+    match s.core.play.status {
+        .Playing => true
+        .Paused => true
+        .Loading => false
+        _ => s.core.queue.current() is .Some(_)
+    }
+}
+
+priv fn State.can_seek(s: State) -> bool {
+    stand_of(s.core.play.status) != .Stopped && s.core.play.track is .Some(_) && s.core.play.dur_ms > 0
+}
+
+pub fn State.allows(s: State) -> u32 {
+    if s.music_rests() { return 0 }
+    let table = [(s.can_play(), CAN_PLAY), (s.core.queue.has_next(), CAN_NEXT), (s.core.queue.current() is .Some(_), CAN_PREV), (s.can_seek(), CAN_SEEK), (s.core.on_air(), ON_AIR)]
+    let sum: u32 = 0
+    for (yes, bit) in table { if yes { sum |= bit } }
+    sum
+}
+
+priv fn State.face(s: State) -> Face {
+    let blank = Face { allows: s.allows(), take: s.core.play.take }
+    let stand = stand_of(s.core.play.status)
+    let .Some(t) = s.core.current_track() else { return blank }
+    if stand == .Stopped { return blank }
+    Face {
+        title: t.title.clone()
+        artist: t.artist.clone()
+        album: t.album.clone()
+        stand
+        pos_ms: s.live_pos()
+        dur_ms: s.core.play.dur_ms
+        allows: blank.allows
+        take: blank.take
+        speed: s.core.sound_speed()
+    }
+}
+
+priv fn State.cover_of(s: State, face: Face) -> str {
+    let .Some(t) = s.core.current_track() else { return "" }
+    if face.stand == .Stopped { "" } else { base_url(t.cover_url) }
+}
+
+pub fn State.announce(mut s: State) -> Option<Face> {
+    let stamp = s.stirs + s.core.stirs
+    if !s.deck.live || (stamp == s.deck.stamp && !s.deck.owes) { return .None }
+    let next = s.face()
+    let same = !s.deck.owes && s.deck.holds(next, s.now_ns)
+    s.deck.stamp = stamp
+    s.deck.heard_ms = s.core.play.pos_ms
+    if same { return .None }
+    s.deck.owes = false
+    s.deck.cover = s.cover_of(next)
+    s.deck.at_ns = s.now_ns
+    s.deck.face = next.clone()
+    .Some(next)
+}
+
+priv fn State.catch_up(mut s: State) {
+    if s.core.play.status != .Playing || s.deck.face.stand != .Playing { return }
+    s.core.play.pos_ms = s.live_pos()
+    s.deck.heard_ms = s.core.play.pos_ms
+}
+
+priv fn bit_for(order: Remote) -> u32 {
+    match order {
+        .Next => CAN_NEXT
+        .Prev => CAN_PREV
+        .Seek(_) => CAN_SEEK
+        _ => CAN_PLAY
+    }
+}
+
+priv fn move_for(order: Remote) -> core.Msg {
+    match order {
+        .Next => .Next
+        .Prev => .Prev
+        .Seek(ms) => .SeekTo(ms)
+        _ => .TogglePlay
+    }
+}
+
+pub fn State.heed(mut s: State, order: Remote) {
+    if s.allows() & bit_for(order) == 0 { return }
+    let settled: Remote = if s.core.play.status == .Playing { .Play } else { .Pause }
+    if order == settled { return }
+    s.catch_up()
+    tell_core(mut s, move_for(order))
+}
+
+priv fn remote_of(order: NowOrder) -> Option<Remote> {
+    let plain: [Remote; 5] = [.Play, .Pause, .Toggle, .Next, .Prev]
+    if order.kind >= 1 && order.kind <= 5 { return .Some(plain[(order.kind - 1).to_u64()]) }
+    if order.kind == 6 { .Some(.Seek(order.pos_ms)) } else { .None }
+}
+
+pub fn take_remotes() -> Vec<Remote> needs { NowCenter } {
+    let out: Vec<Remote> = []
+    let raw = NowOrder {}
+    while NowCenter.take(mut raw) != 0 { if remote_of(raw) is .Some(order) { out.push(order) } }
+    out
+}
+
+priv fn code_of(stand: Stand) -> u32 {
+    match stand { .Stopped => 0, .Waiting => 1, .Playing => 2, .Paused => 3 }
+}
+
+pub fn show_face(f: Face) needs { NowCenter } {
+    let facts = NowFacts { pos_ms: f.pos_ms, dur_ms: f.dur_ms, state: code_of(f.stand), allows: f.allows, speed: f.speed }
+    NowCenter.show(std.bytes.of_str(f.title).view_of(), std.bytes.of_str(f.artist).view_of(), std.bytes.of_str(f.album).view_of(), facts)
+}

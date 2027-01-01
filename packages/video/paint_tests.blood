@@ -1,0 +1,28 @@
+namespace video
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> { Vec.from_fn(n) { i => ((i * 2_654_435_761 + seed * 40_503) >> 11 & 255).to_u8() } }
+
+priv fn strays(a: [u8], b: [u8]) -> u64 {
+    let worst: u64 = 0
+    for i in 0..a.len() { worst = std.num.max(worst, std.num.max(a[i], b[i]).to_u64() - std.num.min(a[i], b[i]).to_u64()) }
+    worst
+}
+
+test "fast and exact colours agree for any row length" {
+    for n in [1u64, 2, 31, 32, 33, 64, 95, 854, 1920] {
+        let (y, u, v) = (noise(n, 1), noise((n + 1) / 2, 2), noise((n + 1) / 2, 3))
+        let fast = Vec.zeroed_u8(n * 4)
+        let exact = Vec.zeroed_u8(n * 4)
+        paint_row(mut fast.view_of_mut(), y.view_of(), u.view_of(), v.view_of())
+        paint_slowly(mut exact.view_of_mut(), y.view_of(), u.view_of(), v.view_of(), 0)
+        assert strays(fast.view_of(), exact.view_of()) <= 2
+    }
+}
+
+test "black, white and red come out as such" {
+    for (y, u, v, want) in [(16u8, 128u8, 128u8, [0u8, 0, 0, 255]), (235, 128, 128, [255, 255, 255, 255]), (63, 102, 240, [0, 0, 255, 255])] {
+        let out = Vec.zeroed_u8(128)
+        paint_row(mut out.view_of_mut(), Vec.filled<u8>(32, y).view_of(), Vec.filled<u8>(16, u).view_of(), Vec.filled<u8>(16, v).view_of())
+        assert strays(out.view_of()[0..4], want) <= 3
+    }
+}

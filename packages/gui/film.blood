@@ -1,0 +1,377 @@
+namespace gui
+
+const FILM_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1u32 }
+priv const NAP_MOST_MS: u64 = 8
+priv const REST_MS: u64 = 60_000
+priv const JUMP_US: i64 = 1_200_000
+priv const BACK_US: i64 = 300_000
+priv const TRIES: u64 = 4
+priv const COVERED_NS: u64 = 10_000_000_000
+priv const FILM_RETRY_NS: u64 = 1_500_000_000
+priv const SMALL_NS: u64 = 4_000_000_000
+priv const CALM_NS: u64 = 20_000_000_000
+
+pub struct Film {
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub tall: u64 = 0
+    pub broad: bool = false
+    pub lost: bool = false
+    pub room: u64 = 0
+    pub heights: Vec<u64> = []
+    pub pick: u64 = 0
+}
+
+@derive(Eq)
+pub struct FilmAsk { pub id: str = "", pub tallest: u64 = 0, pub kept: Option<innertube.Film> = .None }
+
+pub enum FilmNews {
+    Found { id: str, tallest: u64, film: innertube.Film },
+    Lost { id: str, tallest: u64, passing: bool },
+}
+
+priv fn is_passing(e: innertube.Error) -> bool { e is .Http { .. } | .Offline { .. } | .TimedOut }
+
+priv fn find_picture(mut guest: str, ask: FilmAsk) -> innertube.Film needs { http.Client, innertube.SixLine, std.tasks.Tasks } fails { innertube.Error } {
+    let film = innertube.resolve_film(mut guest, ask.id, ask.tallest)?
+    film.picture = innertube.tune_in(film.picture)?
+    film
+}
+
+priv fn look_up(mut guest: str, ask: FilmAsk) -> FilmNews needs { http.Client, innertube.SixLine, std.tasks.Tasks } {
+    if ask.kept is .Some(film) { return .Found { id: ask.id.clone(), tallest: ask.tallest, film: film.clone() } }
+    match try find_picture(mut guest, ask) {
+        .Ok(film) => .Found { id: ask.id.clone(), tallest: ask.tallest, film }
+        .Err(e) => .Lost { id: ask.id.clone(), tallest: ask.tallest, passing: is_passing(e) }
+    }
+}
+
+pub fn film_worker(asks: std.sync.Channel<FilmAsk>, news: std.sync.Channel<FilmNews>, wake: Wake) needs { http.Client, innertube.SixLine, std.tasks.Tasks, std.os.Libc } {
+    let guest = ""
+    while (try asks.recv()).ok() is .Some(first) {
+        let waiting: Vec<FilmAsk> = [move first]
+        let _ = asks.drain(mut waiting)
+        let _ = news.try_send(look_up(mut guest, waiting[waiting.len() - 1]))
+        wake.ring()
+    }
+}
+
+pub fn State.films(s: State) -> bool { s.core.tube.on || s.core.clips.on }
+
+pub fn State.film_id(s: State) -> str {
+    if s.screen() == .Stage { s.core.clip_id() } else { s.watched_id() }
+}
+
+fn State.film_pick(s: State) -> u64 { if s.tube.on { s.film.pick } else { 0 } }
+
+pub fn Film.side(f: Film) -> u64 { std.num.min(f.wide, f.high) }
+
+pub fn Film.height(f: Film) -> u64 {
+    if f.pick == 0 { return if f.tall > 0 { f.tall } else { f.side() } }
+    for x in f.heights { if x <= f.pick { return x } }
+    if f.heights.is_empty() { f.pick } else { f.heights[f.heights.len() - 1] }
+}
+
+pub fn State.has_picture(s: State) -> bool { s.films() && s.film.wide > 0 }
+
+pub fn State.film_note(s: State) -> str {
+    if s.core.has_no_clip() { return "No video for this song" }
+    if s.film.lost { "The picture did not arrive. Pause and play to try again" } else { "" }
+}
+
+pub struct Projector {
+    id: str = ""
+    kept: Option<innertube.Film> = .None
+    height: u64 = 0
+    wanted: u64 = 0
+    cap: u64 = 0
+    small_ns: u64 = 0
+    since_ns: u64 = 0
+    waiting: bool = false
+    easing: bool = false
+    loaded: bool = false
+    seen_ns: u64 = 0
+    bound: bool = false
+    fresh: bool = true
+    heard_us: i64 = 0
+    heard_ns: u64 = 0
+    tries: u64 = 0
+    lost_ns: u64 = 0
+    stalls: u64 = 0
+    jumped_ns: u64 = 0
+    rested: bool = false
+    pick: u64 = 0
+    again_ns: u64 = 0
+    speed: u32 = 100
+    pace: video.Pace = video.Pace {}
+    effort: video.Effort = video.Effort {}
+}
+
+pub struct Booth { pub deck: video.Deck, pub asks: std.sync.Channel<FilmAsk>, pub news: std.sync.Channel<FilmNews>, pub chip: bool, pub cores: u64, pub tallest: u64 }
+
+pub fn Booth.open(k: Launch) -> Booth needs { std.tasks.Tasks, video.Chip } {
+    let chip = !k.by_hand && video.Chip.ready() != 0
+    Booth { deck: video.Deck.open(!chip), asks: std.sync.Channel.unbounded(), news: std.sync.Channel.unbounded(), chip, cores: std.num.clamp(std.tasks.Tasks.width(), 2, 12), tallest: k.tallest }
+}
+
+pub fn Booth.release(move b: Booth) {
+    let Booth { deck, asks, news, .. } = move b
+    video.Deck.release(move deck)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move news)
+}
+
+pub fn Projector.nap_ms(p: Projector, b: Booth) -> u64 needs { std.sys.Clock } {
+    if !p.loaded { return if p.lost_ns > 0 { 200 } else { REST_MS } }
+    std.num.min(b.deck.nap_us() / 1000, NAP_MOST_MS)
+}
+
+fn height_for(room: u64, pick: u64, tallest: u64, cores: u64, chip: bool) -> u64 {
+    if pick > 0 { pick } else { std.num.min(video.fitting_height(room, cores, chip), tallest) }
+}
+
+priv fn Booth.height_for(b: Booth, s: State) -> u64 { height_for(s.film.room, s.film_pick(), b.tallest, b.cores, b.chip) }
+
+fn Projector.wants(p: Projector, id: str, tallest: u64) -> bool { (p.waiting || p.easing) && id == p.id && tallest == p.wanted }
+
+priv fn Projector.ask(mut p: Projector, b: Booth) {
+    p.waiting = true
+    p.lost_ns = 0
+    let _ = b.asks.try_send(FilmAsk { id: p.id.clone(), tallest: p.wanted, kept: p.kept.clone() })
+}
+
+priv fn Projector.choose(mut p: Projector, b: Booth, mut s: State, seen: bool) needs { std.sys.Clock, video.Chip } {
+    if seen { p.seen_ns = s.now_ns }
+    let id = if s.now_ns < p.seen_ns + COVERED_NS { s.film_id() } else { "" }
+    if id == p.id { return }
+    if p.loaded { b.deck.stop() }
+    p = Projector { id: id.clone(), kept: s.saves.picture(id), bound: p.bound, seen_ns: p.seen_ns, pick: s.film_pick(), speed: p.speed }
+    p.wanted = b.height_for(s)
+    p.height = p.wanted
+    s.film.heights = []
+    s.film.tall = 0
+    s.film.wide = 0
+    s.film.lost = false
+    if !id.is_empty() { p.ask(b) }
+}
+
+priv fn Projector.open(mut p: Projector, b: Booth, film: innertube.Film, at_us: i64) needs { std.sys.Clock, video.Chip } {
+    p.loaded = true
+    p.fresh = true
+    p.since_ns = std.sys.Clock.now()
+    p.heard_us = at_us
+    p.heard_ns = std.sys.Clock.now()
+    b.deck.load(film.picture.url, film.picture.user_agent, (at_us / 1000).to_u64())
+}
+
+priv fn Projector.take_film(mut p: Projector, b: Booth, mut s: State, film: innertube.Film) needs { std.sys.Clock, video.Chip } {
+    let easing = p.easing && p.loaded
+    let height = std.num.min(film.width, film.height)
+    p.waiting = false
+    p.easing = false
+    s.film.heights = film.heights.clone()
+    s.film.tall = height
+    if easing && height == p.height { return }
+    p.height = height
+    p.open(b, film, s.sung_ms().to_i64() * 1000)
+}
+
+priv fn Projector.miss(mut p: Projector, b: Booth, mut s: State, passing: bool) needs { std.sys.Clock, video.Chip } {
+    p.waiting = false
+    if p.easing { return p.hold_on(s, passing) }
+    if p.loaded { b.deck.stop() }
+    p.loaded = false
+    p.kept = .None
+    p.tries += 1
+    if passing && p.tries <= TRIES { p.lost_ns = s.now_ns; return }
+    s.film.lost = true
+    s.film.wide = 0
+}
+
+priv fn Projector.hold_on(mut p: Projector, s: State, passing: bool) {
+    p.easing = false
+    if !passing || p.pick == 0 || p.tries >= TRIES { return }
+    p.tries += 1
+    p.again_ns = s.now_ns
+}
+
+priv const SETTLE_US: i64 = 5_000_000
+
+priv fn is_due(since_ns: u64, now_ns: u64) -> bool { since_ns > 0 && now_ns > since_ns + FILM_RETRY_NS }
+
+priv fn Projector.try_again(mut p: Projector, b: Booth, s: State) {
+    if is_due(p.lost_ns, s.now_ns) { p.ask(b) }
+    if !is_due(p.again_ns, s.now_ns) { return }
+    p.again_ns = 0
+    if p.loaded && !p.easing { p.change_height(b, p.wanted) }
+}
+
+priv fn Projector.hear_news(mut p: Projector, b: Booth, mut s: State) needs { std.sys.Clock, video.Chip } {
+    while b.news.try_recv().ok() is .Some(news) {
+        match news {
+            .Found { id, tallest, film } => if p.wants(id, tallest) { p.take_film(b, mut s, film) }
+            .Lost { id, tallest, passing } => if p.wants(id, tallest) { p.miss(b, mut s, passing) }
+        }
+    }
+    p.try_again(b, s)
+}
+
+priv fn Projector.settle(mut p: Projector) needs { std.sys.Clock } {
+    p.pace = video.Pace {}
+    p.pace.restart(p.effort, (std.sys.Clock.now() / 1000).to_i64())
+}
+
+fn Projector.heed_pick(mut p: Projector, b: Booth, mut s: State) needs { std.sys.Clock } {
+    if s.film_pick() == p.pick || p.id.is_empty() { return }
+    p.pick = s.film_pick()
+    p.cap = 0
+    p.tries = 0
+    p.again_ns = 0
+    p.settle()
+    p.turn_to_height(b, mut s, b.height_for(s))
+}
+
+priv fn Projector.turn_to_height(mut p: Projector, b: Booth, mut s: State, height: u64) {
+    if p.loaded && height != p.height { return p.change_height(b, height) }
+    p.wanted = height
+    p.easing = false
+    if p.waiting || s.film.lost { p.ask(b) }
+    s.film.lost = false
+}
+
+priv fn Projector.heed_speed(mut p: Projector, b: Booth, speed: u32) needs { std.sys.Clock } {
+    if speed == p.speed { return }
+    if speed < p.speed { p.cap = 0 }
+    p.speed = speed
+    p.settle()
+    b.deck.set_speed(speed)
+}
+
+fn next_place(was_us: i64, gone_us: i64, told_us: i64, speed: u32 = 100) -> (i64, bool) {
+    let brisk = std.num.max(speed, 100).to_i64()
+    let guess = was_us + gone_us
+    let off = told_us - guess
+    if off > JUMP_US * brisk / 100 || told_us < was_us - BACK_US * brisk / 100 { return (told_us, true) }
+    (guess + off / 8, false)
+}
+
+priv fn Projector.follow_sound(mut p: Projector, b: Booth, s: State) needs { std.sys.Clock, video.Chip } {
+    p.heed_speed(b, s.heard_speed())
+    let running = s.core.play.status == .Playing
+    let gone = if running { ((s.now_ns - std.num.min(p.heard_ns, s.now_ns)) / 1000).to_i64() } else { 0 }
+    let (place, jumped) = next_place(p.heard_us, gone * p.speed.to_i64() / 100, s.sung_ms().to_i64() * 1000, p.speed)
+    p.heard_us = place
+    p.heard_ns = s.now_ns
+    if jumped {
+        p.fresh = true
+        p.jumped_ns = s.now_ns
+        b.deck.seek((place / 1000).to_u64())
+    }
+    b.deck.hear((place / 1000).to_u64(), running)
+}
+
+priv fn Projector.change_height(mut p: Projector, b: Booth, height: u64) {
+    p.easing = true
+    p.wanted = height
+    let _ = b.asks.try_send(FilmAsk { id: p.id.clone(), tallest: height, kept: p.kept.clone() })
+}
+
+fn is_settling(jumped_ns: u64, at_us: i64) -> bool { jumped_ns > 0 && at_us < (jumped_ns / 1000).to_i64() + SETTLE_US }
+
+priv fn Projector.watch_pace(mut p: Projector, b: Booth, look: video.Look) needs { std.sys.Clock } {
+    let at = (std.sys.Clock.now() / 1000).to_i64()
+    let settles = is_settling(p.jumped_ns, at)
+    if look.stalls > p.stalls && look.ahead_bytes > 0 && !settles { p.pace.note_stall() }
+    p.stalls = look.stalls
+    p.effort.shown = look.shown
+    p.effort.late = look.late
+    p.effort.skipped = look.dropped - look.late
+    if p.waiting || p.easing { return }
+    if p.pick > 0 || p.fresh || settles || look.starved || look.over { return p.pace.restart(p.effort, at) }
+    let next = p.pace.judge(p.effort, p.height, at)
+    if next > 0 {
+        p.cap = next
+        p.change_height(b, next)
+    }
+}
+
+fn next_height(wanted: u64, goal: u64, small_for_ns: u64, running: bool) -> u64 {
+    if goal > wanted || (goal < wanted && running && small_for_ns >= SMALL_NS) { goal } else { 0 }
+}
+
+priv fn Projector.goal(p: Projector, b: Booth, s: State) -> u64 {
+    let fits = b.height_for(s)
+    if p.cap > 0 && p.pick == 0 { std.num.min(fits, p.cap) } else { fits }
+}
+
+priv fn Projector.suit(mut p: Projector, b: Booth, s: State) {
+    if p.waiting || p.easing { return }
+    let goal = p.goal(b, s)
+    if goal >= p.wanted || p.small_ns == 0 { p.small_ns = s.now_ns }
+    let next = next_height(p.wanted, goal, s.now_ns - std.num.min(p.small_ns, s.now_ns), s.core.play.status == .Playing)
+    if next > 0 { p.change_height(b, next) }
+}
+
+priv fn Projector.mend(mut p: Projector, b: Booth, mut s: State, look: video.Look) needs { std.sys.Clock, video.Chip } {
+    if look.failure == .None { return }
+    if s.now_ns > p.since_ns + CALM_NS { p.tries = 0 }
+    p.miss(b, mut s, look.failure == .Network)
+}
+
+fn wants_again(lost: bool, rested: bool, running: bool) -> bool { lost && rested && running }
+
+priv fn Projector.ask_again(mut p: Projector, b: Booth, mut s: State) {
+    let running = s.core.play.status == .Playing
+    let again = wants_again(s.film.lost, p.rested, running)
+    p.rested = !running
+    if !again { return }
+    p.tries = 0
+    s.film.lost = false
+    p.ask(b)
+}
+
+pub fn Projector.turn(mut p: Projector, b: Booth, mut s: State, seen: bool) needs { std.sys.Clock, video.Chip } {
+    s.now_ns = std.sys.Clock.now()
+    p.choose(b, mut s, seen)
+    p.heed_pick(b, mut s)
+    p.ask_again(b, mut s)
+    p.hear_news(b, mut s)
+    if !p.loaded { return }
+    p.follow_sound(b, s)
+    let look = b.deck.look()
+    p.watch_pace(b, look)
+    p.suit(b, s)
+    p.mend(b, mut s, look)
+}
+
+priv fn hang_native(native: u64, mut w: ui.Window) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
+    if std.os.target() == .MacOs { w.bind_external(FILM_SLOT, .PixelBuffer, native, true) } else { false }
+}
+
+priv fn hang(d: video.Deck, mut w: ui.Window) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip } {
+    let native = d.native()
+    if native != 0 { return hang_native(native, mut w) }
+    d.show { pixels, wide, high => w.upload_external(FILM_SLOT, pixels, wide, high, ui.PixelOrder.Bgra8) } ?? false
+}
+
+fn Projector.rehang(mut p: Projector, b: Booth, mut w: ui.Window) needs { ui.WindowHost, ui.MacUnsafeHost, video.Chip } {
+    p.bound = p.loaded && hang(b.deck, mut w)
+}
+
+pub fn Projector.show(mut p: Projector, b: Booth, mut w: ui.Window, mut s: State) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, std.sys.Clock, video.Chip } {
+    if p.bound && s.film.wide == 0 && !p.loaded {
+        w.clear_external(FILM_SLOT)
+        p.bound = false
+        return true
+    }
+    if !p.loaded || !b.deck.take() { return false }
+    let since = std.sys.Clock.now()
+    if !hang(b.deck, mut w) { return false }
+    p.effort.busy_us += ((std.sys.Clock.now() - since) / 1000).to_i64()
+    p.bound = true
+    p.fresh = s.core.play.status != .Playing
+    let (wide, high) = b.deck.size()
+    s.film.wide = wide
+    s.film.high = high
+    true
+}

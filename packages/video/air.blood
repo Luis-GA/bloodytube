@@ -1,0 +1,108 @@
+namespace video
+
+priv const HOLD_US: i64 = 5_000_000
+priv const SLACK_US: i64 = 50_000
+priv const TURNS: u64 = 3
+priv const PIECE_BYTES: u64 = 32 * 1024 * 1024
+priv const PIECE_MS: u64 = 15_000
+priv const SILENCE_NS: u64 = 45_000_000_000
+
+@derive(Copy, Eq, Show)
+struct Air { piece: u64, at_us: i64, step_us: i64, over: bool = false }
+
+fn Air.read(url: str) -> Option<(str, Air)> {
+    let halves = url.split("#air=")
+    if halves.len() != 2 { return .None }
+    let told = [(try std.num.parse_u64(x)).ok() ?? 0 for x in halves[1].split(",")]
+    if (told.len() != 3 && told.len() != 4) || told[2] == 0 { return .None }
+    .Some((halves[0].clone(), Air { piece: told[0], at_us: told[1].to_i64() * 1000, step_us: told[2].to_i64() * 1000, over: told.len() == 4 }))
+}
+
+fn Air.start_us(a: Air) -> i64 { if a.over { 0 } else { std.num.max(a.at_us - std.num.max(a.step_us, HOLD_US), 0) } }
+
+fn Air.held(a: Air, piece: u64) -> u64 { if a.over { std.num.min(piece, a.piece) } else { piece } }
+
+fn Air.is_last(a: Air, piece: u64) -> bool { a.over && piece >= a.piece }
+
+fn Air.length_us(a: Air) -> i64 { if a.over { a.at_us + a.step_us } else { 0 } }
+
+priv fn floor_div(x: i64, by: i64) -> i64 { if x >= 0 { x / by } else { 0 - (by - 1 - x) / by } }
+
+fn Air.piece_at(a: Air, us: i64) -> u64 { a.held(std.num.max(a.piece.to_i64() + floor_div(us - a.at_us, a.step_us), 0).to_u64()) }
+
+fn Air.miss(a: Air, start_us: i64, us: i64) -> i64 {
+    if start_us > us + SLACK_US || us >= start_us + a.step_us + SLACK_US { floor_div(us - start_us, a.step_us) } else { 0 }
+}
+
+priv fn piece_request(l: Line, piece: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get("${l.url}&sq=$piece")
+        .with_timeout(http.ClientTimeout { total_ms: PIECE_MS })
+        .with_max_response_bytes(PIECE_BYTES)
+    if l.user_agent.is_empty() { move req } else { req.with_header("User-Agent", l.user_agent)? }
+}
+
+priv fn ask_piece(l: Line, piece: u64) -> Vec<u8> needs { http.Client } fails { Snag } {
+    let .Some(req) = (try piece_request(l, piece)).ok() else { fail Snag.Refused }
+    let .Some(resp) = (try http.Client.execute(req)).ok() else { fail Snag.Lost }
+    if resp.status == 403 || resp.status == 410 { fail Snag.Refused }
+    if resp.status != 200 || resp.body.is_empty() { fail Snag.Lost }
+    resp.body
+}
+
+priv fn await_piece(l: Line, piece: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Snag } {
+    let since = std.sys.Clock.now()
+    let turn: u64 = 0
+    while std.sys.Clock.now() < since + SILENCE_NS {
+        let got = ask_piece(l, piece) catch {
+            Snag.Lost => []
+            snag => fail snag
+        }
+        if !got.is_empty() { return move got }
+        rest(turn)?
+        turn += 1
+    }
+    fail Snag.Lost
+}
+
+@derive(Copy)
+priv struct Dial { piece: u64, us: i64, turns: u64 = TURNS }
+
+priv fn Dial.turn(mut x: Dial, a: Air, start_us: i64) -> bool {
+    let off = if x.turns > 0 { a.miss(start_us, x.us) } else { 0 }
+    x.turns = if off == 0 { 0 } else { x.turns - 1 }
+    let next = a.held(std.num.max(x.piece.to_i64() + off, 0).to_u64())
+    let moved = next != x.piece
+    x.piece = next
+    moved
+}
+
+priv fn Deck.wait_until(d: Deck, us: i64) needs { std.sys.Clock, std.tasks.Tasks } fails { Snag } {
+    while d.has_plenty(us) { std.tasks.sleep(std.time.millis(50)) catch { _ => fail Snag.Cancelled } }
+}
+
+priv fn Deck.hand_over(d: Deck, epoch: u64, us: i64, move tape: Tape, move data: Vec<u8>, a: Air, last: bool) {
+    let reading = Reading { width: tape.width, height: tape.height, dur_us: a.length_us() }
+    d.shelf.with { mut s => if s.accepts(epoch) { s.reading = reading } }
+    let _ = d.waiting.fetch_add(data.len(), .AcqRel)
+    d.send(Parcel { epoch, tape: std.sync.Shared.new(move tape), target_us: us, data: move data, last })
+}
+
+priv fn Deck.send_air(d: Deck, l: Line, a: Air, epoch: u64, us: i64) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Snag } {
+    let target = if us > 0 { us } else { a.start_us() }
+    let dial = Dial { piece: a.piece_at(target), us: target }
+    while true {
+        let data = await_piece(l, dial.piece)?
+        let tape = Tape.of_piece(data.view_of()) catch { _ => fail Snag.Unreadable }
+        let start_us = tape.pieces[0].start_us
+        if dial.turn(a, start_us) { continue }
+        let last = a.is_last(dial.piece)
+        d.hand_over(epoch, target, move tape, move data, a, last)
+        if last { return }
+        dial.piece += 1
+        d.wait_until(start_us + a.step_us)?
+    }
+}
+
+fn Deck.run_air(d: Deck, l: Line, a: Air, epoch: u64, us: i64) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if (try d.send_air(l, a, epoch, us)) is .Err(snag) && !(snag is .Cancelled) { d.lose(epoch, failure_of(snag)) }
+}

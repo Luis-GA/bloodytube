@@ -1,0 +1,47 @@
+namespace film
+
+const AIR_MS: u64 = 80_000_000_000
+priv const AIR_FIRST: u64 = 1_000
+priv const AIR_READY: u64 = 7
+priv const AIR_LAST: u64 = 19
+
+struct AirAsk { fault: str, kind: str, piece: u64 }
+
+fn air_link(port: u16, name: str, kind: str) -> str {
+    if name == "air-over" { return "http://127.0.0.1:$port/$name?kind=$kind#air=$AIR_LAST,${AIR_MS + AIR_LAST * 1000},1000,1" }
+    let off: u64 = if name == "air-skewed" { 3 } else { 0 }
+    "http://127.0.0.1:$port/$name?kind=$kind#air=${AIR_FIRST + AIR_READY + off},${AIR_MS + AIR_READY * 1000},1000"
+}
+
+fn air_ask(head: str) -> Option<AirAsk> {
+    if !head.starts_with("GET /air") { return .None }
+    let place = head.split(" ")[1]
+    let halves = place.split("?kind=")
+    let ends = halves[1].split("&sq=")
+    let first: u64 = if halves[0] == "/air-over" { AIR_FIRST } else { 0 }
+    .Some(AirAsk { fault: halves[0].clone(), kind: ends[0].clone(), piece: first + ((try std.num.parse_u64(ends[1])).ok() ?? 0) })
+}
+
+priv fn born_ns(site: Site, n: u64, fault: str) -> u64 {
+    if fault == "/air-over" { return site.began }
+    let late: u64 = if fault == "/air-stall" && n >= 10 { 8 } else { 0 }
+    site.began + (std.num.max(n + late, AIR_READY) - AIR_READY) * 1_000_000_000
+}
+
+priv fn air_status(site: Site, ask: AirAsk) -> str needs { std.sys.Clock } {
+    if ask.piece < AIR_FIRST { return "404 Not Found" }
+    let n = ask.piece - AIR_FIRST
+    if ask.fault == "/air-expired" && n >= 9 { return "403 Forbidden" }
+    if n > AIR_LAST { nap(500); return "204 No Content" }
+    let born = born_ns(site, n, ask.fault)
+    for _ in 0u64..60 { if std.sys.Clock.now() < born { nap(50) } }
+    if std.sys.Clock.now() < born { "204 No Content" } else { "200 OK" }
+}
+
+fn reply_air(fd: std.os.Fd, site: Site, ask: AirAsk) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let status = air_status(site, ask)
+    let body: Vec<u8> = if status == "200 OK" { std.sys.Fs.read("packages/video/fixtures/air/${ask.kind}${ask.piece - AIR_FIRST}.mp4") ?? [] } else { [] }
+    send_text(fd, "HTTP/1.1 $status\r\nContent-Type: video/mp4\r\nContent-Length: ${body.len()}\r\n\r\n")?
+    if !body.is_empty() { std.sys.Net.send(fd, body.view_of())? }
+    true
+}

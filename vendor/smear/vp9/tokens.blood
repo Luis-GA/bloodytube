@@ -1,0 +1,192 @@
+/// Coefficients (6.4.21 to 6.4.26).
+namespace vp9
+
+/// Scans by the size of the transform; 32x32 has one.
+@inline(always)
+priv fn scan_kind(tx_type: u64) -> u64 { if tx_type == 1 { 2 } else if tx_type == 2 { 1 } else { 0 } }
+
+/// All coefficients of the block (6.4.21). Says whether there are any.
+@overflow(wrap)
+pub fn Tile.residual(mut t: Tile, d: [u8]) -> bool {
+    let some = false
+    let whole = std.num.max(t.size, BLOCK_8X8)
+    let (x8, y8) = (t.col - t.first, t.row & 7)
+    let s = (t.segment & 7) * 4
+    for plane in 0..3 {
+        let sub: u64 = if plane == 0 { 0 } else { 1 }
+        let tx = if plane == 0 { t.tx } else if t.size < BLOCK_8X8 { 0 } else { std.num.min(t.tx, MOST_TX_UV[t.size].to_u64()) }
+        let step = 1u64 << tx
+        // Everything here is in units of 4 samples of the plane. Transform blocks that begin outside the picture have nothing.
+        let (w, n) = ((WIDE_8[whole].to_u64() * 2) >> sub, (HIGH_8[whole].to_u64() * 2) >> sub)
+        let (x4, y4) = ((x8 * 2) >> sub, (y8 * 2) >> sub)
+        let (in_x, in_y) = (((t.h.cols - t.col) * 2) >> sub, ((t.h.rows - t.row) * 2) >> sub)
+        let left_at = plane * 16 + y4
+        let (first, rest) = (t.factors[s + 2 * sub], t.factors[s + 2 * sub + 1])
+        let part: u64 = 0
+        let y: u64 = 0
+        while y < n {
+            let x: u64 = 0
+            while x < w {
+                let full = false
+                if x < in_x && y < in_y {
+                    let kind: u64 = 0
+                    if plane == 0 && tx < 3 && !t.h.lossless {
+                        // Only blocks of 4x4 of other pictures' prediction never have a sine transform by their kind; for larger ones
+                        // the table gives none for their modes.
+                        if !t.inter { kind = MODE_TRANSFORM[(if t.size < BLOCK_8X8 { t.modes[part & 3].to_u64() } else { t.mode })].to_u64() }
+                    }
+                    let above = any_of(t.above_full[plane], x4 + x, tx)
+                    let left = any_of(t.left_full, left_at + y, tx)
+                    full = t.block_tokens(d, tx, scan_kind(kind), sub * 2 + bit(t.inter), above + left, first, rest)
+                    if full { some = true }
+                }
+                // What lies outside the picture counts as empty.
+                let v = bit(full).to_u8()
+                for i in 0..step {
+                    t.above_full[plane][x4 + x + i] = if x + i < in_x { v } else { 0 }
+                    t.left_full[(left_at + y + i) & 63] = if y + i < in_y { v } else { 0 }
+                }
+                x += step
+                part += 1
+            }
+            y += step
+        }
+    }
+    some
+}
+
+/// 1 if any of the `1 << log` entries from `at` on is not zero.
+@inline(always)
+@overflow(wrap)
+priv fn any_of(v: [u8], at: u64, log: u64) -> u64 {
+    let x = if log == 0 {
+        v[at].to_u64()
+    } else if log == 1 {
+        std.bytes.load_u16_le(v, at).to_u64()
+    } else if log == 2 {
+        std.bytes.load_u32_le(v, at).to_u64()
+    } else {
+        std.bytes.load_u64_le(v, at)
+    }
+    bit(x != 0)
+}
+
+/// The coefficients of one transform block. Says whether it has any.
+@inline
+@overflow(wrap)
+pub fn Tile.block_tokens(mut t: Tile, d: [u8], tx: u64, kind: u64, type: u64, ctx: u64, first: u32, rest: u32) -> bool {
+    let n = match tx * 3 + kind {
+        0 => t.tokens(d, SCAN_4, tx, type, ctx, first, rest),
+        1 => t.tokens(d, SCAN_4_COLS, tx, type, ctx, first, rest),
+        2 => t.tokens(d, SCAN_4_ROWS, tx, type, ctx, first, rest),
+        3 => t.tokens(d, SCAN_8, tx, type, ctx, first, rest),
+        4 => t.tokens(d, SCAN_8_COLS, tx, type, ctx, first, rest),
+        5 => t.tokens(d, SCAN_8_ROWS, tx, type, ctx, first, rest),
+        6 => t.tokens(d, SCAN_16, tx, type, ctx, first, rest),
+        7 => t.tokens(d, SCAN_16_COLS, tx, type, ctx, first, rest),
+        8 => t.tokens(d, SCAN_16_ROWS, tx, type, ctx, first, rest),
+        _ => t.tokens(d, SCAN_32, tx, type, ctx, first, rest),
+    }
+    n > 0
+}
+
+/// Reads tokens until the block's end and returns how many places they cover. `type` is the kind of plane * 2 + kind of prediction.
+@inline(never)
+@overflow(wrap)
+pub fn Tile.tokens(mut t: Tile, d: [u8], scan: [u32], tx: u64, type: u64, ctx: u64, first: u32, rest: u32) -> u64 {
+    let a = t.a
+    let base = ((tx & 3) * 4 + (type & 3)) * 36
+    let n = scan.len()
+    let head = t.used
+    let used = head + 1
+    let counting = t.counting
+    let depth = t.h.form.depth
+    let shift: u32 = if tx == 3 { 1 } else { 0 }
+    let factor = first
+    let c: u64 = 0
+    let ctx = ctx
+    let go_on = false
+    while c < n {
+        let band = if tx == 0 { BANDS_4[c & 15].to_u64() } else if c < 32 { BANDS[c & 31].to_u64() } else { 5 }
+        let k = base + band * 6 + ctx
+        if !go_on {
+            let more = a.get(d, t.probs.coef[k * 3].to_u64())
+            if counting { t.counts.more[k * 2 + bit(more)] += 1 }
+            if !more { break }
+        }
+        let pos = (scan[c] & 1023).to_u64()
+        if !a.get(d, t.probs.coef[k * 3 + 1].to_u64()) {
+            if counting { t.counts.token[k * 4] += 1 }
+            t.cache[pos] = 0
+            go_on = true
+        } else {
+            go_on = false
+            let q = t.probs.coef[k * 3 + 2].to_u64()
+            let v: u64 = 1
+            let energy: u8 = 1
+            if !a.get(d, q) {
+                if counting { t.counts.token[k * 4 + 1] += 1 }
+            } else {
+                if counting { t.counts.token[k * 4 + 2] += 1 }
+                let p = (q - 1) * 8
+                if !a.get(d, PARETO[p].to_u64()) {
+                    if !a.get(d, PARETO[p + 1].to_u64()) {
+                        v = 2
+                        energy = 2
+                    } else {
+                        v = 3 + bit(a.get(d, PARETO[p + 2].to_u64()))
+                        energy = 3
+                    }
+                } else if !a.get(d, PARETO[p + 3].to_u64()) {
+                    energy = 4
+                    if !a.get(d, PARETO[p + 4].to_u64()) {
+                        v = 5 + bit(a.get(d, 159))
+                    } else {
+                        v = 7 + 2 * bit(a.get(d, 165))
+                        v += bit(a.get(d, 145))
+                    }
+                } else {
+                    energy = 5
+                    if !a.get(d, PARETO[p + 5].to_u64()) {
+                        if !a.get(d, PARETO[p + 6].to_u64()) { v = 11 + extra(mut a, d, CAT_3) } else { v = 19 + extra(mut a, d, CAT_4) }
+                    } else if !a.get(d, PARETO[p + 7].to_u64()) {
+                        v = 35 + extra(mut a, d, CAT_5)
+                    } else {
+                        let high: u64 = 0
+                        for _ in 8..depth { high = 2 * high + bit(a.get(d, 255)) }
+                        v = 67 + (high << 14) + extra(mut a, d, CAT_6)
+                    }
+                }
+            }
+            t.cache[pos] = energy
+            let size = (v.to_u32() * factor) >> shift
+            let value = if a.get(d, 128) { 0 - size } else { size }
+            t.leaf.coefs[used] = pos.to_u32() | (value << 10)
+            used += 1
+        }
+        factor = rest
+        c += 1
+        if c < n {
+            let near = scan[c]
+            ctx = ((1 + t.cache[((near >> 10) & 1023).to_u64()] + t.cache[((near >> 20) & 1023).to_u64()]) >> 1).to_u64()
+        }
+    }
+    t.leaf.coefs[head] = c.to_u32() | ((used - head - 1).to_u32() << 16)
+    t.used = used
+    t.a = a
+    c
+}
+
+// The probabilities of the further bits of large values (6.4.26).
+pub const CAT_3: [u8; 3] = [173, 148, 140]
+pub const CAT_4: [u8; 4] = [176, 155, 140, 135]
+pub const CAT_5: [u8; 5] = [180, 157, 141, 134, 130]
+pub const CAT_6: [u8; 14] = [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+@inline(always)
+@overflow(wrap)
+priv fn extra(mut a: Arith, d: [u8], p: [u8]) -> u64 {
+    let v: u64 = 0
+    for x in p { v = 2 * v + bit(a.get(d, x.to_u64())) }
+    v
+}

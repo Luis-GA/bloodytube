@@ -1,0 +1,215 @@
+namespace video
+
+@derive(Eq)
+pub enum Order {
+    Load { epoch: u64, url: str, user_agent: str, start_us: i64 },
+    Seek { epoch: u64, us: i64 },
+    Stop { epoch: u64 },
+}
+
+struct Parcel {
+    epoch: u64
+    tape: std.sync.Shared<Tape>
+    target_us: i64
+    data: Vec<u8>
+    last: bool
+    failure: Failure = .None
+}
+
+pub struct Deck {
+    priv orders: std.sync.Channel<Order>
+    priv parcels: std.sync.Channel<Parcel>
+    priv waiting: std.sync.Atomic<u64>
+    priv shelf: std.sync.Mutex<Shelf>
+    priv bank: std.sync.Mutex<Bank>
+    priv room: std.sync.Semaphore
+    priv window: std.sync.Atomic<u64>
+    priv by_hand: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Look {
+    pub stage: Stage = .Stopped
+    pub failure: Failure = .None
+    pub reading: Reading = Reading {}
+    pub ready: bool = false
+    pub starved: bool = false
+    pub over: bool = false
+    pub fresh: bool = true
+    pub clock_us: i64 = 0
+    pub shown_us: i64 = 0
+    pub shown: u64 = 0
+    pub dropped: u64 = 0
+    pub late: u64 = 0
+    pub stalls: u64 = 0
+    pub ahead_bytes: u64 = 0
+}
+
+pub fn Deck.open(by_hand: bool) -> Deck {
+    Deck {
+        orders: std.sync.Channel.unbounded(), parcels: std.sync.Channel.unbounded(), waiting: std.sync.Atomic.new(0u64),
+        shelf: std.sync.Mutex.new(Shelf {}), bank: std.sync.Mutex.new(Bank {}), room: std.sync.Semaphore.new(0), window: std.sync.Atomic.new(0u64), by_hand,
+    }
+}
+
+pub fn Deck.release(move d: Deck) {
+    let Deck { orders, parcels, shelf, bank, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    let _ = std.sync.Mutex.into_inner(move bank)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.close_drain(move parcels) { move p => drop_parcel(move p) }
+}
+
+fn drop_parcel(move p: Parcel) {
+    let Parcel { tape, .. } = move p
+    std.sync.Shared.release(move tape)
+}
+
+pub fn Deck.fit_window(d: Deck, height: u64) { d.window.store(height, .Release) }
+
+fn Deck.window_height(d: Deck) -> u64 { d.window.load(.Acquire) }
+
+pub fn Deck.hang_up(d: Deck) needs { std.sys.Clock, Chip } {
+    let _ = d.turn_to(0, .Stopped)
+    std.sync.Channel.close(d.orders)
+}
+
+fn now_us() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000).to_i64() }
+
+fn Deck.free_all(d: Deck, spent: Vec<u64>) needs { Chip } {
+    if !spent.is_empty() { d.bank.with { mut b => b.give_back(spent) } }
+}
+
+priv fn Deck.turn_to(d: Deck, us: i64, stage: Stage) -> u64 needs { std.sys.Clock, Chip } {
+    let at = now_us()
+    let (spent, epoch) = d.shelf.with { mut s =>
+        let spent = s.turn_to(us, stage, at)
+        (move spent, s.epoch)
+    }
+    d.free_all(spent)
+    d.room.release(1)
+    epoch
+}
+
+pub fn Deck.load(d: Deck, url: str, user_agent: str, start_ms: u64) needs { std.sys.Clock, Chip } {
+    let start_us = start_ms.to_i64() * 1000
+    let epoch = d.turn_to(start_us, .Loading)
+    let _ = d.orders.try_send(.Load { epoch, url: url.clone(), user_agent: user_agent.clone(), start_us })
+}
+
+pub fn Deck.swap(d: Deck, url: str, user_agent: str) needs { std.sys.Clock, Chip } {
+    let at = now_us()
+    let start_us = d.shelf.with { mut s => s.clock.now(at) }
+    let epoch = d.turn_to(start_us, .Loading)
+    let _ = d.orders.try_send(.Load { epoch, url: url.clone(), user_agent: user_agent.clone(), start_us })
+}
+
+pub fn Deck.seek(d: Deck, target_ms: u64) needs { std.sys.Clock, Chip } {
+    let us = target_ms.to_i64() * 1000
+    let epoch = d.turn_to(us, .Loading)
+    let _ = d.orders.try_send(.Seek { epoch, us })
+}
+
+pub fn Deck.stop(d: Deck) needs { std.sys.Clock, Chip } {
+    let epoch = d.turn_to(0, .Stopped)
+    d.drop_held()
+    let _ = d.orders.try_send(.Stop { epoch })
+}
+
+pub fn Deck.hear(d: Deck, pos_ms: u64, running: bool) needs { std.sys.Clock } {
+    let at = now_us()
+    d.shelf.with { mut s => s.clock.hear(pos_ms.to_i64() * 1000, running, at) }
+}
+
+pub fn Deck.set_speed(d: Deck, percent: u32) needs { std.sys.Clock } {
+    let at = now_us()
+    d.shelf.with { mut s => s.clock.turn_speed(percent, at) }
+}
+
+pub fn Deck.run_alone(d: Deck, running: bool) needs { std.sys.Clock } {
+    let at = now_us()
+    d.shelf.with { mut s => s.clock.run_alone(running, at) }
+}
+
+pub fn Deck.nap_us(d: Deck) -> u64 needs { std.sys.Clock } {
+    let at = now_us()
+    d.shelf.with { mut s => s.nap_us(at) }
+}
+
+priv fn Deck.develop(d: Deck, id: u64, w: u64, h: u64) {
+    let (planes, canvas) = d.bank.with { mut b => (b.lend(id), b.lend_canvas(w * h * 4)) }
+    paint(mut canvas, planes.view_of(), w, h)
+    d.bank.with { mut b =>
+        b.keep_spare(move planes)
+        b.restore_canvas(move canvas)
+    }
+}
+
+priv fn Deck.drop_held(d: Deck) needs { Chip } {
+    let id = d.shelf.with { mut s =>
+        let id = s.held.surface
+        s.held = Picture {}
+        id
+    }
+    d.free_all([id])
+    d.bank.with { mut b => b.empty() }
+}
+
+pub fn Deck.size(d: Deck) -> (u64, u64) { d.shelf.with { mut s => (s.held.width, s.held.height) } }
+
+pub fn Deck.native(d: Deck) -> u64 {
+    let id = d.shelf.with { mut s => s.held.surface }
+    d.bank.with { mut b => b.native_of(id) }
+}
+
+pub fn Deck.take(d: Deck) -> bool needs { std.sys.Clock, Chip } {
+    let at = now_us()
+    let (got, w, h) = d.shelf.with { mut s =>
+        let got = s.take(at)
+        (move got, s.held.width, s.held.height)
+    }
+    d.free_all(got.spent)
+    if got.made_room { d.room.release(1) }
+    if got.surface == 0 { return false }
+    if d.native() == 0 { d.develop(got.surface, w, h) }
+    true
+}
+
+pub fn Deck.show<T>(d: Deck, see: ([u8], u64, u64) -> T) -> Option<T> needs { Chip } {
+    let (id, w, h) = d.shelf.with { mut s => (s.held.surface, s.held.width, s.held.height) }
+    if id == 0 { return .None }
+    let canvas = d.bank.with { mut b => b.lend_canvas(w * h * 4) }
+    let native = d.native()
+    if native != 0 { let _ = Chip.read_picture(native, mut canvas) }
+    let out = see(canvas.view_of(), w, h)
+    d.bank.with { mut b => b.restore_canvas(move canvas) }
+    .Some(move out)
+}
+
+pub fn Deck.look(d: Deck) -> Look needs { std.sys.Clock } {
+    let at = now_us()
+    let ahead_bytes = d.waiting.load(.Acquire)
+    d.shelf.with { mut s =>
+        s.note_stall(at)
+        Look {
+            stage: s.stage, failure: s.failure, reading: s.reading, ready: s.is_ready(), starved: s.is_starved(at), over: s.is_over(), fresh: s.fresh,
+            clock_us: s.clock.now(at), shown_us: s.held.pts_us, shown: s.shown, dropped: s.dropped, late: s.late, stalls: s.stalls, ahead_bytes,
+        }
+    }
+}
+
+fn Deck.is_current(d: Deck, epoch: u64) -> bool { d.shelf.with { mut s => s.accepts(epoch) } }
+
+fn Deck.finish(d: Deck, epoch: u64, stage: Stage, failure: Failure) {
+    d.shelf.with { mut s => if s.accepts(epoch) { s.stage = stage; s.failure = failure } }
+}
+
+pub fn run_deck(d: Deck, hands: u64) needs { std.sys.Fs, http.Client, Chip, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let decoder = fork { run_decoder(d, hands) }
+        provide { http.Client.Redirects(http.RedirectConfig {}) } { run_loader(d) }
+        std.sync.Channel.close(d.parcels)
+        d.room.release(1)
+        let _ = decoder.join()
+    }
+}

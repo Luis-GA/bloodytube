@@ -1,0 +1,201 @@
+namespace video
+
+priv const HEAD_BYTES: u64 = 65_536
+priv const HEAD_MOST: u64 = 16 * 1024 * 1024
+priv const ASK_LEAST: u64 = 262_144
+priv const ASK_MOST: u64 = 2 * 1024 * 1024
+priv const QUICK_NS: u64 = 700_000_000
+priv const SLOW_NS: u64 = 3_000_000_000
+priv const AHEAD_MOST: u64 = 8 * 1024 * 1024
+priv const AHEAD_US: i64 = 20_000_000
+priv const AHEAD_LEAST_US: i64 = 6_000_000
+priv const PATIENCE_MS: u64 = 12_000
+priv const TRIES: u64 = 6
+
+@derive(Copy)
+pub enum Snag { Refused, Lost, Unreadable, Cancelled }
+
+pub struct Line {
+    url: str = ""
+    user_agent: str = ""
+    ask: u64 = ASK_LEAST
+}
+
+fn size_in(url: str) -> u64 {
+    for part in url.replace("?", "&").split("&") { if part.starts_with("clen=") { return (try std.num.parse_u64(part[5..part.len()])).ok() ?? 0 } }
+    0
+}
+
+priv fn request(l: Line, from: u64, to: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.get(l.url)
+        .with_header("Range", "bytes=$from-${to - 1}")?
+        .with_timeout(http.ClientTimeout { total_ms: PATIENCE_MS })
+        .with_max_response_bytes(ASK_MOST + 1024)
+    if l.user_agent.is_empty() { move req } else { req.with_header("User-Agent", l.user_agent)? }
+}
+
+priv fn ask_once(l: Line, from: u64, to: u64) -> Vec<u8> needs { http.Client } fails { Snag } {
+    let .Some(req) = (try request(l, from, to)).ok() else { fail Snag.Refused }
+    let .Some(resp) = (try http.Client.execute(req)).ok() else { fail Snag.Lost }
+    if resp.status >= 400 && resp.status < 500 && resp.status != 408 && resp.status != 429 { fail Snag.Refused }
+    if resp.status != 206 || resp.body.len() != to - from { fail Snag.Lost }
+    resp.body
+}
+
+fn Line.suit(mut l: Line, took_ns: u64) {
+    if took_ns < QUICK_NS { l.ask = std.num.min(l.ask * 2, ASK_MOST) }
+    if took_ns > SLOW_NS { l.ask = std.num.max(l.ask / 2, ASK_LEAST / 4) }
+}
+
+fn rest(turn: u64) needs { std.tasks.Tasks } fails { Snag } {
+    let ms = (200u64 << std.num.min(turn, 4)).to_i64()
+    std.tasks.sleep(std.time.millis(ms)) catch { _ => fail Snag.Cancelled }
+}
+
+priv fn Line.ask_patiently(mut l: Line, from: u64, end: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Snag } {
+    for turn in 0..TRIES {
+        let since = std.sys.Clock.now()
+        let got = ask_once(l, from, std.num.min(from + l.ask, end)) catch {
+            Snag.Lost => []
+            snag => fail snag
+        }
+        if got.is_empty() {
+            l.ask = std.num.max(l.ask / 2, ASK_LEAST / 4)
+        } else {
+            l.suit(std.sys.Clock.now() - since)
+            return move got
+        }
+        rest(turn)?
+    }
+    fail Snag.Lost
+}
+
+pub fn Line.to(url: str, user_agent: str) -> Line { Line { url: url.clone(), user_agent: user_agent.clone() } }
+
+pub fn Line.next(mut l: Line, from: u64, end: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Snag } { l.ask_patiently(from, end)? }
+
+priv fn Line.on_disk(l: Line) -> bool { l.url.starts_with("/") }
+
+priv fn Line.size(l: Line) -> u64 needs { std.sys.Fs } {
+    if !l.on_disk() { return size_in(l.url) }
+    if (try std.sys.Fs.stat(l.url)).ok() is .Some(known) { known.len } else { 0 }
+}
+
+priv fn read_disk(path: str, from: u64, end: u64) -> Vec<u8> needs { std.sys.Fs } fails { Snag } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail Snag.Unreadable }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, from, end - from) catch { _ => fail Snag.Unreadable }
+}
+
+priv fn Line.fetch(mut l: Line, from: u64, end: u64) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Snag } {
+    if l.on_disk() { return read_disk(l.url, from, end)? }
+    let out: Vec<u8> = Vec.with_capacity(end - from)
+    while from + out.len() < end {
+        let got = l.ask_patiently(from + out.len(), end)?
+        out.push_bytes(got.view_of())
+    }
+    out
+}
+
+priv fn Line.open_tape(mut l: Line) -> Tape needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Snag } {
+    let total = l.size()
+    if total == 0 { fail Snag.Unreadable }
+    let head: Vec<u8> = []
+    while head.len() < std.num.min(total, HEAD_MOST) {
+        let upto = std.num.min(std.num.max(head.len() * 2, HEAD_BYTES), total)
+        let more = l.fetch(head.len(), upto)?
+        head.push_bytes(more.view_of())
+        let read = Tape.read(head.view_of(), total) catch { _ => fail Snag.Unreadable }
+        if move read is .Some(tape) { return move tape }
+    }
+    fail Snag.Unreadable
+}
+
+fn Deck.has_plenty(d: Deck, next_us: i64) -> bool needs { std.sys.Clock } {
+    if d.waiting.load(.Acquire) == 0 { return false }
+    let at = now_us()
+    let (clock_us, ahead_us) = d.shelf.with { mut s => (s.clock.now(at), std.num.max(s.clock.song_us(AHEAD_US), AHEAD_US)) }
+    next_us > clock_us + if d.waiting.load(.Acquire) > AHEAD_MOST { AHEAD_LEAST_US } else { ahead_us }
+}
+
+priv fn Deck.send_pieces(d: Deck, mut l: Line, tape: std.sync.Shared<Tape>, epoch: u64, us: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Snag } {
+    let (first, count) = tape.with { t => (t.piece_at(us), t.pieces.len()) }
+    for i in first..count {
+        let piece = tape.with { t => t.pieces[i] }
+        while d.has_plenty(piece.start_us) { std.tasks.sleep(std.time.millis(50)) catch { _ => fail Snag.Cancelled } }
+        let data = l.fetch(piece.from, piece.to)?
+        let _ = d.waiting.fetch_add(data.len(), .AcqRel)
+        let parcel = Parcel { epoch, tape: tape.share(), target_us: us, data: move data, last: i + 1 == count }
+        d.send(move parcel)
+    }
+}
+
+fn Deck.send(d: Deck, move parcel: Parcel) {
+    match d.parcels.try_send(move parcel) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_parcel(move item)
+        .Err(.Closed { item }) => drop_parcel(move item)
+    }
+}
+
+fn Deck.lose(d: Deck, epoch: u64, failure: Failure) {
+    d.send(Parcel { epoch, tape: std.sync.Shared.new(Tape {}), target_us: 0, data: [], last: false, failure })
+}
+
+struct Job {
+    epoch: u64 = 0
+    us: i64 = 0
+    line: Line = Line {}
+}
+
+fn Job.take(mut j: Job, order: Order) -> bool {
+    match order {
+        .Load { epoch, url, user_agent, start_us } => {
+            j = Job { epoch, us: start_us, line: Line { url: url.clone(), user_agent: user_agent.clone() } }
+            true
+        }
+        .Seek { epoch, us } => {
+            j.epoch = epoch
+            j.us = us
+            false
+        }
+        .Stop { epoch } => {
+            j = Job { epoch }
+            true
+        }
+    }
+}
+
+fn failure_of(snag: Snag) -> Failure { if snag is .Unreadable { .Decode } else { .Network } }
+
+priv fn Deck.run_job(d: Deck, line: Line, tapes: std.sync.Mutex<Option<Tape>>, epoch: u64, us: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if Air.read(line.url) is .Some((url, air)) { return d.run_air(Line { url, user_agent: line.user_agent.clone() }, air, epoch, us) }
+    let l = Line { url: line.url.clone(), user_agent: line.user_agent.clone() }
+    let done = try {
+        let known = tapes.with { mut t => t.clone() }
+        let tape: Tape = if move known is .Some(t) { move t } else { l.open_tape()? }
+        tapes.with { mut t => t = .Some(tape.clone()) }
+        let reading = Reading { width: tape.width, height: tape.height, dur_us: tape.dur_us }
+        d.shelf.with { mut s => if s.accepts(epoch) { s.reading = reading } }
+        let shared = std.sync.Shared.new(move tape)
+        defer std.sync.Shared.release(move shared)
+        d.send_pieces(mut l, shared, epoch, us)?
+    }
+    if done is .Err(snag) && !(snag is .Cancelled) { d.lose(epoch, failure_of(snag)) }
+}
+
+fn run_loader(d: Deck) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let tapes = std.sync.Mutex.new<Option<Tape>>(.None)
+    let j = Job {}
+    let order = (try d.orders.recv()).ok()
+    while order is .Some(o) {
+        if j.take(o) { tapes.with { mut t => t = .None } }
+        if o is .Stop { .. } { d.lose(j.epoch, .None) }
+        scope {
+            let run = fork { if !j.line.url.is_empty() { d.run_job(j.line, tapes, j.epoch, j.us) } }
+            order = (try d.orders.recv()).ok()
+            std.tasks.Task.cancel(move run)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move tapes)
+}

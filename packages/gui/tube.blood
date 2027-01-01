@@ -1,0 +1,485 @@
+namespace gui
+
+priv const PAST_MOST: u64 = 300
+priv const BACK_MOST: u64 = 30
+priv const MIXED_MOST: u64 = 10
+priv const AHEAD_MOST: u64 = 8
+priv const ONLY_VIDEOS: str = "EgIQAQ%3D%3D"
+priv const THIS_WEEK: str = "EgQIAxAB"
+priv const VIDEOS_TAB: str = "EgZ2aWRlb3PyBgQKAjoA"
+
+@derive(Copy, Eq, Show)
+pub enum SpotKind { Home, Topic, Found, Channel, List, Watch, Shorts, Follows, Past, Likes, Saved }
+
+@derive(Eq)
+pub struct Spot { pub kind: SpotKind = .Home, pub id: str = "", pub name: str = "", pub params: str = "" }
+
+@derive(Eq)
+pub enum Source {
+    Token(str),
+    Seed(str),
+    Page { id: str, params: str },
+    Look { query: str, params: str },
+    Reels(str),
+}
+
+pub struct Shown {
+    pub guide: bool = false
+    pub spot: Spot = Spot {}
+    pub off: f32 = 0.0
+    pub at: u64 = 0
+    pub items: Vec<core.Video> = []
+    pub next: str = ""
+    pub head: innertube.TubeHead = innertube.TubeHead {}
+    pub sources: Vec<Source> = []
+    pub mixed: bool = false
+    pub loading: bool = false
+    pub asked: bool = false
+    pub trouble: str = ""
+    pub video: core.Video = core.Video {}
+    pub sift: Sift = Sift {}
+}
+
+@derive(std.Json, Eq)
+pub struct TubeKept {
+    pub past: Vec<core.Video> = []
+    pub likes: Vec<core.Video> = []
+    pub follows: Vec<core.Video> = []
+    pub autoplay: bool = true
+    pub dislikes: Vec<str> = []
+    pub captions: bool = false
+    pub caption_lang: str = "en"
+}
+
+pub struct TubeSide {
+    pub on: bool = false
+    pub ask: str = ""
+    pub here: Shown = Shown {}
+    pub back: Vec<Shown> = []
+    pub ahead: Vec<Shown> = []
+    pub page_turn: u64 = 0
+    pub watch_turn: u64 = 0
+    pub asks: Vec<TubeAsk> = []
+    pub playing: str = ""
+    pub watch: innertube.TubeWatch = innertube.TubeWatch {}
+    pub watch_loading: bool = false
+    pub more_loading: bool = false
+    pub talk: innertube.TubeTalk = innertube.TubeTalk {}
+    pub talk_state: Talk = .Unasked
+    pub line: Vec<core.Video> = []
+    pub line_of: str = ""
+    pub reels: Reels = Reels {}
+    pub open_about: bool = false
+    pub near: bool = false
+    pub near_ns: u64 = 0
+    pub near_rev: u64 = 0
+    pub full: bool = false
+    pub pip: bool = false
+    pub sang: bool = false
+    pub player: Player = Player {}
+    pub kept: TubeKept = TubeKept {}
+    pub owes: bool = false
+    pub own: Own = Own {}
+    pub guide_off: f32 = 0.0
+    pub unfolded: Vec<Crew> = []
+}
+
+@derive(Copy, Eq)
+pub enum Talk { Unasked, Loading, Ready, Failed }
+
+@derive(Eq)
+pub enum TubeMsg {
+    Switch,
+    Visit(Spot),
+    Open(core.Video),
+    Tab(str),
+    Like,
+    Follow(core.Video),
+    About,
+    Guide,
+    Autoplay,
+    Press,
+    Show,
+    Near,
+    Far(u64),
+    Retry,
+    Height(u64),
+    Pip,
+    Unfold(Crew),
+    CheckOwn,
+    PlayAll(bool),
+    Reel(i64),
+    Wheel(f32),
+    Beside,
+    Sift(SiftMsg),
+    Player(PlayerMsg),
+}
+
+pub struct Topic { pub name: str, pub sign: str, pub id: str = "" }
+
+pub fn topics() -> Vec<Topic> {
+    [
+        Topic { name: "Music", sign: "note", id: "UC-9-kyTW8ZkZNDHQJ6FgpwQ" },
+        Topic { name: "Gaming", sign: "game", id: "UCOpNcN46UbXVtpKMrmU4Abg" },
+        Topic { name: "News", sign: "topic" },
+        Topic { name: "Sports", sign: "topic" },
+        Topic { name: "Technology", sign: "topic" },
+        Topic { name: "Science", sign: "topic" },
+        Topic { name: "Comedy", sign: "topic" },
+        Topic { name: "Cooking", sign: "topic" },
+        Topic { name: "Travel", sign: "topic" },
+        Topic { name: "Podcasts", sign: "topic" },
+        Topic { name: "Movies", sign: "topic" },
+    ]
+}
+
+pub fn Topic.spot(t: Topic) -> Spot { Spot { kind: .Topic, id: t.id.clone(), name: t.name.clone() } }
+
+pub fn channel_spot(id: str, name: str) -> Spot { Spot { kind: .Channel, id: id.clone(), name: name.clone(), params: VIDEOS_TAB } }
+
+priv fn topic_source(t: Topic) -> Source {
+    if t.id.is_empty() { .Look { query: t.name.clone(), params: THIS_WEEK } } else { .Page { id: t.id.clone(), params: "" } }
+}
+
+priv fn TubeSide.home_mix(t: TubeSide) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let picks = topics()
+    for i in 0..picks.len() {
+        if i < t.kept.past.len() { out.push(.Seed(t.kept.past[i].id.clone())) }
+        out.push(topic_source(picks[i]))
+    }
+    out
+}
+
+priv fn TubeSide.follow_sources(t: TubeSide) -> Vec<Source> { [Source.Page { id: x.id.clone(), params: VIDEOS_TAB } for x in t.kept.follows] }
+
+priv fn page_source(id: str, params: str) -> Vec<Source> { [.Page { id: id.clone(), params: params.clone() }] }
+
+priv fn account_page(kind: SpotKind) -> str {
+    match kind {
+        .Home => "FEwhat_to_watch"
+        .Follows => "FEsubscriptions"
+        .Past => "FEhistory"
+        _ => "VLLL"
+    }
+}
+
+priv fn TubeSide.own_sources(t: TubeSide, kind: SpotKind, member: bool) -> Vec<Source> {
+    if member && !(kind is .Watch | .Saved) { return page_source(account_page(kind), "") }
+    match kind {
+        .Home => t.home_mix()
+        .Follows => t.follow_sources()
+        _ => []
+    }
+}
+
+priv fn spot_source(spot: Spot) -> Source {
+    if spot.kind == .Found { return .Look { query: spot.id.clone(), params: spot.params.clone() } }
+    if spot.id.is_empty() { .Look { query: spot.name.clone(), params: ONLY_VIDEOS } } else { .Page { id: spot.id.clone(), params: "" } }
+}
+
+priv fn TubeSide.sources_for(t: TubeSide, spot: Spot, member: bool) -> Vec<Source> {
+    match spot.kind {
+        .Topic | .Found => [spot_source(spot)]
+        .Channel => page_source(spot.id, spot.params)
+        .List => page_source("VL${spot.id}", "")
+        .Shorts => [.Reels("")]
+        kind => t.own_sources(kind, member)
+    }
+}
+
+priv fn TubeSide.kept_items(t: TubeSide, kind: SpotKind) -> Vec<core.Video> {
+    match kind { .Past => t.kept.past.clone(), .Likes => t.kept.likes.clone(), _ => [] }
+}
+
+pub fn State.is_member(s: State) -> bool { s.core.account == .In }
+
+pub fn State.load_spot(mut s: State) {
+    if s.tube.here.spot.kind == .Shorts { s.tube.here.spot.id = "" }
+    let spot = s.tube.here.spot.clone()
+    let member = s.is_member()
+    s.tube.page_turn += 1
+    s.tube.here = Shown {
+        spot: spot.clone()
+        items: s.tube.kept_items(spot.kind)
+        head: if s.tube.here.head.id == spot.id { s.tube.here.head.clone() } else { innertube.TubeHead {} }
+        sources: s.tube.sources_for(spot, member)
+        mixed: !member && spot.kind is .Home | .Follows
+        asked: true
+        video: s.tube.here.video.clone()
+        sift: s.tube.here.sift.clone()
+    }
+    s.pull()
+}
+
+priv fn Shown.next_source(mut x: Shown) -> Option<Source> {
+    if !x.next.is_empty() && !x.mixed {
+        let next = std.mem.replace(mut x.next, "")
+        return .Some(if x.spot.kind == .Shorts { .Reels(next) } else { .Token(next) })
+    }
+    if x.sources.is_empty() { .None } else { (try x.sources.remove(0)).ok() }
+}
+
+fn State.pull(mut s: State) {
+    if s.tube.here.loading { return }
+    let .Some(source) = s.tube.here.next_source() else { return }
+    s.tube.here.loading = true
+    s.tube.asks.push(TubeAsk { slot: .Page, turn: s.tube.page_turn, want: .Load(source) })
+}
+
+pub fn State.grow_tube(mut s: State) {
+    let near = s.tube_most() - s.tube.here.off <= 900.0
+    if s.tube.here.is_film() { return s.grow_watch(near && s.tube.here.spot.kind == .Watch) }
+    if near || s.tube.here.gathers() { s.pull() }
+}
+
+priv fn State.grow_watch(mut s: State, near: bool) {
+    if s.left_page().height() - s.tube.here.off - s.tube_h() < 600.0 { s.ask_talk() }
+    if near { s.ask_more_videos() }
+}
+
+priv fn State.ask_more_videos(mut s: State) {
+    if s.tube.more_loading || s.tube.watch.ahead.next.is_empty() || s.tube.here.off <= 0.0 { return }
+    s.tube.more_loading = true
+    let next = std.mem.replace(mut s.tube.watch.ahead.next, "")
+    s.tube.asks.push(TubeAsk { slot: .More, turn: s.tube.watch_turn, want: .Load(.Token(next)) })
+}
+
+priv fn State.ask_talk(mut s: State) {
+    let token = match s.tube.talk_state {
+        .Unasked => s.tube.watch.talk.clone()
+        .Ready => if s.tube.here.off > 0.0 { s.tube.talk.next.clone() } else { "" }
+        _ => ""
+    }
+    if token.is_empty() { return }
+    s.tube.talk_state = .Loading
+    s.tube.talk.next = ""
+    s.tube.asks.push(TubeAsk { slot: .Talk, turn: s.tube.watch_turn, want: .Talk(token) })
+}
+
+priv fn Shown.wants(x: Shown, v: core.Video) -> bool {
+    if x.spot.kind is .Found | .Likes | .Past { return true }
+    if v.kind == .Short { return x.spot.kind is .Channel | .Shorts | .List }
+    v.kind != .Channel
+}
+
+priv fn Shown.unseen(x: Shown, items: Vec<core.Video>) -> Vec<core.Video> {
+    let known: Map<str, bool> = Map.new()
+    for v in x.items { known.insert(v.id.clone(), true) }
+    [v.clone() for v in items if !known.contains(v.id) && x.wants(v)]
+}
+
+priv fn Shown.take(mut x: Shown, items: Vec<core.Video>) {
+    let fresh = x.unseen(items)
+    let most = if x.mixed { std.num.min(MIXED_MOST, fresh.len()) } else { fresh.len() }
+    for i in 0..most { x.items.push(fresh[i].clone()) }
+}
+
+priv fn State.take_page(mut s: State, move head: innertube.TubeHead, move feed: innertube.TubeFeed) {
+    let was = s.tube.here.items.len()
+    s.tube.here.loading = false
+    if !head.name.is_empty() { s.tube.here.head = move head }
+    s.tube.here.take(feed.items)
+    let fresh = s.tube.here.items.len() > was
+    s.tube.here.next = if fresh { feed.next.clone() } else { "" }
+    if s.tube.here.items.is_empty() { s.mix_bare_home() }
+    s.lengthen_line()
+    s.grow_tube()
+}
+
+priv fn State.mix_bare_home(mut s: State) {
+    if !s.is_member() || s.tube.here.mixed || s.tube.here.spot.kind != .Home { return }
+    s.tube.here.mixed = true
+    s.tube.here.sources = s.tube.home_mix()
+}
+
+priv fn State.miss_page(mut s: State, why: str) {
+    s.tube.here.loading = false
+    if !s.tube.here.sources.is_empty() { return s.pull() }
+    if s.tube.here.items.is_empty() { s.tube.here.trouble = why.clone() }
+}
+
+priv fn State.take_watch(mut s: State, move w: innertube.TubeWatch) {
+    if w.video.title.is_empty() { w.video.title = s.tube.watch.video.title.clone() }
+    w.video.length = s.tube.watch.video.length.clone()
+    s.tube.watch = move w
+    s.tube.watch_loading = false
+    s.tube.player.chapters = chapters_of(s.tube.watch.video.about)
+    s.remember_video()
+    s.line_up_videos()
+    s.grow_tube()
+}
+
+fn put_first(mut list: Vec<core.Video>, move x: core.Video) {
+    let rest: Vec<core.Video> = [move x]
+    for old in list { if old.id != rest[0].id && rest.len() < PAST_MOST { rest.push(old.clone()) } }
+    list = move rest
+}
+
+fn TubeSide.watch_facts(t: TubeSide, between: str) -> str {
+    if t.watch.views.is_empty() || t.watch.when.is_empty() { "${t.watch.views}${t.watch.when}" } else { "${t.watch.views}$between${t.watch.when}" }
+}
+
+fn State.shown_video(s: State) -> core.Video {
+    let x = s.tube.watch.video.clone()
+    x.about = ""
+    x.facts = s.tube.watch_facts(" • ")
+    if x.length.is_empty() && s.core.play.dur_ms > 0 { x.length = long_clock(s.core.play.dur_ms) }
+    x
+}
+
+priv fn State.remember_video(mut s: State) {
+    let x = s.shown_video()
+    put_first(mut s.tube.kept.past, move x)
+    s.tube.owes = true
+}
+
+fn playable(items: Vec<core.Video>) -> Vec<core.Video> {
+    [x.clone() for x in items if x.kind is .Video | .Short && !x.live]
+}
+
+priv fn TubeSide.next_videos(t: TubeSide) -> Vec<core.Video> {
+    if t.playing == t.reels.playing { return t.here.next_reels() }
+    for i in 0..t.line.len() { if t.line[i].id == t.playing { return t.line.slice(i + 1, t.line.len()) } }
+    if !t.kept.autoplay { return [] }
+    let picks = playable(t.watch.ahead.items)
+    picks.slice(0, std.num.min(AHEAD_MOST, picks.len()))
+}
+
+pub fn State.line_up_videos(mut s: State) {
+    let videos = s.tube.next_videos()
+    tell_core(mut s, .VideosAhead { id: s.tube.playing.clone(), videos })
+}
+
+priv fn State.take_feed(mut s: State, slot: Slot, move head: innertube.TubeHead, move feed: innertube.TubeFeed) {
+    match slot {
+        .Page => s.take_page(move head, move feed)
+        .Own => s.take_own(feed)
+        _ => s.take_more(feed)
+    }
+}
+
+priv fn TubeSide.awaits(t: TubeSide, slot: Slot, turn: u64) -> bool {
+    match slot {
+        .Act => true
+        .Own => turn == t.own.turn
+        .Page => turn == t.page_turn
+        _ => turn == t.watch_turn
+    }
+}
+
+pub fn State.hear_tube(mut s: State, move news: TubeNews) {
+    let TubeNews { slot, turn, got } = move news
+    if !s.tube.awaits(slot, turn) { return }
+    s.stirs += 1
+    if slot == .Act && got is .Failed(_) { s.undo_follow(turn) }
+    s.take_news(slot, move got)
+}
+
+priv fn State.take_news(mut s: State, slot: Slot, move got: TubeGot) {
+    match move got {
+        .Page { head, feed } => s.take_feed(slot, move head, move feed)
+        .Watch(w) => s.take_watch(move w)
+        other => s.take_words(slot, move other)
+    }
+}
+
+priv fn State.take_miss(mut s: State, slot: Slot, got: TubeGot) { if got is .Failed(why) { s.miss_news(slot, why) } }
+
+priv fn State.take_words(mut s: State, slot: Slot, move got: TubeGot) {
+    match move got {
+        .Talk(talk) => s.take_talk(move talk)
+        .Replies { id, talk } => s.take_replies(id, move talk)
+        .Tracks(tracks) => s.take_tracks(move tracks)
+        .Cues { url, cues } => s.take_cues(url, move cues)
+        other => s.take_miss(slot, other)
+    }
+}
+
+priv fn State.take_more(mut s: State, feed: innertube.TubeFeed) {
+    s.tube.more_loading = false
+    s.tube.watch.ahead.next = if feed.items.is_empty() { "" } else { feed.next.clone() }
+    for x in feed.items { s.tube.watch.ahead.items.push(x.clone()) }
+}
+
+priv fn State.take_talk(mut s: State, move talk: innertube.TubeTalk) {
+    s.tube.talk_state = .Ready
+    s.tube.talk.next = if talk.remarks.is_empty() { "" } else { talk.next.clone() }
+    if !talk.count.is_empty() { s.tube.talk.count = talk.count.clone() }
+    if !talk.orders.is_empty() { s.tube.talk.orders = talk.orders.clone() }
+    for x in talk.remarks { s.tube.talk.remarks.push(x.clone()) }
+}
+
+priv fn State.miss_watch(mut s: State, slot: Slot) {
+    match slot {
+        .Talk => s.tube.talk_state = .Failed
+        .Words => s.miss_captions()
+        _ => s.tube.watch_loading = false
+    }
+}
+
+priv fn State.miss_news(mut s: State, slot: Slot, why: str) {
+    match slot {
+        .Page => s.miss_page(why)
+        .Talk | .Words | .Watch => s.miss_watch(slot)
+        .More => s.tube.more_loading = false
+        _ => s.miss_aside(slot, why)
+    }
+}
+
+priv fn State.miss_aside(mut s: State, slot: Slot, why: str) { if slot == .Own { s.miss_own() } else { s.core.toast = why.clone() } }
+
+pub fn State.follow_video(mut s: State) {
+    if !s.core.tube.on || s.core.now_id() == s.tube.playing { return }
+    let .Some(t) = s.core.current_track() else { return }
+    let video = core.Video { id: t.id.clone(), title: t.title.clone(), by: t.artist.clone(), length: if t.duration_ms > 0 { long_clock(t.duration_ms) } else { "" } }
+    s.tube.playing = video.id.clone()
+    s.tube.watch_turn += 1
+    s.tube.watch = innertube.TubeWatch { video: video.clone() }
+    s.tube.watch_loading = true
+    s.tube.more_loading = false
+    s.tube.talk = innertube.TubeTalk {}
+    s.tube.talk_state = .Unasked
+    s.tube.open_about = false
+    s.tube.player.start_over()
+    s.core.queue.repeat = .Off
+    s.tube.asks.push(TubeAsk { slot: .Watch, turn: s.tube.watch_turn, want: .Watch(video.id.clone()) })
+    if s.tube.here.spot.kind == .Watch { s.tube.here = Shown { spot: Spot { kind: .Watch, id: video.id.clone() }, video, asked: true } }
+}
+
+pub fn State.watched_id(s: State) -> str {
+    if s.screen() is .Watch | .Mini | .Float { s.core.now_id() } else { "" }
+}
+
+pub fn State.likes_video(s: State, id: str) -> bool {
+    for x in s.tube.kept.likes { if x.id == id { return true } }
+    false
+}
+
+fn without(list: Vec<core.Video>, id: str) -> Vec<core.Video> { [x.clone() for x in list if x.id != id] }
+
+fn TubeSide.leave(mut t: TubeSide, move next: Shown) {
+    let was = std.mem.replace(mut t.here, move next)
+    t.back.push(move was)
+    if t.back.len() > BACK_MOST { let _ = try t.back.remove(0) }
+    t.ahead = []
+}
+
+fn State.tube_place(s: State) -> u64 {
+    if !s.tube.on { return 0 }
+    let t = s.tube
+    let seen = flag(t.near) + flag(t.open_about) * 2 + flag(s.film.broad) * 4 + flag(s.core.tube.on) * 8 + flag(t.here.guide) * 32 + flag(t.pip) * 64 + flag(s.screen() == .Mini) * 128
+    stamp([1, seen, bits(t.here.off), t.page_turn, t.watch_turn, t.here.items.len(), s.talk_place(), flag(is_player_live(t.player)), bits(t.player.menu_off), t.watch.ahead.items.len(), t.back.len(), s.guide_place()])
+}
+
+pub fn TubeSide.load(mut t: TubeSide, dir: str) needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("$dir/youtube.json")).ok() ?? ""
+    if (try std.json.decode<TubeKept>(text)).ok() is .Some(kept) { t.kept = kept }
+}
+
+pub fn TubeSide.save(mut t: TubeSide, dir: str) needs { std.sys.Fs } {
+    if !t.owes || dir.is_empty() { return }
+    t.owes = false
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write_atomic("$dir/youtube.json", std.bytes.of_str(std.json.encode(t.kept)).view_of())
+}

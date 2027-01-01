@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+import http.server
+import json
+import os
+import re
+import socketserver
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+FOOTPRINT_RE = re.compile(r"(\d+)\s+peak memory footprint")
+RSS_RE = re.compile(r"(\d+)\s+maximum resident set size")
+GLYPH_RE = re.compile(r"glyph_us=(\d+)/(\d+)/(\d+)/(\d+)")
+PRESENT_RE = re.compile(r"present_us=(\d+)/(\d+)/(\d+)/(\d+)")
+
+JSC_BENCH_C = """
+#include "jsc_unlock.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static int cmp_d(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    uint8_t out[256];
+    double t0 = now_ms();
+    int32_t n = bym_jsc_unlock(argv[1], "sig_abc123", "pace_xyz9", out, sizeof(out));
+    double cold_ms = now_ms() - t0;
+    if (n <= 0 || strstr((char *)out, "sig_abc123") == NULL) return 3;
+    double warm[20];
+    for (int i = 0; i < 20; i++) {
+        double a = now_ms();
+        n = bym_jsc_unlock(argv[1], "sig_abc123", "pace_xyz9", out, sizeof(out));
+        warm[i] = (now_ms() - a) * 1000.0;
+        if (n <= 0) return 4;
+    }
+    qsort(warm, 20, sizeof(double), cmp_d);
+    printf("{\\"jsc_cold_ms\\": %.3f, \\"jsc_warm_us\\": %.2f}\\n", cold_ms, warm[10]);
+    return 0;
+}
+"""
+
+ENGINE_BENCH_C = """
+#define _DARWIN_C_SOURCE
+#include "engine.h"
+#include "sink.h"
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+struct BymSink {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    BymStop stop;
+    int32_t held;
+    int32_t flushed;
+};
+
+static struct {
+    atomic_llong first_pcm_us;
+    atomic_llong flush_us;
+    atomic_llong post_seek_pcm_us;
+    atomic_llong hold_us;
+    atomic_int seek_armed;
+    atomic_int held;
+    atomic_llong frames;
+    double sum_sq;
+    long long samples;
+} g;
+
+void bym_sink_warm(void) {}
+
+BymSink *bym_sink_open(int32_t rate, BymStop stop, char *err, int32_t cap) {
+    (void)rate; (void)err; (void)cap;
+    BymSink *s = calloc(1, sizeof(*s));
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->cv, NULL);
+    s->stop = stop;
+    return s;
+}
+
+static void add_rms(const float *pcm, int32_t frames) {
+    for (int32_t i = 0; i < frames * 2; i++) g.sum_sq += (double)pcm[i] * pcm[i];
+    g.samples += (long long)frames * 2;
+}
+
+static void pace_20ms(BymSink *s) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 20000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&s->mu);
+    if (!s->held && !s->flushed) pthread_cond_timedwait(&s->cv, &s->mu, &ts);
+    while (s->held && (!s->stop.callback || !s->stop.callback(s->stop.opaque))) {
+        pthread_cond_wait(&s->cv, &s->mu);
+    }
+    s->flushed = 0;
+    pthread_mutex_unlock(&s->mu);
+}
+
+int32_t bym_sink_write(BymSink *s, const float *pcm, int32_t frames, char *err, int32_t cap) {
+    (void)err; (void)cap;
+    int64_t t = now_us();
+    int64_t zero = 0;
+    atomic_compare_exchange_strong(&g.first_pcm_us, &zero, t);
+    if (atomic_load(&g.seek_armed)) {
+        zero = 0;
+        atomic_compare_exchange_strong(&g.post_seek_pcm_us, &zero, t);
+    }
+    add_rms(pcm, frames);
+    atomic_fetch_add(&g.frames, frames);
+    pace_20ms(s);
+    return 0;
+}
+
+int64_t bym_sink_latency_ms(BymSink *s) { (void)s; return 20; }
+
+void bym_sink_hold(BymSink *s, int32_t on) {
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    s->held = on != 0;
+    atomic_store(&g.held, s->held);
+    atomic_store(&g.hold_us, now_us());
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+void bym_sink_wake(BymSink *s) {
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+void bym_sink_flush(BymSink *s) {
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    s->flushed = 1;
+    s->held = 0;
+    atomic_store(&g.held, 0);
+    if (atomic_load(&g.seek_armed)) {
+        int64_t zero = 0;
+        atomic_compare_exchange_strong(&g.flush_us, &zero, now_us());
+    }
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+}
+
+void bym_sink_drain(BymSink *s) { (void)s; }
+
+void bym_sink_close(BymSink *s) {
+    if (!s) return;
+    pthread_cond_destroy(&s->cv);
+    pthread_mutex_destroy(&s->mu);
+    free(s);
+}
+
+static int64_t playback_field(BymEngine *e, int field) {
+    int64_t snap[BYM_SNAP_LEN];
+    bym_snapshot(e, snap);
+    return snap[field];
+}
+
+static int run_play(const char *url, int hold_ms) {
+    BymEngine *e = bym_create(0);
+    bym_set_volume(e, 100, 0);
+    uint64_t rss0 = bym_rss_kb();
+    int64_t t0 = now_us();
+    bym_load(e, url, "bloodytube-bench");
+    while (atomic_load(&g.first_pcm_us) == 0 && playback_field(e, BYM_SNAP_STATE) != 5 && now_us() - t0 < 10000000LL) usleep(1000);
+    if (atomic_load(&g.first_pcm_us) == 0) { bym_destroy(e); return 1; }
+    double first_ms = (atomic_load(&g.first_pcm_us) - t0) / 1000.0;
+    usleep((useconds_t)hold_ms * 1000u);
+    int64_t pos_ms = playback_field(e, BYM_SNAP_POS);
+    int64_t written_ms = atomic_load(&g.frames) * 1000LL / 48000LL;
+    int64_t clock_err = llabs(pos_ms - (written_ms > 20 ? written_ms - 20 : 0));
+    uint64_t rss1 = bym_rss_kb();
+    int64_t s0 = now_us();
+    bym_stop(e);
+    bym_wait_done(e);
+    double stop_ms = (now_us() - s0) / 1000.0;
+    double rms = g.samples > 0 ? sqrt(g.sum_sq / (double)g.samples) : 0.0;
+    bym_destroy(e);
+    printf("{\\"first_pcm_ms\\": %.2f, \\"stop_ms\\": %.2f, \\"rss_delta_kb\\": %lld, \\"rms\\": %.4f, \\"clock_err_ms\\": %lld}\\n",
+        first_ms, stop_ms, (long long)rss1 - (long long)rss0, rms, (long long)clock_err);
+    return 0;
+}
+
+static int run_pause_seek(const char *url) {
+    BymEngine *e = bym_create(0);
+    int64_t t0 = now_us();
+    bym_load(e, url, "bloodytube-bench");
+    while (atomic_load(&g.first_pcm_us) == 0 && now_us() - t0 < 10000000LL) usleep(1000);
+    usleep(120000);
+    double p_sum = 0.0, p_max = 0.0;
+    for (int i = 0; i < 5; i++) {
+        int64_t a = now_us();
+        bym_set_paused(e, 1);
+        while (!atomic_load(&g.held)) usleep(100);
+        double dt = (atomic_load(&g.hold_us) - a) / 1000.0;
+        p_sum += dt;
+        if (dt > p_max) p_max = dt;
+        usleep(20000);
+        bym_set_paused(e, 0);
+        while (atomic_load(&g.held)) usleep(100);
+        usleep(40000);
+    }
+    atomic_store(&g.flush_us, 0);
+    atomic_store(&g.post_seek_pcm_us, 0);
+    atomic_store(&g.seek_armed, 1);
+    int64_t k0 = now_us();
+    bym_seek_ms(e, 0, 60000);
+    while (atomic_load(&g.post_seek_pcm_us) == 0 && now_us() - k0 < 10000000LL) usleep(1000);
+    double flush_ms = atomic_load(&g.flush_us) > 0 ? (atomic_load(&g.flush_us) - k0) / 1000.0 : -1.0;
+    double pcm_ms = atomic_load(&g.post_seek_pcm_us) > 0 ? (atomic_load(&g.post_seek_pcm_us) - k0) / 1000.0 : -1.0;
+    bym_stop(e);
+    bym_wait_done(e);
+    bym_destroy(e);
+    printf("{\\"pause_avg_ms\\": %.3f, \\"pause_max_ms\\": %.3f, \\"seek_to_flush_ms\\": %.2f, \\"seek_to_pcm_ms\\": %.2f}\\n",
+        p_sum / 5.0, p_max, flush_ms, pcm_ms);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    if (strcmp(argv[1], "play") == 0) return run_play(argv[2], argc > 3 ? atoi(argv[3]) : 200);
+    if (strcmp(argv[1], "pause_seek") == 0) return run_pause_seek(argv[2]);
+    return 2;
+}
+"""
+
+
+class RangeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, data, cfg):
+        super().__init__(addr, handler)
+        self.data = data
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.conns = 0
+        self.reqs = 0
+        self.bytes_sent = 0
+
+    def handle_error(self, request, client_address):
+        return
+
+
+class RangeHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def setup(self):
+        super().setup()
+        with self.server.lock:
+            self.server.conns += 1
+
+    def parse_range(self, total):
+        hdr = self.headers.get("Range", "")
+        if not hdr.startswith("bytes="):
+            return 0, total - 1, False
+        lo_s, hi_s = hdr[6:].split("-", 1)
+        lo = int(lo_s) if lo_s else 0
+        hi = int(hi_s) if hi_s else total - 1
+        return lo, min(hi, total - 1), True
+
+    def write_paced(self, payload, rate_kbps):
+        step = 16384
+        delay = step / (rate_kbps * 1024.0) if rate_kbps > 0 else 0.0
+        for off in range(0, len(payload), step):
+            chunk = payload[off : off + step]
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            with self.server.lock:
+                self.server.bytes_sent += len(chunk)
+            if delay > 0.0:
+                time.sleep(delay)
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.reqs += 1
+            req_no = self.server.reqs
+        cfg = self.server.cfg
+        if cfg["rtt_ms"] > 0:
+            time.sleep(cfg["rtt_ms"] / 1000.0)
+        if cfg["stall_ms"] > 0 and req_no == 2:
+            time.sleep(cfg["stall_ms"] / 1000.0)
+        self.send_slice(cfg["rate_kbps"])
+
+    def send_slice(self, rate_kbps):
+        data = self.server.data
+        lo, hi, ranged = self.parse_range(len(data))
+        body = data[lo : hi + 1]
+        self.send_response(206 if ranged else 200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(body)))
+        if ranged:
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+        self.end_headers()
+        try:
+            self.write_paced(body, rate_kbps)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+
+def parse_quad(regex, text):
+    m = regex.search(text)
+    return [int(m.group(i)) for i in (1, 2, 3, 4)] if m else [0, 0, 0, 0]
+
+
+def run_shot(gui_bin, out_dir, views):
+    env = dict(os.environ, BLOOD_UI_METAL_TRACE="1")
+    start = time.perf_counter()
+    proc = subprocess.run(
+        ["/usr/bin/time", "-l", str(gui_bin), "--shot", str(out_dir), *views],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    ms = (time.perf_counter() - start) * 1000.0
+    fp = FOOTPRINT_RE.search(proc.stderr)
+    rss = RSS_RE.search(proc.stderr)
+    glyph = parse_quad(GLYPH_RE, proc.stderr)
+    pres = parse_quad(PRESENT_RE, proc.stderr)
+    return {
+        "ms": ms,
+        "footprint_mb": int(fp.group(1)) / (1024.0 * 1024.0) if fp else 0.0,
+        "rss_mb": int(rss.group(1)) / (1024.0 * 1024.0) if rss else 0.0,
+        "glyph_max_us": glyph[3],
+        "present_p50_us": pres[0],
+        "present_p95_us": pres[1],
+        "present_max_us": pres[3],
+    }
+
+
+def measure_spawn(gui_bin):
+    times = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        subprocess.run([str(gui_bin), "--bad-flag"], capture_output=True)
+        times.append((time.perf_counter() - t0) * 1000.0)
+    return round(statistics.median(times), 2)
+
+
+def measure_gui(app_dir, tmp):
+    gui_bin = app_dir / "Contents/MacOS/bloodytube-gui"
+    if not gui_bin.exists():
+        return {"skipped": "app bundle not found"}
+    shots = tmp / "shots"
+    run_shot(gui_bin, shots, ["home"])
+    runs = [run_shot(gui_bin, shots, ["home"]) for _ in range(3)]
+    two = [run_shot(gui_bin, shots, ["home", "search"])["ms"] for _ in range(3)]
+    return {
+        "spawn_ms": measure_spawn(gui_bin),
+        "shot_home_ms": round(statistics.median([r["ms"] for r in runs]), 2),
+        "shot_2views_ms": round(statistics.median(two), 2),
+        "peak_footprint_mb": round(statistics.median([r["footprint_mb"] for r in runs]), 2),
+        "max_rss_mb": round(statistics.median([r["rss_mb"] for r in runs]), 2),
+        "glyph_max_us": int(statistics.median([r["glyph_max_us"] for r in runs])),
+        "present_p50_us": int(statistics.median([r["present_p50_us"] for r in runs])),
+        "present_p95_us": int(statistics.median([r["present_p95_us"] for r in runs])),
+        "present_max_us": int(statistics.median([r["present_max_us"] for r in runs])),
+    }
+
+
+def write_fake_player(path):
+    filler = "var _p = '" + ("x" * 2048) + "';\n"
+    body = (filler * 1240) + "_result.sig=function(s){return 'open:'+s;};_result.n=function(n){return 'fast:'+n;};\n"
+    path.write_text(body, encoding="utf-8")
+
+
+def measure_unlock(app_dir, tmp):
+    player = tmp / "player.js"
+    write_fake_player(player)
+    src = tmp / "jsc_bench.c"
+    exe = tmp / "jsc_bench"
+    src.write_text(JSC_BENCH_C, encoding="utf-8")
+    subprocess.run(
+        [
+            "clang", "-O2", "-fobjc-arc", "-Ipackages/innertube/c",
+            "packages/innertube/c/jsc_unlock_macos.m", str(src),
+            "-framework", "Foundation", "-framework", "JavaScriptCore", "-o", str(exe),
+        ],
+        check=True,
+    )
+    out = json.loads(subprocess.check_output([str(exe), str(player)], text=True))
+    helper = app_dir / "Contents/MacOS/bloodytube-unlock"
+    if helper.exists():
+        cli = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            subprocess.run([str(helper), "unlock", str(player), "sig_abc123", "pace_xyz9"], capture_output=True, check=True)
+            cli.append((time.perf_counter() - t0) * 1000.0)
+        out["unlock_cli_ms"] = round(statistics.median(cli), 2)
+    return out
+
+
+def build_engine_bench(tmp):
+    src = tmp / "engine_bench.c"
+    exe = tmp / "engine_bench"
+    src.write_text(ENGINE_BENCH_C, encoding="utf-8")
+    pkg = subprocess.check_output(
+        ["pkg-config", "--cflags", "--libs", "libavformat", "libavcodec", "libavutil", "libswresample"],
+        text=True,
+    ).split()
+    subprocess.run(
+        [
+            "clang", "-std=c17", "-O2", "-pthread", "-Ipackages/audio/c",
+            "packages/audio/c/engine.c", "packages/audio/c/chunk_io.c", "packages/audio/c/air_io.c", str(src),
+            *pkg, "-lm", "-o", str(exe),
+        ],
+        check=True,
+    )
+    return exe
+
+
+def make_audio_fixtures(tmp):
+    opus = tmp / "opus256.webm"
+    moov = tmp / "aac256_moovend.m4a"
+    tone = "sine=frequency=440:sample_rate=48000:duration=180"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", tone, "-ac", "2", "-af", "volume=2.0", "-c:a", "libopus", "-b:a", "256k", str(opus)],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", tone, "-ac", "2", "-af", "volume=2.0", "-c:a", "aac", "-b:a", "256k", str(moov)],
+        check=True,
+    )
+    return opus.read_bytes(), moov.read_bytes()
+
+
+def run_engine_case(exe, data, mode, cfg, hold_ms=200):
+    srv = RangeServer(("127.0.0.1", 0), RangeHandler, data, cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    url = f"http://127.0.0.1:{port}/googlevideo.com/stream?clen={len(data)}"
+    args = [str(exe), mode, url] if mode == "pause_seek" else [str(exe), mode, url, str(hold_ms)]
+    try:
+        res = json.loads(subprocess.check_output(args, text=True))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    res["http_conns"] = srv.conns
+    res["http_reqs"] = srv.reqs
+    res["bytes_kb"] = round(srv.bytes_sent / 1024.0, 1)
+    return res
+
+
+def measure_audio(tmp):
+    exe = build_engine_bench(tmp)
+    opus, moov = make_audio_fixtures(tmp)
+    steady = {"rtt_ms": 40, "stall_ms": 0, "rate_kbps": 0}
+    stall = {"rtt_ms": 10, "stall_ms": 350, "rate_kbps": 0}
+    capped = {"rtt_ms": 40, "stall_ms": 0, "rate_kbps": 512}
+    play_opus = run_engine_case(exe, opus, "play", steady, 200)
+    play_opus["rms_ok"] = 0.10 <= play_opus["rms"] <= 0.60
+    return {
+        "opus_play": play_opus,
+        "moovend_play": run_engine_case(exe, moov, "play", steady, 200),
+        "stalled_skip": run_engine_case(exe, opus, "play", stall, 50),
+        "pause_seek": run_engine_case(exe, opus, "pause_seek", capped),
+    }
+
+
+def main():
+    if sys.platform != "darwin":
+        print(json.dumps({"error": "run scripts/perf-desktop on macOS"}))
+        return 1
+    app_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("out/dmg/BloodyTube.app")
+    with tempfile.TemporaryDirectory(prefix="bloodytube-perf-") as raw:
+        tmp = Path(raw)
+        report = {
+            "gui": measure_gui(app_dir, tmp),
+            "unlock": measure_unlock(app_dir, tmp),
+            "audio": measure_audio(tmp),
+        }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

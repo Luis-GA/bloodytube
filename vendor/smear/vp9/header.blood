@@ -1,0 +1,318 @@
+/// The first header of a picture (6.2), and what it takes over from the pictures before.
+namespace vp9
+
+/// The kinds of filters for blocks between samples; the numbers are those of clause 7.2.7.
+priv const SWITCHABLE: u64 = 4
+
+/// The largest picture: that of level 6.2. The sides have the limit of the header's 16 bits.
+priv const MOST_AREA: u64 = 35_651_584
+priv const MOST_SIDE: u64 = 65_536
+
+/// What a stream has to say about its samples.
+@derive(Copy, Eq)
+pub struct Form {
+    pub depth: u64 = 8
+    /// The numbers of clause 7.2.2.
+    pub colour_space: u64 = 0
+    pub full_range: bool = false
+}
+
+/// Settings for groups of blocks (6.2.11).
+@derive(Copy)
+pub struct Segments {
+    on: bool = false
+    update_map: bool = false
+    from_before: bool = false
+    absolute: bool = false
+    tree: [u8; 7] = [255; 7]
+    before: [u8; 3] = [255; 3]
+    /// For each segment: factor, filter level, reference and skip. The first says which are there, as bits.
+    has: [u8; 8] = [0; 8]
+    values: [i16; 32] = [0; 32]
+}
+
+priv const SEGMENT_FACTOR: u64 = 0
+priv const SEGMENT_FILTER: u64 = 1
+priv const SEGMENT_REFERENCE: u64 = 2
+priv const SEGMENT_SKIP: u64 = 3
+
+/// Whether segment `s` has the setting `k`.
+@inline(always)
+pub fn Segments.active(x: Segments, s: u64, k: u64) -> bool { x.on && (x.has[s & 7] >> k.to_u8()) & 1 == 1 }
+
+/// The first header of a picture.
+@derive(Copy)
+pub struct Header {
+    /// Where the second header begins and ends, and where the picture's data ends.
+    from: u64 = 0
+    middle: u64 = 0
+    end: u64 = 0
+    key: bool = false
+    /// A key frame, or another one that refers to no other.
+    intra: bool = false
+    shown: bool = false
+    resilient: bool = false
+    /// Whether probabilities stay as the second header leaves them.
+    settled: bool = false
+    /// Whether they are kept, and in which of the four places.
+    keeps: bool = false
+    place: u64 = 0
+    /// Which places start anew: 0 none, 1 the one in `reset_place`, 2 all.
+    resets: u64 = 0
+    reset_place: u64 = 0
+    /// Which references change to this picture, as bits.
+    replaces: u64 = 0
+    refs: [u64; 3] = [0; 3]
+    /// The direction of each reference, by its number from 1.
+    bias: [u8; 4] = [0; 4]
+    /// Whether vectors have eighths.
+    fine: bool = false
+    filter: u64 = 0
+    form: Form = Form {}
+    width: u64 = 0
+    height: u64 = 0
+    /// Size in blocks of 8x8 and of 64x64.
+    cols: u64 = 0
+    rows: u64 = 0
+    wide: u64 = 0
+    high: u64 = 0
+
+    level: u64 = 0
+    sharpness: u64 = 0
+    factor: u64 = 0
+    factor_dc: i64 = 0
+    factor_uv_dc: i64 = 0
+    factor_uv_ac: i64 = 0
+    lossless: bool = false
+    segments: Segments = Segments {}
+    deltas: Deltas = Deltas {}
+    tile_cols: u64 = 0
+    tile_rows: u64 = 0
+}
+
+/// How the filter level depends on the reference and the mode.
+@derive(Copy)
+pub struct Deltas { on: bool = false, refs: [i64; 4] = [0; 4], modes: [i64; 2] = [0; 2] }
+
+/// What a header needs to know about the pictures before it.
+@derive(Copy)
+pub struct Before {
+    /// Width, height and form of each reference; a width of 0 is no picture.
+    widths: [u64; 8] = [0; 8]
+    heights: [u64; 8] = [0; 8]
+    forms: [Form; 8] = [Form {}; 8]
+    segments: Segments = Segments {}
+    deltas: Deltas = Deltas {}
+}
+
+/// One thing that a piece of the stream asks for.
+@derive(Copy)
+pub enum Order {
+    Decode(Header)
+    /// Show the reference with this number once more.
+    Again(u64)
+}
+
+/// Reads the first header of the picture whose data are the bytes `from` to `end`.
+pub fn read_header(d: [u8], from: u64, end: u64, b: Before) -> Order fails { Bad } {
+    let r = Reader.new(from, end)
+    if r.bits(d, 2)? != 2 { fail Bad { why: "it does not begin like a VP9 picture" } }
+    let profile = r.bits(d, 1)?
+    profile += 2 * r.bits(d, 1)?
+    if profile == 3 && r.flag(d)? { fail Bad { why: "it has a profile that does not exist" } }
+    if r.flag(d)? { return .Again(r.bits(d, 3)?) }
+    let h = Header { end }
+    h.key = !r.flag(d)?
+    h.intra = h.key
+    h.shown = r.flag(d)?
+    h.resilient = r.flag(d)?
+    if h.key {
+        sync(mut r, d)?
+        h.form = read_form(mut r, d, profile)?
+        read_size(mut r, d, mut h)?
+        read_shown_size(mut r, d)?
+        h.replaces = 255
+        h.resets = 2
+    } else {
+        if !h.shown { h.intra = r.flag(d)? }
+        let reset = if h.resilient { 0 } else { r.bits(d, 2)? }
+        if h.resilient || (h.intra && reset == 3) { h.resets = 2 }
+        if h.intra && !h.resilient && reset == 2 { h.resets = 1 }
+        if h.intra {
+            sync(mut r, d)?
+            h.form = if profile > 0 { read_form(mut r, d, profile)? } else { Form { colour_space: 1 } }
+            h.replaces = r.bits(d, 8)?
+            read_size(mut r, d, mut h)?
+            read_shown_size(mut r, d)?
+        } else {
+            h.replaces = r.bits(d, 8)?
+            for i in 0..3 {
+                h.refs[i] = r.bits(d, 3)?
+                h.bias[i + 1] = r.bits(d, 1)?.to_u8()
+            }
+            read_size_with_refs(mut r, d, mut h, b)?
+            h.form = b.forms[h.refs[0]]
+            check_refs(h, b, profile)?
+            h.fine = r.flag(d)?
+            h.filter = if r.flag(d)? { SWITCHABLE } else { [1u64, 0, 2, 3][r.bits(d, 2)?] }
+        }
+    }
+    h.settled = true
+    if !h.resilient {
+        h.keeps = r.flag(d)?
+        h.settled = r.flag(d)?
+    }
+    h.place = r.bits(d, 2)?
+    h.segments = b.segments
+    h.deltas = b.deltas
+    if h.intra || h.resilient {
+        h.reset_place = h.place
+        h.place = 0
+        h.segments = Segments {}
+        h.deltas = Deltas { on: true, refs: [1, 0, -1, -1] }
+    }
+    read_filter(mut r, d, mut h)?
+    read_factors(mut r, d, mut h)?
+    read_segments(mut r, d, mut h.segments)?
+    read_tiles(mut r, d, mut h)?
+    let size = r.bits(d, 16)?
+    if size == 0 { fail Bad { why: "it has no second header" } }
+    h.from = (r.at + 7) / 8
+    if size >= end - h.from { fail Bad { why: "it ends too early" } }
+    h.middle = h.from + size
+    .Decode(h)
+}
+
+priv fn sync(mut r: Reader, d: [u8]) fails { Bad } {
+    if r.bits(d, 24)? != 0x49_83_42 { fail Bad { why: "it does not begin like a VP9 picture" } }
+}
+
+/// Clause 6.2.2. Refuses all but 4:2:0.
+priv fn read_form(mut r: Reader, d: [u8], profile: u64) -> Form fails { Bad } {
+    let f = Form {}
+    if profile >= 2 { f.depth = if r.flag(d)? { 12 } else { 10 } }
+    f.colour_space = r.bits(d, 3)?
+    if f.colour_space == 7 {
+        if profile & 1 == 0 { fail Bad { why: "it has colours that its profile does not allow" } }
+        fail Bad { why: "RGB video is not supported" }
+    }
+    f.full_range = r.flag(d)?
+    if profile & 1 == 1 {
+        let across = r.flag(d)?
+        let down = r.flag(d)?
+        let _ = r.flag(d)?
+        if across && down { fail Bad { why: "it has colours that its profile does not allow" } }
+        let name = if across { "4:2:2" } else if down { "4:4:0" } else { "4:4:4" }
+        fail Bad { why: "$name video is not supported" }
+    }
+    f
+}
+
+priv fn read_size(mut r: Reader, d: [u8], mut h: Header) fails { Bad } {
+    let width = r.bits(d, 16)? + 1
+    h.set_size(width, r.bits(d, 16)? + 1)?
+}
+
+pub fn Header.set_size(mut h: Header, width: u64, height: u64) fails { Bad } {
+    if width > MOST_SIDE || height > MOST_SIDE || width * height > MOST_AREA { fail Bad { why: "a picture of $width x $height is not supported" } }
+    h.width = width
+    h.height = height
+    h.cols = (width + 7) / 8
+    h.rows = (height + 7) / 8
+    h.wide = (h.cols + 7) / 8
+    h.high = (h.rows + 7) / 8
+}
+
+/// The size for showing (6.2.4) has no meaning for decoding.
+priv fn read_shown_size(mut r: Reader, d: [u8]) fails { Bad } { if r.flag(d)? { let _ = r.bits(d, 32)? } }
+
+priv fn read_size_with_refs(mut r: Reader, d: [u8], mut h: Header, b: Before) fails { Bad } {
+    for i in 0..3 {
+        if r.flag(d)? {
+            if b.widths[h.refs[i]] == 0 { fail missing() }
+            h.set_size(b.widths[h.refs[i]], b.heights[h.refs[i]])?
+            return read_shown_size(mut r, d)?
+        }
+    }
+    read_size(mut r, d, mut h)?
+    read_shown_size(mut r, d)?
+}
+
+priv fn missing() -> Bad { Bad { why: "it refers to a picture that is missing" } }
+
+/// Whether a picture of this size can be predicted from one of size `rw` x `rh` (7.2.5).
+pub fn Header.can_use(h: Header, rw: u64, rh: u64) -> bool {
+    2 * h.width >= rw && 2 * h.height >= rh && h.width <= 16 * rw && h.height <= 16 * rh
+}
+
+priv fn check_refs(h: Header, b: Before, profile: u64) fails { Bad } {
+    let some = false
+    for x in h.refs {
+        if b.widths[x] == 0 { fail missing() }
+        if b.forms[x].depth != h.form.depth { fail Bad { why: "it refers to a picture with another number of bits" } }
+        if h.can_use(b.widths[x], b.heights[x]) { some = true }
+    }
+    if (h.form.depth > 8) != (profile >= 2) || profile & 1 == 1 { fail Bad { why: "its profile does not fit the pictures before" } }
+    if !some { fail Bad { why: "it refers to pictures of an impossible size" } }
+}
+
+/// Clause 6.2.8.
+priv fn read_filter(mut r: Reader, d: [u8], mut h: Header) fails { Bad } {
+    h.level = r.bits(d, 6)?
+    h.sharpness = r.bits(d, 3)?
+    h.deltas.on = r.flag(d)?
+    if !h.deltas.on || !r.flag(d)? { return }
+    for i in 0..4 { if r.flag(d)? { h.deltas.refs[i] = r.signed(d, 6)? } }
+    for i in 0..2 { if r.flag(d)? { h.deltas.modes[i] = r.signed(d, 6)? } }
+}
+
+/// Clause 6.2.9.
+priv fn read_factors(mut r: Reader, d: [u8], mut h: Header) fails { Bad } {
+    h.factor = r.bits(d, 8)?
+    if r.flag(d)? { h.factor_dc = r.signed(d, 4)? }
+    if r.flag(d)? { h.factor_uv_dc = r.signed(d, 4)? }
+    if r.flag(d)? { h.factor_uv_ac = r.signed(d, 4)? }
+    h.lossless = h.factor == 0 && h.factor_dc == 0 && h.factor_uv_dc == 0 && h.factor_uv_ac == 0
+}
+
+/// Clause 6.2.11.
+priv fn read_segments(mut r: Reader, d: [u8], mut s: Segments) fails { Bad } {
+    s.on = r.flag(d)?
+    s.update_map = false
+    s.from_before = false
+    if !s.on { return }
+    s.update_map = r.flag(d)?
+    if s.update_map {
+        for i in 0..7 { s.tree[i] = if r.flag(d)? { r.bits(d, 8)?.to_u8() } else { 255 } }
+        s.from_before = r.flag(d)?
+        for i in 0..3 { s.before[i] = if s.from_before && r.flag(d)? { r.bits(d, 8)?.to_u8() } else { 255 } }
+    }
+    if !r.flag(d)? { return }
+    s.absolute = r.flag(d)?
+    for i in 0..8 {
+        s.has[i] = 0
+        for k in 0..4 {
+            let v: i64 = 0
+            if r.flag(d)? {
+                s.has[i] = s.has[i] | (1u8 << k.to_u8())
+                v = if k < 2 { r.signed(d, [8u64, 6][k])? } else if k == 2 { r.bits(d, 2)?.to_i64() } else { 0 }
+            }
+            s.values[i * 4 + k] = v.to_i16()
+        }
+    }
+}
+
+/// Clauses 6.2.13 and 6.2.14.
+priv fn read_tiles(mut r: Reader, d: [u8], mut h: Header) fails { Bad } {
+    let least: u64 = 0
+    while (64u64 << least) < h.wide { least += 1 }
+    let most: u64 = 1
+    while (h.wide >> most) >= 4 { most += 1 }
+    most -= 1
+    h.tile_cols = least
+    while h.tile_cols < most && r.flag(d)? { h.tile_cols += 1 }
+    if r.flag(d)? { h.tile_rows = if r.flag(d)? { 2 } else { 1 } }
+}
+
+/// Clause 6.4.1: where tile `n` of `1 << log` begins, in blocks of 8x8; `size` is the picture's size in them.
+priv fn tile_start(n: u64, size: u64, log: u64) -> u64 { std.num.min((n * ((size + 7) / 8) >> log) * 8, size) }

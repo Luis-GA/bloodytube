@@ -1,0 +1,81 @@
+namespace gui
+
+pub const TITLES: u8 = 16
+pub const REGULAR: u8 = 17
+pub const MEDIUM: u8 = 18
+pub const HALF: u8 = 19
+pub const BOLD: u8 = 20
+pub const DIGITS: u8 = 21
+
+pub const BACK: u32 = 0x0a0708
+pub const SIDE: u32 = 0x070505
+pub const BAR: u32 = 0x0e0a0b
+pub const RAISED: u32 = 0x171213
+pub const TEXT: u32 = 0xf6f0f0
+pub const DIM: u32 = 0xb5aaac
+pub const FAINT: u32 = 0x8b7f81
+pub const BLOOD: u32 = 0xe0122f
+pub const BRIGHT: u32 = 0xff3550
+pub const DEFAULT_TINT: u32 = 0x4a0d18
+
+pub fn font_table() -> Vec<(u8, u8, str)> {
+    [
+        (TITLES, 3u8, "gothic-title"),
+        (REGULAR, 0u8, "geist-regular"),
+        (MEDIUM, 1u8, "geist-medium"),
+        (HALF, 2u8, "geist-half"),
+        (BOLD, 3u8, "geist-bold"),
+        (DIGITS, 0u8, "geist-regular"),
+    ]
+}
+
+pub fn install_fonts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, dir: str) needs { ui.WindowHost } {
+    for (face, weight, file) in font_table() {
+        r.font(face, "$dir/$file.ttf", weight)
+    }
+}
+
+pub fn set_type(mut sh: ui.Window, dir: str) needs { ui.WindowHost } {
+    for (face, weight, file) in font_table() {
+        let _ = sh.font(face, "$dir/$file.ttf", weight)
+    }
+    let _ = sh.font_features(DIGITS, "tnum")
+}
+
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn ink_a(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+pub fn white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a * a) }
+
+pub fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
+
+pub fn px(n: f32) -> ui.Sizing { .Fixed { pt: n } }
+
+pub fn pad(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets {
+    ui.Insets { left, top, right, bottom }
+}
+
+pub fn type_of(size: f32, face: u8, rgb: u32) -> ui.Style {
+    ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(size, face) }
+}
+
+pub fn digits(size: f32, rgb: u32, align: ui.TextAlign) -> ui.Style {
+    ui.Style { color: .Some(ink(rgb)), font: ui.Font.aligned(size, DIGITS, align) }
+}
+
+pub fn bare() -> ui.Style { ui.Style { bg: .Some(ui.Color.clear()) } }
+
+pub fn stamp(xs: Vec<u64>) -> u64 {
+    let out: u64 = 7
+    for x in xs { out = ui.stamp_mix(out, x) }
+    out
+}
+
+pub fn bits(x: f32) -> u64 { std.f32.to_bits(x).to_u64() }
+
+pub fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+pub fn on_mac() -> bool { std.os.target() == .MacOs }
+
+pub fn chord(letter: str) -> str { if on_mac() { "⌘$letter" } else { "Ctrl $letter" } }

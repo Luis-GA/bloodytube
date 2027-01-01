@@ -1,0 +1,231 @@
+namespace video
+
+priv const ROOM_MS: i64 = 20
+
+priv const ROUNDING_US: i64 = 1_000
+
+struct Roll {
+    epoch: u64
+    target_us: i64
+    times: Vec<i64>
+    at: u64 = 0
+    frame_us: i64 = 33_333
+}
+
+fn Roll.next_time(mut r: Roll) -> i64 {
+    let us = if r.at < r.times.len() { r.times[r.at] } else { r.times[r.times.len() - 1] }
+    if r.at + 1 < r.times.len() { r.frame_us = r.times[r.at + 1] - us }
+    r.at += 1
+    us
+}
+
+priv fn Deck.wait_for_room(d: Deck, epoch: u64) -> bool {
+    while true {
+        let (current, full) = d.shelf.with { mut s => (s.accepts(epoch), s.is_full()) }
+        if !current { return false }
+        if !full { return true }
+        let _ = d.room.acquire_timeout(1, std.time.millis(ROOM_MS))
+    }
+    false
+}
+
+priv fn Deck.is_late(d: Deck, pts_us: i64) -> bool needs { std.sys.Clock } {
+    let at = now_us()
+    d.shelf.with { mut s =>
+        let late = s.is_late(pts_us, at)
+        if late {
+            s.dropped += 1
+            s.late += 1
+        }
+        late
+    }
+}
+
+priv fn Deck.wants(d: Deck, r: Roll, pts_us: i64, final: bool) -> bool needs { std.sys.Clock } {
+    let is_over = pts_us + r.frame_us <= r.target_us + ROUNDING_US
+    if final && is_over { return d.shelf.with { mut s => s.fresh && s.pictures.is_empty() } }
+    if is_over { return false }
+    !d.is_late(pts_us)
+}
+
+priv fn Deck.blank(d: Deck, w: u64, h: u64) -> std.bytes.Bytes { d.bank.with { mut b => b.blank(planes_len(w, h)) } }
+
+priv fn Deck.put(d: Deck, r: Roll, pts_us: i64, move sight: Sight, w: u64, h: u64) needs { std.sys.Clock, Chip } {
+    let id = d.bank.with { mut b => b.keep(move sight) }
+    let at = now_us()
+    let picture = Picture { surface: id, pts_us: std.num.max(pts_us, 0), frame_us: r.frame_us, width: w, height: h }
+    let kept = d.shelf.with { mut s => s.push(r.epoch, picture, at) }
+    if !kept { d.free_all([id]) }
+}
+
+priv fn Deck.roll_h264(d: Deck, mut r: Roll, mut v: h264.Video, crew: h264.Crew, data: [u8], last: bool) needs { std.sys.Clock, Chip } fails { Unreadable } {
+    while d.wait_for_room(r.epoch) {
+        let next = v.next(crew, data) catch { _ => fail Unreadable {} }
+        let .Some(f) = move next else { return }
+        let us = r.next_time()
+        let (w, h) = (f.width, f.height)
+        let wanted = d.wants(r, us, last && r.at == r.times.len())
+        if wanted {
+            let planes = d.blank(w, h)
+            f.write(mut planes)
+            d.put(r, us, .Planes(move planes), w, h)
+        }
+        crew.give_back(move f)
+    }
+}
+
+priv fn Deck.play_h264(d: Deck, mut r: Roll, data: [u8], hands: u64, look: u64, last: bool) needs { std.sys.Clock, Chip, std.tasks.Tasks } fails { Unreadable } {
+    let units = h264.Units.plain(data) catch { _ => fail Unreadable {} }
+    let crew = h264.Crew.new()
+    let v = h264.Video.new(move units, h264.Options { threads: look })
+    let done = scope {
+        let tasks = [fork { crew.work(data) } for _ in 0..hands]
+        let done = try d.roll_h264(mut r, mut v, crew, data, last)
+        crew.stop()
+        for t in move tasks { let _ = t.join() }
+        done
+    }
+    v.close(crew)
+    crew.close()
+    done?
+}
+
+priv fn Deck.roll_vp9(d: Deck, mut r: Roll, mut v: vp9.Video, crew: vp9.Crew, data: [u8], last: bool) needs { std.sys.Clock, Chip } fails { Unreadable } {
+    while d.wait_for_room(r.epoch) {
+        let next = v.next(crew, data) catch { _ => fail Unreadable {} }
+        let .Some(f) = move next else { return }
+        let us = r.next_time()
+        let (w, h) = (f.shape.width, f.shape.height)
+        let wanted = d.wants(r, us, last && r.at == r.times.len())
+        if wanted {
+            let planes = d.blank(w, h)
+            f.write(mut planes)
+            d.put(r, us, .Planes(move planes), w, h)
+        }
+        crew.give_back(move f)
+    }
+}
+
+priv fn Deck.play_vp9(d: Deck, mut r: Roll, data: [u8], hands: u64, look: u64, last: bool) needs { std.sys.Clock, Chip, std.tasks.Tasks } fails { Unreadable } {
+    let packets = vp9.Packets.of_ivf(data) catch { _ => fail Unreadable {} }
+    let crew = vp9.Crew.new()
+    let v = vp9.Video.new(move packets, vp9.Options { threads: look })
+    let done = scope {
+        let tasks = [fork { crew.work(data) } for _ in 0..hands]
+        let done = try d.roll_vp9(mut r, mut v, crew, data, last)
+        crew.stop()
+        for t in move tasks { let _ = t.join() }
+        done
+    }
+    v.close(crew)
+    crew.close()
+    done?
+}
+
+priv const TALL: u64 = 1200
+
+priv const HANDS: u64 = 4
+
+fn hands_for(height: u64, most: u64) -> u64 { if height > TALL { most } else { std.num.clamp(most - 1, 2, HANDS) } }
+
+fn look_for(height: u64) -> u64 { if height > TALL { 3 } else { 2 } }
+
+struct Reel {
+    data: Vec<u8>
+    samples: Vec<Sample>
+    codec: Codec
+    height: u64
+}
+
+priv fn read_reel(mut p: Parcel) -> Reel fails { Unreadable } {
+    let data = std.mem.replace(mut p.data, [])
+    let (samples, codec, height) = p.tape.with { t => (try t.list(data.view_of()), t.codec, t.height) }
+    Reel { samples: (move samples)?, data: move data, codec, height }
+}
+
+priv fn Deck.pass_on(d: Deck, r: Roll, ready: Vec<Slide>, cut: Cut) needs { std.sys.Clock, Chip } {
+    for s in ready { d.put(r, s.us, .Native(s.picture), cut.out_w, cut.out_h) }
+}
+
+priv fn Deck.expose(d: Deck, r: Roll, chip: ChipHandle, data: [u8], s: Sample, final: bool, mut held: Vec<Slide>) needs { std.sys.Clock, Chip } fails { Unreadable } {
+    let wanted = d.wants(r, s.us, final)
+    let us: [i64; 1] = [0]
+    if Chip.feed(chip, data[s.at..s.at + s.len], s.us, if wanted { 1 } else { 0 }) != 0 { fail Unreadable {} }
+    while true {
+        let picture = Chip.take(chip, mut us)
+        if picture == 0 { break }
+        held.push(Slide { picture, us: us[0] })
+    }
+}
+
+priv fn Deck.roll_chip(d: Deck, r: Roll, chip: ChipHandle, cut: Cut, reel: Reel, last: bool, mut held: Vec<Slide>) needs { std.sys.Clock, Chip } fails { Unreadable } {
+    let floors = floors_of(reel.samples)
+    let end = r.times[r.times.len() - 1]
+    for i in 0..reel.samples.len() {
+        if !d.wait_for_room(r.epoch) { return }
+        let s = reel.samples[i]
+        d.expose(r, chip, reel.data.view_of(), s, last && s.us == end, mut held)?
+        d.pass_on(r, take_ready(mut held, floors[i]), cut)
+    }
+}
+
+priv fn Deck.play_chip(d: Deck, mut g: Rig, r: Roll, tape: std.sync.Shared<Tape>, reel: Reel, last: bool) -> bool needs { std.sys.Clock, Chip } {
+    if d.by_hand || g.is_tired() { return false }
+    let room = d.window_height()
+    let .Some(chip) = tape.with { t => g.seat(t, room) } else { return false }
+    let held: Vec<Slide> = []
+    let done = try d.roll_chip(r, chip, g.cut, reel, last, mut held)
+    for s in held { Chip.drop_picture(s.picture) }
+    if done is .Ok(_) { return true }
+    g.miss()
+    false
+}
+
+priv fn Deck.play_by_hand(d: Deck, mut r: Roll, tape: std.sync.Shared<Tape>, move reel: Reel, most: u64, last: bool) needs { std.sys.Clock, Chip, std.tasks.Tasks } fails { Unreadable } {
+    let (hands, look) = (hands_for(reel.height, most), look_for(reel.height))
+    let codec = reel.codec
+    let strip = tape.with { t => try t.unpack(reel.data.view_of()) }
+    drop_reel(move reel)
+    let strip = (move strip)?
+    if codec == .H264 { d.play_h264(mut r, strip.data.view_of(), hands, look, last)? } else { d.play_vp9(mut r, strip.data.view_of(), hands, look, last)? }
+}
+
+priv fn drop_reel(move _r: Reel) {}
+
+priv fn Roll.even_steps(mut r: Roll) {
+    let n = r.times.len()
+    if n > 1 { r.frame_us = (r.times[n - 1] - r.times[0]) / (n - 1).to_i64() }
+}
+
+priv fn Deck.place_of(d: Deck, target_us: i64) -> i64 {
+    d.shelf.with { mut s =>
+        let at = target_us
+        if !s.fresh { at = std.num.max(at, s.held.pts_us + s.held.frame_us) }
+        for p in s.pictures { at = std.num.max(at, p.pts_us + p.frame_us) }
+        at
+    }
+}
+
+priv fn Deck.play_parcel(d: Deck, mut p: Parcel, mut g: Rig, most: u64) needs { std.sys.Clock, Chip, std.tasks.Tasks } fails { Unreadable } {
+    if p.failure != .None { return d.finish(p.epoch, .Failed, p.failure) }
+    if p.data.is_empty() { return g.rest() }
+    let reel = read_reel(mut p)?
+    let r = Roll { epoch: p.epoch, target_us: p.target_us, times: times_of(reel.samples) }
+    r.even_steps()
+    if !d.play_chip(mut g, r, p.tape, reel, p.last) {
+        r.target_us = d.place_of(p.target_us)
+        d.play_by_hand(mut r, p.tape, move reel, most, p.last)?
+    }
+    if p.last { d.finish(p.epoch, .Ended, .None) }
+}
+
+fn run_decoder(d: Deck, most: u64) needs { std.sys.Clock, Chip, std.tasks.Tasks } {
+    let g = Rig {}
+    while (try d.parcels.recv()).ok() is .Some(p) {
+        let len = p.data.len()
+        if d.is_current(p.epoch) && (try d.play_parcel(mut p, mut g, most)) is .Err(_) { d.finish(p.epoch, .Failed, .Decode) }
+        let _ = d.waiting.fetch_sub(len, .AcqRel)
+        drop_parcel(move p)
+    }
+    g.rest()
+}

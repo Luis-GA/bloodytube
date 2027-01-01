@@ -1,0 +1,58 @@
+namespace gui
+
+priv const LIT: motion.Token = motion.Token { enter: motion.Spring { duration: 0.12, bounce: 0.0 }, exit: motion.Spring { duration: 0.12, bounce: 0.0 } }
+priv const LIFT: f32 = 4.0
+
+fn lit_plots(mut v: ui.View<Msg>, s: State) -> Vec<(Plot, f32)> {
+    let all = s.plots()
+    let here: Option<Plot> = s.pointed()
+    let out: Vec<(Plot, f32)> = []
+    for p in all {
+        let t = v.spring("${if p.rec { "rec" } else { "card" }}${p.i}", if here == .Some(p) { 1.0 } else { 0.0 }, LIT)
+        if t > 0.01 { out.push((p, std.f32.min(t, 1.0))) }
+    }
+    out
+}
+
+priv fn hang_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: y, sticky: .None, count: 1 }
+    v.list(key, ui.Box { h: .Fill }, at) { v => v.col("at", ui.Box { h: px(h), gap: 0.0, pad: pad(x, 0.0, 0.0, 0.0) }) { v => body(mut v) } }
+}
+
+fn draw_plates(mut v: ui.View<Msg>, lit: Vec<(Plot, f32)>) {
+    for (p, t) in lit {
+        let st = ui.Style { radius: 14.0, bg: .Some(ink_a(BLOOD, 0.055 * t)) }
+        let h = p.h + p.grow * 2.0
+        hang_at(mut v, "plate${p.i}", p.x - 8.0, p.y - p.grow, h) { v => v.rect("p", ui.Box { w: px(p.w + 16.0), h: px(h), style: v.style(st) }) }
+    }
+}
+
+priv fn draw_peek_line(mut v: ui.View<Msg>, w: f32, done: f32) {
+    v.col("line", ui.Box { h: .Fill, gap: 0.0, justify: .End }) { v =>
+        v.row("l", ui.Box { h: px(3.0), gap: 0.0, style: v.style(ui.Style { bg: .Some(ink_a(0xffffff, 0.3)) }) }) { v =>
+            v.rect("on", ui.Box { w: px(w * done), h: px(3.0), style: v.style(ui.Style { bg: .Some(ink(RED)) }) })
+        }
+    }
+}
+
+priv fn draw_lift(mut v: ui.View<Msg>, look: Covers, s: State, x: core.Video, p: Plot, w: f32, h: f32) {
+    if !s.peek.on || s.peek.id != x.id { return draw_still(mut v, look, "s", x, w, h, if p.rec { .Strip } else if s.tube_shorts() { .Tall } else { .Still }) }
+    v.stack("s", ui.Box { w: px(w), h: px(h), style: v.style(ui.Style { radius: if w > 200.0 { 12.0 } else { 8.0 }, clip_children: true, bg: .Some(ink(0x000000)) }) }) { v =>
+        v.image("p", ui.Size { w, h }, ui.ImageId.external(PEEK_SLOT))
+        draw_peek_line(mut v, w, s.peek.done)
+    }
+}
+
+fn draw_lifts(mut v: ui.View<Msg>, look: Covers, s: State, lit: Vec<(Plot, f32)>) {
+    for (p, t) in lit {
+        let x = s.video_of(p)
+        if x.kind == .Channel { continue }
+        let more = LIFT * t
+        let tall = more * p.pic_h / p.pic_w
+        let (w, h) = (p.pic_w + more * 2.0, p.pic_h + tall * 2.0)
+        hang_at(mut v, "lift${p.i}", p.x - more, p.y - tall, h) { v =>
+            v.decorative()
+            draw_lift(mut v, look, s, x, p, w, h)
+        }
+    }
+}

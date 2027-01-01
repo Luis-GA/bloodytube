@@ -1,0 +1,84 @@
+namespace film
+
+priv const CLOCK_US: i64 = 80_000_000_000_000
+
+priv fn tune(name: str, at_ms: u64) -> Act { .Load { fault: name.clone(), sound: name.clone(), at_ms } }
+
+priv fn at(ms: u64) -> Act { .Seek { ms: AIR_MS + ms } }
+
+priv fn first_on(r: Report) -> i64 { if r.seen.is_empty() { -1 } else { r.seen[0].0 } }
+
+priv fn last_on(r: Report) -> i64 { if r.seen.is_empty() { -1 } else { r.seen[r.seen.len() - 1].0 } }
+
+priv fn is_together(r: Report) -> bool {
+    let late: u64 = 0
+    for (n, clock_us) in r.seen {
+        let off = clock_us - CLOCK_US - n * 33_333
+        if off < -20_000 || off > 200_000 { dbg((n, off)); return false }
+        if off > 100_000 { late += 1 }
+    }
+    !r.seen.is_empty() && late <= 4 + 8 * r.look.stalls
+}
+
+priv fn tell_air(name: str, r: Report) {
+    dbg((name.clone(), r.seen.len(), first_on(r), last_on(r)))
+    let _ = dbg((r.look, r.sound.state, r.sound.pos_ms, r.cue))
+    let _ = dbg(r.sound.dur_ms)
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "air: a live stream starts a little behind, stays in step and goes on as new pieces appear" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play("", [tune("air", AIR_MS + 2_000), .Run { ms: 9_000 }])
+        tell_air("air", got[0])
+        assert got[0].trouble == .None && got[0].look.stalls == 0 && is_together(got[0])
+        assert first_on(got[0]) == 60 && last_on(got[0]) > 270
+        assert got[0].sound.pos_ms > AIR_MS + 9_000 && got[0].sound.dur_ms == 0
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "air: winding back and forth lands on the exact picture, also from a wrong start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        for name in ["air", "air-skewed"] {
+            let got = play("", [tune(name, AIR_MS + 2_000), .Run { ms: 1_500 }, at(500), .Run { ms: 1_500 }, at(5_200), .Run { ms: 1_500 }, at(1_000), at(4_000), at(2_100), .Run { ms: 1_500 }])
+            for r in got { tell_air(name, r); assert r.trouble == .None && is_together(r) }
+            assert first_on(got[1]) == 15 && first_on(got[2]) == 156 && first_on(got[3]) == 63
+        }
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "air: a stream that pauses is waited for and goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play("", [tune("air-stall", AIR_MS + 2_000), .Run { ms: 16_000 }])
+        tell_air("stall", got[0])
+        assert got[0].trouble == .None && last_on(got[0]) > 390 && last_on(got[0]) < 500 && is_together(got[0])
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "air: an address that ran out plays what it has and is reported as lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play("", [tune("air-expired", 0), .Run { ms: 9_000 }])
+        tell_air("expired", got[0])
+        assert got[0].trouble == .Lost && last_on(got[0]) >= 266 && last_on(got[0]) < 270
+    }
+}
+
+@tag("sound")
+@timeout(ms: 60_000)
+test "air: a stream that is over can be wound anywhere, knows its length and ends after its last piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, video.Chip, audio.Native } {
+        let got = play("", [tune("air-over", AIR_MS + 2_000), .Run { ms: 1_500 }, at(17_000), .Run { ms: 5_000 }, at(5_200), .Run { ms: 1_500 }, at(30_000), .Run { ms: 2_500 }])
+        for r in got { tell_air("over", r); assert r.trouble == .None && r.look.reading.dur_us == CLOCK_US + 20_000_000 }
+        assert first_on(got[0]) == 60 && got[0].sound.dur_ms == AIR_MS + 20_000 && is_together(got[0])
+        assert first_on(got[1]) == 510 && last_on(got[1]) == 599 && got[1].look.over && got[1].sound.state == .Ended
+        assert first_on(got[2]) == 156 && is_together(got[2])
+        assert got[3].look.over && got[3].sound.state == .Ended
+    }
+}

@@ -1,0 +1,184 @@
+namespace gui
+
+@derive(Copy, Eq)
+pub enum Upkeep {
+    Off,
+    Idle,
+    Checking,
+    Current,
+    Offered,
+    Manual,
+    Fetching(u64),
+    Ready,
+    Installing,
+    Done,
+    FetchFailed,
+    InstallFailed,
+}
+
+@derive(Eq)
+pub struct UpdateNews { pub state: Upkeep, pub version: str = "" }
+
+@derive(Copy, Eq)
+pub enum Chore { Check, Fetch, Install, Page }
+
+priv fn Upkeep.busy(u: Upkeep) -> bool { u is .Fetching(_) | .Installing }
+
+priv fn Upkeep.from_check(u: Upkeep) -> bool { u is .Idle | .Current | .Offered | .Manual }
+
+priv fn State.order(mut s: State, now: Upkeep, chore: Chore) {
+    s.update = now
+    s.errands.push(.Update(chore))
+}
+
+priv fn State.restart(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.restarting {
+        s.restarting = false
+        return s.order(.Installing, .Install)
+    }
+    s.restarting = true
+    cmds.after(std.time.millis(4000), .UpdateKept)
+}
+
+pub fn press_update(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    match s.update {
+        .Idle | .Current => s.order(.Checking, .Check)
+        .Offered | .FetchFailed => s.order(.Fetching(0), .Fetch)
+        .Manual => s.order(.Manual, .Page)
+        .Ready | .InstallFailed => s.restart(mut cmds)
+        _ => {}
+    }
+}
+
+priv fn State.check_failed(mut s: State) {
+    if s.update == .Checking { s.core.toast = "Could not check for updates" }
+    if s.update is .Checking | .Current { s.update = .Idle }
+}
+
+priv fn State.ignores(s: State, news: UpdateNews) -> bool { s.update == .Off || (s.update.busy() && news.state.from_check()) }
+
+pub fn State.heed_update(mut s: State, news: UpdateNews) {
+    if s.ignores(news) { return }
+    s.stirs += 1
+    if news.state == .Idle { return s.check_failed() }
+    s.update = news.state
+    if !news.version.is_empty() { s.fresh = news.version.clone() }
+    if news.state == .Done { s.core.quit = true }
+}
+
+priv fn work_label(u: Upkeep) -> str {
+    match u {
+        .Fetching(percent) => if percent < 100 { "Downloading update $percent%" } else { "Preparing update…" }
+        .Installing | .Done => "Restarting…"
+        _ => "Checking for updates…"
+    }
+}
+
+priv fn call_label(u: Upkeep) -> str {
+    match u {
+        .Ready => "Restart to update"
+        .FetchFailed => "Download failed. Retry"
+        .InstallFailed => "Update failed. Retry"
+        .Current => "Up to date"
+        _ => "Check for updates"
+    }
+}
+
+pub fn update_label(s: State) -> str {
+    if s.update is .Offered | .Manual { return "Update ${s.fresh} available" }
+    if s.update_waits() { work_label(s.update) } else { call_label(s.update) }
+}
+
+pub fn update_tip(s: State) -> str { if s.restarting { "Click again to restart" } else { update_label(s) } }
+
+pub fn State.update_calls(s: State) -> bool { s.update is .Offered | .Ready | .FetchFailed | .InstallFailed }
+
+pub fn State.update_waits(s: State) -> bool { s.update.busy() || s.update is .Checking | .Done }
+
+priv fn read_state(word: str) -> Upkeep {
+    match word {
+        "none" => .Current
+        "offer" => .Offered
+        "ready" => .Ready
+        "manual" => .Manual
+        _ => .Idle
+    }
+}
+
+pub fn read_check(told: str) -> UpdateNews {
+    let words = told.trim().split(" ")
+    UpdateNews { state: read_state(words[0]), version: if words.len() > 1 { words[1].clone() } else { "" } }
+}
+
+pub fn read_fetch(told: str) -> Option<UpdateNews> {
+    let lines = told.split("\n")
+    if lines.len() < 2 { return .None }
+    let last = lines[lines.len() - 2]
+    if last.starts_with("ready ") { return .Some(read_check(last)) }
+    let percent: Option<u64> = try std.num.parse_u64(last)
+    let .Some(got) = percent else { return .None }
+    .Some(UpdateNews { state: .Fetching(got) })
+}
+
+priv const FIRST_LOOK_NS: u64 = 15_000_000_000
+priv const NEXT_LOOK_NS: u64 = 3_600_000_000_000
+priv const RETRY_NS: u64 = 600_000_000_000
+
+priv fn Lines.tell_update(l: Lines, news: UpdateNews) needs { std.os.Libc } {
+    let _ = l.updates.try_send(news.clone())
+    l.wake.ring()
+}
+
+priv fn check_update(helper: str, l: Lines) -> u64 needs { std.sys.Process, std.os.Libc } {
+    let news = read_check(ask_helper(helper, "check") ?? "")
+    l.tell_update(news)
+    if news.state == .Idle { RETRY_NS } else { NEXT_LOOK_NS }
+}
+
+priv fn follow_fetch(mut child: std.sys.IoChild, l: Lines) -> bool needs { std.os.Libc } {
+    let got = std.bytes.Bytes.new()
+    let ready = false
+    while ((try child.read_stdout_some(mut got)).ok() ?? 0) > 0 {
+        let .Some(news) = read_fetch((try got.to_str()).ok() ?? "") else { continue }
+        ready = news.state == .Ready
+        l.tell_update(news)
+    }
+    ready
+}
+
+priv fn fetch_update(helper: str, l: Lines) needs { std.sys.Process, std.os.Libc } {
+    let cmd = std.sys.command(helper)
+    cmd.args = ["fetch"]
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let .Ok(child) = try std.sys.spawn_io(cmd, how) else { return l.tell_update(UpdateNews { state: .FetchFailed }) }
+    let ready = follow_fetch(mut child, l)
+    let _ = (try child.close_exit()).ok()
+    if !ready { l.tell_update(UpdateNews { state: .FetchFailed }) }
+}
+
+priv fn install_update(helper: str, l: Lines) needs { std.sys.Process, std.os.Libc } {
+    let done = (ask_helper(helper, "install") ?? "") == "done"
+    l.tell_update(UpdateNews { state: if done { .Done } else { .InstallFailed } })
+}
+
+priv fn do_chore(helper: str, l: Lines, chore: Chore) -> u64 needs { std.sys.Process, std.os.Libc } {
+    match chore {
+        .Check => return check_update(helper, l)
+        .Fetch => fetch_update(helper, l)
+        .Install => install_update(helper, l)
+        .Page => { let _ = ask_helper(helper, "page") }
+    }
+    NEXT_LOOK_NS
+}
+
+pub fn update_worker(helper: str, l: Lines) needs { std.sys.Process, std.os.Libc } {
+    if helper.is_empty() { return }
+    let wait = FIRST_LOOK_NS
+    while true {
+        match l.chores.recv_timeout(wait) {
+            .Ok(errand) => if errand is .Update(chore) { wait = do_chore(helper, l, chore) }
+            .Err(.Timeout) => wait = check_update(helper, l)
+            .Err(.Closed) => break
+        }
+    }
+}

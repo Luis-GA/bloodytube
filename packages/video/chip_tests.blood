@@ -1,0 +1,34 @@
+namespace video
+
+test "a picture shrinks to the window and never grows" {
+    assert fit_height(3840, 2160, 1080) == (1920, 1080)
+    assert fit_height(1920, 1080, 2160) == (1920, 1080)
+    assert fit_height(1920, 1080, 0) == (1920, 1080)
+    assert fit_height(1080, 1920, 961) == (540, 960)
+    assert fit_height(4000, 10, 1) == (800, 2)
+}
+
+test "pictures leave the chip in the order they are shown" {
+    let samples = [Sample { us: at } for at in [0i64, 90, 30, 60, 120]]
+    let floors = floors_of(samples)
+    assert floors == [30, 30, 60, 120, std.i64.MAX]
+    let held: Vec<Slide> = []
+    let out: Vec<i64> = []
+    for i in 0..samples.len() {
+        held.push(Slide { picture: i + 1, us: samples[i].us })
+        for s in take_ready(mut held, floors[i]) { out.push(s.us) }
+    }
+    assert out == [0, 30, 60, 90, 120]
+    assert held.is_empty()
+}
+
+test "a chip that keeps failing is left alone" {
+    provide { Chip } {
+        let g = Rig {}
+        for _ in 0..3 {
+            assert !g.is_tired()
+            g.miss()
+        }
+        assert g.is_tired()
+    }
+}

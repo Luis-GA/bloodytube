@@ -1,0 +1,385 @@
+/// The filter across block edges with vectors (8.8). Each group has 32 places at 8 bits
+/// or 16 at higher depths. Across vertical edges the samples are turned first.
+///
+/// A superblock is seen as cells of 8x8 samples of the plane. Each cell has an edge at its left and its upper side, and one in its middle in
+/// each direction. For chroma a cell has the settings of the first of the four blocks of 8x8 that it covers.
+namespace vp9
+
+/// What has to be done in one superblock: for each cell the kind of filter at its side (0 none, 1 for blocks of 4x4, 2 for 8x8, 3 for larger ones),
+/// whether there is an edge in its middle, and the level. Once by columns for vertical edges, once by rows for the others.
+@derive(Copy)
+pub struct Cells {
+    side_v: [u8; 64]
+    middle_v: [u8; 64]
+    level_v: [u8; 64]
+    side_h: [u8; 64]
+    middle_h: [u8; 64]
+    level_h: [u8; 64]
+}
+
+/// Finds the edges of one superblock (8.8.2). `marks` has eight rows of `wide` settings, `col` is the superblock's first column, `row` its first row.
+@inline
+@overflow(wrap)
+priv fn cells_of(marks: [u32], wide: u64, col: u64, row: u64, cols: u64, rows: u64, sub: u64, mut e: Cells) -> bool {
+    e = Cells { side_v: [0; 64], middle_v: [0; 64], level_v: [0; 64], side_h: [0; 64], middle_h: [0; 64], level_h: [0; 64] }
+    let any = false
+    let step = 1u64 << sub
+    let y: u64 = 0
+    while y < 8 && row + y < rows {
+        let x: u64 = 0
+        while x < 8 && col + x < cols {
+            let m = marks[y * wide + col + x]
+            let level = ((m >> 8) & 63).to_u8()
+            if level != 0 {
+                any = true
+                let size = (m & 15).to_u64()
+                let tx = ((m >> 6) & 3).to_u64()
+                // Without coefficients only the edges of blocks count, unless the block is predicted inside the picture.
+                let active = m & 0x30 != 0x30
+                let whole = size
+                if sub == 1 {
+                    tx = if size < BLOCK_8X8 { 0 } else { std.num.min(tx, MOST_TX_UV[size].to_u64()) }
+                    whole = std.num.max(size, 6)
+                }
+                // The cell's number in both directions, and a mask for the cells inside a transform.
+                let (cx, cy) = (x >> sub, y >> sub)
+                let inside = ((1u64 << tx) - 1) >> 1
+                let (v, h) = (cy + cx * 8, cx + cy * 8)
+                e.level_v[v & 63] = level
+                e.level_h[h & 63] = level
+                if col + x > 0 && (x & (WIDE_8[whole].to_u64() - 1) == 0 || (active && cx & inside == 0)) {
+                    e.side_v[v & 63] = if tx > 1 && !(sub == 1 && col + x + 1 == cols) { 3 } else if tx > 0 || cx & 3 == 0 { 2 } else { 1 }
+                }
+                if row + y > 0 && (y & (HIGH_8[whole].to_u64() - 1) == 0 || (active && cy & inside == 0)) {
+                    e.side_h[h & 63] = if tx > 1 && !(sub == 1 && row + y + 1 == rows) { 3 } else if tx > 0 || cy & 3 == 0 { 2 } else { 1 }
+                }
+                if tx == 0 && active {
+                    // Half a cell of chroma can lie outside the picture.
+                    let last_col = sub == 1 && col + x + 1 == cols
+                    if !last_col { e.middle_v[v & 63] = 1 }
+                    if !last_col && !(sub == 1 && row + y + 1 == rows) { e.middle_h[h & 63] = 1 }
+                }
+            }
+            x += step
+        }
+        y += step
+    }
+    any
+}
+
+/// One number for each of the 32 places, from four cells of eight.
+@inline(always)
+priv fn spread(x: u32) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.splat(x).store(mut t, 0)
+    std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]))
+}
+
+/// |a - b|.
+@inline(always)
+priv fn apart(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { a.sat_sub(b) | b.sat_sub(a) }
+
+/// The bytes of `a` where `m` is 255, and of `b` where it is 0.
+@inline(always)
+priv fn pick(m: simd<u8, 32>, a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { b ^ ((a ^ b) & m) }
+
+/// 255 where `a` is at most `b`.
+@inline(always)
+priv fn at_most(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.select(a.sat_sub(b) == all_8(0), all_8(255), all_8(0)) }
+
+@inline(always)
+priv fn is_nothing(a: simd<u8, 32>) -> bool { (a == all_8(0)).all() }
+
+/// Filters 32 places (8.8.4 and 8.8.5). `s` has the samples across the edge, eight before and eight behind it; without the widest filter only the
+/// four next to it on each side count. `level` and `kinds` have four cells. `widest` is the largest of the kinds. Returns what has changed: 0 nothing,
+/// 1 two samples on each side, 2 three, 3 seven.
+@inline(always)
+@overflow(wrap)
+priv fn filter_places(mut s: [simd<u8, 32>; 16], level: u32, kinds: u32, widest: u64, sharpness: u64) -> u64 {
+    // A constant column needs no smoothing at any strength. Test the widest case
+    // before forming thresholds and transposing the result back into the picture.
+    if widest == 3 {
+        let changed = all_8(0)
+        for i in 0..16 { changed = changed | (s[i] ^ s[7]) }
+        if is_nothing(changed) { return 0 }
+    }
+    let lv = spread(level)
+    let kind = spread(kinds)
+    let inner = lv
+    if sharpness > 0 {
+        let shift: u8 = if sharpness > 4 { 2 } else { 1 }
+        inner = (lv >> all_8(shift)).min(all_8((9 - sharpness).to_u8()))
+    }
+    inner = inner.max(all_8(1))
+    let outer = lv + lv + all_8(4) + inner
+    let (p3, p2, p1, p0) = (s[4], s[5], s[6], s[7])
+    let (q0, q1, q2, q3) = (s[8], s[9], s[10], s[11])
+    let (dp, dq) = (apart(p1, p0), apart(q1, q0))
+    let near = dp.max(dq)
+    let rough = near.max(apart(p3, p2).max(apart(p2, p1))).max(apart(q2, q1).max(apart(q3, q2)))
+    let step = apart(p0, q0)
+    let across = step.sat_add(step).sat_add((apart(p1, q1) >> all_8(1)) & all_8(127))
+    let on = at_most(rough, inner) & at_most(across, outer) & std.simd.u8x32.select(kind == all_8(0), all_8(0), all_8(255))
+    if is_nothing(on) { return 0 }
+
+    let flat = all_8(0)
+    if widest > 1 {
+        let far = near.max(apart(p2, p0).max(apart(q2, q0))).max(apart(p3, p0).max(apart(q3, q0)))
+        flat = at_most(far, all_8(1)) & on & std.simd.u8x32.select(kind.sat_sub(all_8(1)) == all_8(0), all_8(0), all_8(255))
+    }
+    // The narrow filter, where the samples are not flat. Samples count from -128 to 127 here.
+    let high = (lv >> all_8(4)) & all_8(15)
+    let calm = at_most(near, high)
+    let sign = all_8(128)
+    let (a1, a0, b0, b1) = (signs(p1 ^ sign), signs(p0 ^ sign), signs(q0 ^ sign), signs(q1 ^ sign))
+    let f = signs(plain_bytes(a1.sat_sub(b1)) & (calm ^ all_8(255)))
+    let d = b0.sat_sub(a0)
+    f = signs(plain_bytes(f.sat_add(d).sat_add(d).sat_add(d)) & on)
+    let three = std.simd.i8x32.splat(3)
+    let f1 = f.sat_add(std.simd.i8x32.splat(4)) >> three
+    let f2 = f.sat_add(three) >> three
+    // Where nothing is filtered f is 0, and so are these.
+    let g = signs(plain_bytes((f1 + std.simd.i8x32.splat(1)) >> std.simd.i8x32.splat(1)) & calm)
+    let (n1, n0) = (plain_bytes(a1.sat_add(g)) ^ sign, plain_bytes(a0.sat_add(f2)) ^ sign)
+    let (m0, m1) = (plain_bytes(b0.sat_sub(f1)) ^ sign, plain_bytes(b1.sat_sub(g)) ^ sign)
+    if widest == 1 || is_nothing(flat) {
+        s[6] = n1
+        s[7] = n0
+        s[8] = m0
+        s[9] = m1
+        return 1
+    }
+
+    // The filter over eight samples, as a sum that moves on.
+    let out: [simd<u8, 32>; 6] = [all_8(0); 6]
+    let parts: [[simd<i16, 16>; 6]; 2] = [[all(0); 6]; 2]
+    for k in 0..2 {
+        let (c3, c2, c1, c0) = (half_of(p3, k), half_of(p2, k), half_of(p1, k), half_of(p0, k))
+        let (d0, d1, d2, d3) = (half_of(q0, k), half_of(q1, k), half_of(q2, k), half_of(q3, k))
+        let three = all(3)
+        let t = c3 + c3 + c3 + c2 + c2 + c1 + c0 + d0 + all(4)
+        parts[k][0] = t >> three
+        t = t - c3 - c2 + c1 + d1
+        parts[k][1] = t >> three
+        t = t - c3 - c1 + c0 + d2
+        parts[k][2] = t >> three
+        t = t - c3 - c0 + d0 + d3
+        parts[k][3] = t >> three
+        t = t - c2 - d0 + d1 + d3
+        parts[k][4] = t >> three
+        t = t - c1 - d1 + d2 + d3
+        parts[k][5] = t >> three
+    }
+    for i in 0..6 { out[i] = join(parts[0][i], parts[1][i]) }
+    let old = s
+    s[5] = pick(flat, out[0], p2)
+    s[6] = pick(flat, out[1], n1)
+    s[7] = pick(flat, out[2], n0)
+    s[8] = pick(flat, out[3], m0)
+    s[9] = pick(flat, out[4], m1)
+    s[10] = pick(flat, out[5], q2)
+    if widest == 2 { return 2 }
+
+    let wide = flat & std.simd.u8x32.select(kind == all_8(3), all_8(255), all_8(0))
+    let far = all_8(0)
+    for i in 0..4 { far = far.max(apart(old[i], p0)).max(apart(old[12 + i], q0)) }
+    wide = wide & at_most(far, all_8(1))
+    if is_nothing(wide) { return 2 }
+
+    // The one over sixteen: sample i of the sum's window goes from i - 7 to i + 7, and ends count again and again.
+    let more: [[simd<i16, 16>; 14]; 2] = [[all(0); 14]; 2]
+    for k in 0..2 {
+        let v: [simd<i16, 16>; 16] = [all(0); 16]
+        for i in 0..16 { v[i] = half_of(old[i], k) }
+        let t = (v[0] << all(3)) - v[0] + v[1] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7] + v[8] + all(8)
+        more[k][0] = t >> all(4)
+        for i in 1..14 {
+            let (gone, new) = (if i < 8 { 0 } else { i - 7 }, if i + 8 > 15 { 15 } else { i + 8 })
+            t = t - v[gone] - v[i] + v[i + 1] + v[new]
+            more[k][i] = t >> all(4)
+        }
+    }
+    for i in 0..14 { s[i + 1] = pick(wide, join(more[0][i], more[1][i]), s[i + 1]) }
+    3
+}
+
+/// The even bytes as numbers for `k` 0, the odd ones for 1.
+@inline(always)
+priv fn half_of(v: simd<u8, 32>, k: u64) -> simd<i16, 16> { if k == 0 { evens(v) } else { signed(unsigned(words(v)) >> std.simd.u16x16.splat(8)) } }
+
+/// Filters 32 places of a horizontal edge; `at` is the first sample below it.
+@inline(never)
+@overflow(wrap)
+priv fn filter_flat_edge(mut d: [u8], at: u64, stride: u64, level: u32, kinds: u32, sharpness: u64) {
+    let widest = widest_of(kinds)
+    let s: [simd<u8, 32>; 16] = [all_8(0); 16]
+    let (lo, hi): (u64, u64) = if widest == 3 { (0, 16) } else { (4, 12) }
+    let top = at - 8 * stride
+    for i in lo..hi { s[i] = std.simd.u8x32.load(d, top + i * stride) }
+    let changed = if widest == 3 { filter_places(mut s, level, kinds, 3, sharpness) } else if widest == 2 { filter_places(mut s, level, kinds, 2, sharpness) } else { filter_places(mut s, level, kinds, 1, sharpness) }
+    if changed == 0 { return }
+    let n = [0u64, 2, 3, 7][changed & 3]
+    for i in 8 - n..8 + n { s[i].store(mut d, top + i * stride) }
+}
+
+@inline(always)
+priv fn widest_of(kinds: u32) -> u64 {
+    if kinds & (kinds >> 1) & 0x0101_0101 != 0 { 3 } else if kinds & 0x0202_0202 != 0 { 2 } else { 1 }
+}
+
+/// Weaves the first half of the vectors with the second, byte by byte: the place of each byte, seen as a number, is turned by one bit.
+@inline(always)
+priv fn weave_8(b: [simd<u8, 32>; 8]) -> [simd<u8, 32>; 8] {
+    [
+        weave(b[0], b[4], LOW_1A, LOW_1B), weave(b[0], b[4], HIGH_1A, HIGH_1B), weave(b[1], b[5], LOW_1A, LOW_1B), weave(b[1], b[5], HIGH_1A, HIGH_1B),
+        weave(b[2], b[6], LOW_1A, LOW_1B), weave(b[2], b[6], HIGH_1A, HIGH_1B), weave(b[3], b[7], LOW_1A, LOW_1B), weave(b[3], b[7], HIGH_1A, HIGH_1B),
+    ]
+}
+
+@inline(always)
+priv fn weave_16(b: [simd<u8, 32>; 16]) -> [simd<u8, 32>; 16] {
+    let out = b
+    for i in 0..8 {
+        out[2 * i] = weave(b[i], b[i + 8], LOW_1A, LOW_1B)
+        out[2 * i + 1] = weave(b[i], b[i + 8], HIGH_1A, HIGH_1B)
+    }
+    out
+}
+
+/// Sixteen bytes of row `i`, and of the row 16 below it in the upper half.
+@inline(always)
+@overflow(wrap)
+priv fn two_rows(d: [u8], at: u64, stride: u64) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x16.load(d, at).store(mut t, 0)
+    std.simd.u8x16.load(d, at + 16 * stride).store(mut t, 16)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// Filters 32 places of a vertical edge; `at` is the first sample behind it.
+@inline(never)
+@overflow(wrap)
+priv fn filter_steep_edge(mut d: [u8], at: u64, stride: u64, level: u32, kinds: u32, sharpness: u64) {
+    let widest = widest_of(kinds)
+    if widest == 3 {
+        let s: [simd<u8, 32>; 16] = [all_8(0); 16]
+        for i in 0..16 { s[i] = two_rows(d, at - 8 + i * stride, stride) }
+        for _ in 0..4 { s = weave_16(s) }
+        let changed = filter_places(mut s, level, kinds, 3, sharpness)
+        if changed == 0 { return }
+        if changed == 3 {
+            for _ in 0..4 { s = weave_16(s) }
+            for i in 0..16 {
+                let t: [u8; 32] = [0; 32]
+                s[i].store(mut t, 0)
+                std.simd.u8x16.load(t, 0).store(mut d, at - 8 + i * stride)
+                std.simd.u8x16.load(t, 16).store(mut d, at - 8 + (i + 16) * stride)
+            }
+        } else {
+            put_steep(mut d, at, stride, s, changed)
+        }
+        return
+    }
+    let r: [simd<u8, 32>; 8] = [all_8(0); 8]
+    for i in 0..8 { r[i] = weave(two_rows(d, at - 4 + i * stride, stride), two_rows(d, at - 4 + (i + 8) * stride, stride), LOW_1A, LOW_1B) }
+    for _ in 0..3 { r = weave_8(r) }
+    let s: [simd<u8, 32>; 16] = [all_8(0); 16]
+    for i in 0..8 { s[i + 4] = r[i] }
+    let changed = if widest == 2 { filter_places(mut s, level, kinds, 2, sharpness) } else { filter_places(mut s, level, kinds, 1, sharpness) }
+    if changed > 0 { put_steep(mut d, at, stride, s, changed) }
+}
+
+/// Writes back what the narrower filters have changed.
+@inline(always)
+@overflow(wrap)
+priv fn put_steep(mut d: [u8], at: u64, stride: u64, s: [simd<u8, 32>; 16], changed: u64) {
+    if changed == 1 {
+        // Two rounds of weaving four vectors.
+        let r = [s[6], s[7], s[8], s[9]]
+        for _ in 0..2 { r = [weave(r[0], r[2], LOW_1A, LOW_1B), weave(r[0], r[2], HIGH_1A, HIGH_1B), weave(r[1], r[3], LOW_1A, LOW_1B), weave(r[1], r[3], HIGH_1A, HIGH_1B)] }
+        for i in 0..4 {
+            let t: [u8; 32] = [0; 32]
+            r[i].store(mut t, 0)
+            for k in 0..4 {
+                std.bytes.store_u32_le_slice(mut d, at - 2 + (i * 4 + k) * stride, std.bytes.load_u32_le(t, k * 4))
+                std.bytes.store_u32_le_slice(mut d, at - 2 + (i * 4 + k + 16) * stride, std.bytes.load_u32_le(t, 16 + k * 4))
+            }
+        }
+        return
+    }
+    let r = [s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]]
+    for _ in 0..3 { r = weave_8(r) }
+    for i in 0..8 {
+        let t: [u8; 32] = [0; 32]
+        r[i].store(mut t, 0)
+        for k in 0..2 {
+            std.bytes.store_u64_le_slice(mut d, at - 4 + (i * 2 + k) * stride, std.bytes.load_u64_le(t, k * 8))
+            std.bytes.store_u64_le_slice(mut d, at - 4 + (i * 2 + k + 16) * stride, std.bytes.load_u64_le(t, 16 + k * 8))
+        }
+    }
+}
+
+/// Filters the row of superblocks that was just painted, one superblock after the other, since each still changes the last samples of the one before.
+@overflow(wrap)
+pub fn Worker.filter_fast(mut w: Worker) {
+    let e = Cells.new()
+    for sb in 0..w.h.wide {
+        let (at, strides): ([u64; 3], [u64; 3]) = ([0; 3], [0; 3])
+        for c in 0..3 {
+            let (plane, stride) = plane_at(w.shape.stride, c)
+            strides[c] = stride
+            at[c] = plane + LIFT * stride + sb * (if c == 0 { 64 } else { 32 })
+        }
+        filter_planes(mut e, w.marks, w.shape.stride / 8, sb * 8, w.row * 8, w.h.cols, w.h.rows, w.h.sharpness, mut w.band.samples, at, strides, w.shape.depth)
+    }
+}
+
+pub fn Cells.new() -> Cells { Cells { side_v: [0; 64], middle_v: [0; 64], level_v: [0; 64], side_h: [0; 64], middle_h: [0; 64], level_h: [0; 64] } }
+
+/// Filters one superblock in all planes; those before it in the picture have to be done. `marks` has eight rows of `wide` settings, one for each block of 8x8
+/// (see [[pack_block]], from bit 16 on), `col` and `row` are the superblock's first ones. `at` is where its samples begin in each plane, and `strides` are the distances of rows.
+@inline
+@overflow(wrap)
+pub fn filter_superblock(mut e: Cells, marks: [u32], wide: u64, col: u64, row: u64, cols: u64, rows: u64, sharpness: u64, mut d: [u8], place: [u64; 3], strides: [u64; 3]) {
+    filter_planes(mut e, marks, wide, col, row, cols, rows, sharpness, mut d, place, strides, 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn filter_planes(mut e: Cells, marks: [u32], wide: u64, col: u64, row: u64, cols: u64, rows: u64, sharpness: u64, mut d: [u8], place: [u64; 3], strides: [u64; 3], depth: u64) {
+    for c in 0..3 {
+        let sub: u64 = if c == 0 { 0 } else { 1 }
+        // Both chroma planes have the same edges.
+        if c < 2 && !cells_of(marks, wide, col, row, cols, rows, sub, mut e) { break }
+        let (at, stride) = (place[c], strides[c])
+        let cells = 8u64 >> sub
+        if depth > 8 {
+            deep_plane(mut d, at, stride, cells, e, sharpness, (depth - 8).to_i16())
+            continue
+        }
+        for i in 0..cells {
+            let g: u64 = 0
+            while g < cells {
+                let k = i * 8 + g
+                let level = std.bytes.load_u32_le(e.level_v, k)
+                let side = std.bytes.load_u32_le(e.side_v, k)
+                if side != 0 { filter_steep_edge(mut d, at + i * 8 + g * 8 * stride, stride, level, side, sharpness) }
+                let middle = std.bytes.load_u32_le(e.middle_v, k)
+                if middle != 0 { filter_steep_edge(mut d, at + i * 8 + 4 + g * 8 * stride, stride, level, middle, sharpness) }
+                g += 4
+            }
+        }
+        for i in 0..cells {
+            let g: u64 = 0
+            while g < cells {
+                let k = i * 8 + g
+                let level = std.bytes.load_u32_le(e.level_h, k)
+                let side = std.bytes.load_u32_le(e.side_h, k)
+                if side != 0 { filter_flat_edge(mut d, at + i * 8 * stride + g * 8, stride, level, side, sharpness) }
+                let middle = std.bytes.load_u32_le(e.middle_h, k)
+                if middle != 0 { filter_flat_edge(mut d, at + (i * 8 + 4) * stride + g * 8, stride, level, middle, sharpness) }
+                g += 4
+            }
+        }
+    }
+}

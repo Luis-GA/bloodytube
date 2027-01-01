@@ -1,0 +1,280 @@
+namespace gui
+
+pub const HOLD_MS: i64 = 350
+pub const HOLD_SPEED: u32 = 200
+pub const FILM_SPOT: str = "film"
+priv const FLASH_MS: i64 = 480
+const NEAR_MS: i64 = 2800
+
+@derive(Copy, Eq)
+pub enum Menu { Shut, Main, Speed, Quality, Captions }
+
+@derive(Copy, Eq)
+pub enum Hold { Up, Down, Fast }
+
+pub struct Player {
+    pub menu: Menu = .Shut
+    pub menu_off: f32 = 0.0
+    pub hold: Hold = .Up
+    pub hold_rev: u64 = 0
+    pub earlier: u32 = 0
+    pub flash: str = ""
+    pub flash_on: bool = false
+    pub flash_rev: u64 = 0
+    pub aim: Option<f32> = .None
+    pub chapters: Vec<Chapter> = []
+    pub captions: Captions = Captions {}
+    pub branches: Map<str, Branch> = Map.new()
+    pub copy: str = ""
+}
+
+@derive(Eq)
+pub enum PlayerMsg {
+    HoldDown,
+    HoldUp,
+    HoldOff,
+    Ripe(u64),
+    Twice,
+    FlashGone(u64),
+    Menu(Menu),
+    MenuRoll(f32),
+    Speed(u32),
+    Step(i64),
+    Loop,
+    Captions,
+    Track(u64),
+    CaptionsOff,
+    Cue,
+    Aim(f32),
+    AimOff,
+    Jump(f32),
+    Seek(u64),
+    GoLive,
+    Dislike,
+    Share,
+    Order(u64),
+    Replies(u64),
+    MoreReplies(u64),
+}
+
+pub fn speeds() -> Vec<u32> { [25, 50, 75, 100, 125, 150, 175, 200] }
+
+pub fn speed_name(percent: u32) -> str {
+    if percent == 100 { return "Normal" }
+    let (whole, part) = (percent / 100, percent % 100)
+    if part == 0 { return "$whole" }
+    if part % 10 == 0 { "$whole.${part / 10}" } else if part < 10 { "$whole.0$part" } else { "$whole.$part" }
+}
+
+fn catcher() -> ui.Id { ui.key("window").child("keys") }
+
+pub fn State.watching(s: State) -> bool { s.tube.on && s.tube.here.is_film() }
+
+fn is_player_live(p: Player) -> bool { p.menu != .Shut || p.earlier > 0 }
+
+priv fn hold_down(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(catcher())
+    if s.tube.player.hold != .Up { return }
+    s.tube.player.hold = .Down
+    s.tube.player.hold_rev += 1
+    cmds.after(std.time.millis(HOLD_MS), .Tube(.Player(.Ripe(s.tube.player.hold_rev))))
+}
+
+priv fn ripen(mut s: State, rev: u64) {
+    if s.tube.player.hold != .Down || rev != s.tube.player.hold_rev { return }
+    s.tube.player.hold = .Fast
+    if !s.is_live_page() || !s.sounding() { return }
+    s.tube.player.earlier = s.core.play.speed
+    tell_core(mut s, .SetSpeed(HOLD_SPEED))
+}
+
+fn State.let_go(mut s: State) {
+    s.tube.player.hold = .Up
+    let earlier = std.mem.replace(mut s.tube.player.earlier, 0)
+    if earlier > 0 { tell_core(mut s, .SetSpeed(earlier)) }
+}
+
+priv fn hold_up(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let tapped = s.tube.player.hold == .Down
+    s.let_go()
+    if tapped { press_video(mut s, mut cmds) }
+}
+
+fn press_video(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let begun = s.is_live_page()
+    press_play(mut s)
+    if !begun { return }
+    s.flash(if s.sounding() { "play" } else { "pause" }, mut cmds)
+}
+
+fn State.flash(mut s: State, what: str, mut cmds: ui.Cmds<Msg>) {
+    s.tube.player.flash = what.clone()
+    s.tube.player.flash_on = true
+    s.tube.player.flash_rev += 1
+    cmds.after(std.time.millis(FLASH_MS), .Tube(.Player(.FlashGone(s.tube.player.flash_rev))))
+}
+
+priv fn press_twice(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_live_page() { press_play(mut s) }
+    s.tube.player.flash_on = false
+    set_tube_broad(mut s, mut cmds, true)
+}
+
+fn on_player(mut s: State, told: PlayerMsg, mut cmds: ui.Cmds<Msg>) {
+    match told {
+        .HoldDown => hold_down(mut s, mut cmds)
+        .HoldUp => hold_up(mut s, mut cmds)
+        .HoldOff => s.let_go()
+        .Ripe(rev) => ripen(mut s, rev)
+        other => on_flash(mut s, other, mut cmds)
+    }
+}
+
+priv fn State.end_flash(mut s: State, rev: u64) {
+    if rev == s.tube.player.flash_rev { s.tube.player.flash_on = false }
+}
+
+priv fn on_flash(mut s: State, told: PlayerMsg, mut cmds: ui.Cmds<Msg>) {
+    match told {
+        .Twice => press_twice(mut s, mut cmds)
+        .FlashGone(rev) => s.end_flash(rev)
+        .Step(by) => step_speed(mut s, by, mut cmds)
+        .Aim(at) => aim(mut s, at, mut cmds)
+        other => on_menu(mut s, other, mut cmds)
+    }
+}
+
+priv fn aim(mut s: State, at: f32, mut cmds: ui.Cmds<Msg>) {
+    s.tube.player.aim = .Some(std.f32.clamp(at, 0.0, 1.0))
+    if !s.tube.near || s.now_ns >= s.tube.near_ns + 900_000_000 { near(mut s, mut cmds) }
+}
+
+priv fn Player.end_hold(mut p: Player, now: u32) -> u32 {
+    if p.hold != .Up { p.hold = .Fast }
+    let earlier = std.mem.replace(mut p.earlier, 0)
+    if earlier > 0 { earlier } else { now }
+}
+
+priv fn step_speed(mut s: State, by: i64, mut cmds: ui.Cmds<Msg>) {
+    let all = speeds()
+    let now = s.tube.player.end_hold(s.core.play.speed)
+    let next = now
+    for x in all {
+        if by > 0 && x > now { next = x; break }
+        if by < 0 && x < now { next = x }
+    }
+    tell_core(mut s, .SetSpeed(next))
+    s.flash("${speed_name(next).replace("Normal", "1")}x", mut cmds)
+}
+
+priv fn turn_menu(mut s: State, to: Menu, mut cmds: ui.Cmds<Msg>) {
+    let was = s.tube.player.menu
+    s.tube.player.menu = if to == .Main && was == .Main { .Shut } else { to }
+    s.tube.player.menu_off = 0.0
+    s.tube.player.aim = .None
+    if to == .Captions { s.want_captions() }
+    near(mut s, mut cmds)
+}
+
+priv fn on_menu(mut s: State, told: PlayerMsg, mut cmds: ui.Cmds<Msg>) {
+    match told {
+        .Menu(to) => turn_menu(mut s, to, mut cmds)
+        .MenuRoll(by) => s.tube.player.menu_off = std.f32.clamp(s.tube.player.menu_off + by, 0.0, s.menu_most())
+        .Speed(percent) => {
+            let _ = s.tube.player.end_hold(percent)
+            tell_core(mut s, .SetSpeed(percent))
+            turn_menu(mut s, .Main, mut cmds)
+        }
+        .AimOff => s.tube.player.aim = .None
+        other => on_jump(mut s, other)
+    }
+}
+
+priv fn seek_to(mut s: State, ms: u64) {
+    if !s.is_live_page() { press_play(mut s) }
+    if s.is_live_page() { tell_core(mut s, .SeekTo(ms)) }
+}
+
+priv fn jump_to(mut s: State, at: f32) { if s.is_live_page() { seek_to(mut s, s.ms_at(at)) } }
+
+priv fn on_jump(mut s: State, told: PlayerMsg) {
+    match told {
+        .Jump(at) => jump_to(mut s, at)
+        .Seek(ms) => {
+            s.tube.here.off = 0.0
+            seek_to(mut s, ms)
+        }
+        .GoLive => go_live(mut s)
+        .Loop => turn_loop(mut s)
+        other => on_captions(mut s, other)
+    }
+}
+
+pub fn State.loops(s: State) -> bool { s.core.queue.repeat == .One }
+
+priv fn turn_loop(mut s: State) {
+    if !s.core.tube.on { return }
+    s.core.queue.repeat = if s.loops() { .Off } else { .One }
+    core.prefetch_upcoming(mut s.core)
+    core.prepare_ahead(mut s.core)
+}
+
+priv fn on_more_replies(mut s: State, told: PlayerMsg) { if told is .MoreReplies(i) { s.ask_replies(i) } }
+
+fn on_page_player(mut s: State, told: PlayerMsg) {
+    match told {
+        .Dislike => dislike_video(mut s)
+        .Share => share_video(mut s)
+        .Order(i) => s.order_talk(i)
+        .Replies(i) => s.turn_replies(i)
+        other => on_more_replies(mut s, other)
+    }
+}
+
+priv fn share_video(mut s: State) {
+    let id = s.tube.here.spot.id.clone()
+    if id.is_empty() { return }
+    s.tube.player.copy = "https://youtu.be/$id"
+    s.core.toast = "Link copied"
+}
+
+pub fn State.dislikes_video(s: State, id: str) -> bool { s.tube.kept.dislikes.contains(id) }
+
+fn State.drop_dislike(mut s: State, id: str) -> bool {
+    let had = s.tube.kept.dislikes.len()
+    s.tube.kept.dislikes = [x.clone() for x in s.tube.kept.dislikes if x != id]
+    s.tube.kept.dislikes.len() < had
+}
+
+priv fn dislike_video(mut s: State) {
+    let id = s.tube.playing.clone()
+    if id.is_empty() { return }
+    if !s.drop_dislike(id) {
+        if s.likes_video(id) { like_video(mut s) }
+        s.tube.kept.dislikes.push(id)
+    }
+    if s.tube.kept.dislikes.len() > 300 { let _ = try s.tube.kept.dislikes.remove(0) }
+    s.tube.owes = true
+}
+
+fn Player.start_over(mut p: Player) {
+    p.chapters = []
+    p.branches = Map.new()
+    p.aim = .None
+    p.captions = Captions {}
+}
+
+fn State.follow_player(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.watching() {
+        if s.tube.player.hold != .Up || s.tube.player.earlier > 0 { s.let_go() }
+        s.tube.player.menu = .Shut
+        s.tube.player.aim = .None
+    }
+    s.follow_captions(mut cmds)
+}
+
+pub fn State.player_spot(s: State) -> (f32, f32) {
+    if s.film.broad { return (0.0, 0.0) }
+    if s.on_shorts() { return (s.guide_w() + s.reel_x(), TUBE_TOP) }
+    (s.guide_w() + GAP, TUBE_TOP - own_off(s.left_page(), s.tube.here.off, s.tube_h()))
+}

@@ -1,0 +1,258 @@
+namespace gui
+
+priv fn cross_for(mut s: State, frames: u64) { for _ in 0..frames { s.flow.cross.step(0.016) } }
+
+priv fn a_song(mut s: State) {
+    let id = s.core.lib.intern(core.Track { id: "song", title: "Song", duration_ms: 200_000 })
+    tell_core(mut s, .PlayTrack(id))
+    s.core.play.status = .Playing
+    s.core.play.pos_ms = 45_000
+    s.core.orders = []
+}
+
+test "switching sides crosses over in about a quarter second and can turn back midway" {
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.tube.on && s.side_at() == 0.0 && s.flow.busy()
+    cross_for(mut s, 8)
+    let mid = s.side_at()
+    assert mid > 0.4 && mid < 0.95
+    tell_tube(mut s, .Tube(.Switch))
+    assert !s.tube.on && (s.side_at() - mid).abs() < 0.001
+    cross_for(mut s, 60)
+    assert s.side_at() == 0.0 && !s.flow.busy()
+    tell_tube(mut s, .Tube(.Switch))
+    cross_for(mut s, 17)
+    assert s.side_at() > 0.97
+}
+
+test "less motion switches at once, without the pour or the drips" {
+    let s = State { calm: true }
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.side_at() == 1.0 && !s.flow.busy() && !s.drips()
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    assert !s.poured("film")
+}
+
+test "the drips run only while they can be seen and are wanted" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    s.keep_dripping(mut cmds)
+    assert s.wet.ticking
+    s.now_ns = 5_000_000_000
+    let was = s.stirs
+    on(mut s, .Drip, mut cmds)
+    assert !s.wet.ticking && s.stirs == was && s.wet.ms == 5000
+    s.wet.seen = false
+    s.keep_dripping(mut cmds)
+    assert !s.wet.ticking
+    s.wet.seen = true
+    s.prefs.blood_effects = false
+    assert !s.drips()
+    s.prefs.blood_effects = true
+    s.prefs.low_memory = true
+    assert !s.drips()
+}
+
+test "drops keep their own time and come round again" {
+    let turns = [drip_turn(9_000, i, 1.0) for i in 0u64..6]
+    for t in turns { assert t >= 0.0 && t < 1.0 }
+    assert turns[0] != turns[1] && turns[1] != turns[2]
+    for i in 0u64..6 {
+        let (low, high): (f32, f32) = (1.0, 0.0)
+        for k in 0u64..200 {
+            let t = drip_turn(k * 42, i, 1.0)
+            low = std.f32.min(low, t)
+            high = std.f32.max(high, t)
+        }
+        assert low < 0.05 && high > 0.95
+    }
+}
+
+test "a song that played before a video goes on when music comes back, and a resting one rests" {
+    for playing in [true, false] {
+        let s = State {}
+        a_song(mut s)
+        if !playing { tell_core(mut s, .TogglePlay) }
+        tell_tube(mut s, .Tube(.Switch))
+        tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+        tell_tube(mut s, .Tube(.Open(a_video("v2"))))
+        assert s.core.now_id() == "v2" && s.poured("film")
+        s.core.orders = []
+        tell_tube(mut s, .Tube(.Switch))
+        assert s.core.now_id() == "song" && s.core.play.pos_ms == 45_000
+        assert s.sounding() == playing && !s.tube.sang
+    }
+}
+
+test "going to youtube silences the song at once and music comes back where it was" {
+    for loading in [false, true] {
+        let s = State {}
+        a_song(mut s)
+        if loading { s.core.play.status = .Loading }
+        tell_tube(mut s, .Tube(.Switch))
+        assert s.tube.on && !s.sounding() && s.tube.sang && s.core.orders.len() == 1
+        assert s.tube.playing.is_empty() && !s.watching()
+        tell_tube(mut s, .Tube(.Switch))
+        assert s.core.now_id() == "song" && s.sounding() && s.core.play.pos_ms == 45_000 && !s.tube.sang
+    }
+}
+
+test "nothing on the youtube side wakes the resting song" {
+    for played in [false, true] {
+        let s = State {}
+        a_song(mut s)
+        tell_tube(mut s, .Tube(.Switch))
+        if played {
+            tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+            tell_tube(mut s, .Back)
+            tell_tube(mut s, .Pip(.Drop))
+        }
+        let presses: Vec<Msg> = [.Tube(.Press), .Core(.TogglePlay), .Core(.Next), .Core(.Prev), .Core(.SeekBy(10))]
+        for m in presses { tell_tube(mut s, m) }
+        for order in [Remote.Play, .Toggle, .Next, .Prev, .Seek(1_000)] { s.heed(order) }
+        assert s.allows() == 0 && s.core.now_id() == "song" && !s.sounding() && s.core.play.pos_ms == 45_000
+        assert !s.is_live_page() && !s.show_controls() && s.film_id().is_empty()
+        tell_tube(mut s, .Tube(.Switch))
+        assert s.sounding() && s.core.play.pos_ms == 45_000 && s.allows() != 0
+    }
+}
+
+test "the logo goes home on either side and the menu button folds the column" {
+    let s = State {}
+    tell_tube(mut s, .Go(.Liked))
+    tell_tube(mut s, .Home)
+    assert s.core.page == .Home
+    tell_tube(mut s, .Fold)
+    assert s.core.side_compact
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.guide_small()
+    tell_tube(mut s, .Fold)
+    assert !s.guide_small()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    tell_tube(mut s, .Home)
+    assert s.tube.here.spot.kind == .Home
+    s.w = 700.0
+    tell_tube(mut s, .Fold)
+    assert s.laid_out() && !s.core.side_compact && s.core.toast.is_empty()
+}
+
+priv fn same(a: Spread, b: Spread) -> bool { a.switch_x == b.switch_x && a.tool_x == b.tool_x && a.ask_x == b.ask_x && a.ask_w == b.ask_w }
+
+test "the header is the same on both sides and never overlaps" {
+    for w in [560.0f32, 700.0, 780.0, 860.0, 900.0, 980.0, 1000.0, 1280.0, 1920.0] {
+        for side_w in [240u32, 272, 400] {
+            let s = State { w }
+            s.core.side_w = side_w
+            let music = s.spread()
+            let wide = s.switch_w()
+            s.tube.on = true
+            let at = s.spread()
+            assert same(at, music) && s.switch_w() == wide && s.guide_w() == s.side_w()
+            assert at.ask_x >= s.column_w() + 98.0 && at.ask_x + at.ask_w <= at.tool_x
+            assert at.switch_x + wide == w - 16.0
+        }
+    }
+}
+
+test "the old page is gone before the new one shows" {
+    for on in [true, false] {
+        let s = State {}
+        s.tube.on = on
+        s.begin_cross()
+        for _ in 0u64..40 {
+            assert s.music_shown() == 0.0 || s.tube_shown() == 0.0
+            s.flow.cross.step(0.016)
+        }
+        assert s.tube_shown() == flag(on).to_f32() && s.music_shown() == flag(!on).to_f32()
+    }
+}
+
+test "in a narrow window the menu button lays the whole column over the page" {
+    for on in [true, false] {
+        let s = State { w: 700.0 }
+        s.tube.on = on
+        s.core.account = .In
+        let (page, folded) = (s.column_w(), s.guide_h() + s.side_view())
+        tell_tube(mut s, .Fold)
+        assert s.laid_out() && s.side_open() == 1.0 && !s.guide_small()
+        assert s.column_w() == page && s.guide_h() + s.side_view() != folded
+        tell_tube(mut s, .Escape)
+        assert !s.laid_out() && s.guide_small()
+        tell_tube(mut s, .Fold)
+        tell_tube(mut s, .Fold)
+        assert !s.laid_out() && !s.core.side_compact
+        tell_tube(mut s, .Fold)
+        tell_tube(mut s, .Resized { w: 1280.0, h: 820.0, scale: 1.0, awake: true })
+        assert !s.aside && !s.core.side_compact
+    }
+}
+
+test "a visit closes the laid out column, unfolding a list does not" {
+    let s = State { w: 700.0 }
+    s.tube.on = true
+    let ways: Vec<Msg> = [.Tube(.Visit(Spot { kind: .Past })), .Tube(.Visit(Spot { kind: .Past })), .Home, .Tube(.Switch), .Go(.Liked), .Go(.Liked), .OpenPalette]
+    for way in ways {
+        s.aside = true
+        if s.tube.on {
+            tell_tube(mut s, .Tube(.Unfold(.Channels)))
+            tell_tube(mut s, .SideScroll(10.0))
+            assert s.laid_out()
+        }
+        tell_tube(mut s, way.clone())
+        assert !s.aside
+    }
+}
+
+test "the sidebar command also works in a narrow window" {
+    let s = State { w: 700.0 }
+    s.core.side_compact = true
+    s.fold_by_name(false)
+    assert s.laid_out() && !s.core.side_compact
+    s.w = 1280.0
+    s.aside = false
+    s.core.side_compact = true
+    s.fold_by_name(false)
+    assert s.core.side_compact && !s.aside
+}
+
+test "the page light comes from the video in view" {
+    let look = Covers.new(1.0)
+    defer look.close()
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.tube_light(look) == ink(DEFAULT_TINT)
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    look.put(look.want(core.still_of("v1"), .Still), ui.ImageId.none(), 0x123456)
+    assert s.tube_light(look) == ink(0x123456)
+}
+
+priv fn channel(rgb: u32, shift: u32) -> f32 { ((rgb >> shift) & 255).to_f32() / 255.0 }
+
+priv fn blend(a: u32, b: u32, t: f32) -> Vec<f32> { [between(channel(a, k), channel(b, k), t) for k in [16u32, 8, 0]] }
+
+priv fn glow(parts: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..3 {
+        let x = parts[i]
+        let flat = if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+        sum += flat * [0.2126f32, 0.7152, 0.0722][i]
+    }
+    sum
+}
+
+priv fn reads(text: u32, back: Vec<f32>) -> bool { (glow(blend(text, text, 0.0)) + 0.05) / (glow(back) + 0.05) >= 4.5 }
+
+test "words keep enough contrast over every page light and on every red button" {
+    for r in 0u64..6 {
+        for g in 0u64..6 {
+            for b in 0u64..6 {
+                let light = deepen(r.to_f32() * 51.0, g.to_f32() * 51.0, b.to_f32() * 51.0)
+                let back = blend(BACK, light, 0.4 * TUBE_GLOW)
+                assert reads(PALE, back) && reads(GREY, back)
+            }
+        }
+    }
+    assert reads(0xffffff, blend(BLOOD, BLOOD, 0.0)) && reads(0xffffff, blend(0xc90f29, 0xc90f29, 0.0))
+    assert reads(PALE, blend(CHIP_OVER, CHIP_OVER, 0.0)) && reads(GREY, blend(CHIP, CHIP, 0.0)) && reads(DIM, blend(BACK, 0x000000, 0.42))
+}

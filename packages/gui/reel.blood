@@ -1,0 +1,110 @@
+namespace gui
+
+pub const RACK_HEAD: f32 = 62.0
+pub const MOODS: str = "moods"
+pub const FOUND: str = "find"
+priv const SONGS_DEEP: u64 = 4
+priv const TILES_DEEP: u64 = 3
+priv const GLIDE: f32 = 11.0
+
+@derive(Copy)
+pub struct Reel {
+    pub shape: core.Shape = .Cards
+    pub count: u64 = 0
+    pub across: u64 = 1
+    pub deep: u64 = 1
+    pub cell_w: f32 = 0.0
+    pub cell_h: f32 = 0.0
+    pub gap: f32 = 20.0
+}
+
+priv fn cell_width(w: f32, across: u64, gap: f32) -> f32 { (w + gap) / across.to_f32() - gap }
+
+priv fn songs_across(w: f32) -> u64 { if w > 980.0 { 3 } else if w > 600.0 { 2 } else { 1 } }
+
+pub fn State.reel(s: State, shape: core.Shape, count: u64) -> Reel {
+    let w = s.inner_w()
+    match shape {
+        .Songs => {
+            let across = songs_across(w)
+            Reel { shape, count, across, deep: std.num.min(count, SONGS_DEEP), cell_w: cell_width(w, across, 20.0), cell_h: ROW }
+        }
+        .Dial => {
+            let across = s.tiles_across()
+            Reel { shape, count, across, deep: std.num.min((count + across - 1) / across, TILES_DEEP), cell_w: cell_width(w, across, 12.0), cell_h: 76.0, gap: 12.0 }
+        }
+        .Cards => {
+            let (across, size) = cards(w, s.card_least())
+            Reel { shape, count, across, cell_w: size, cell_h: size + 74.0 }
+        }
+    }
+}
+
+pub fn Reel.step(r: Reel) -> f32 { r.cell_w + r.gap }
+
+pub fn Reel.cols(r: Reel) -> u64 {
+    if r.shape != .Dial { return (r.count + r.deep - 1) / std.num.max(r.deep, 1) }
+    let sheet = std.num.max(r.across * r.deep, 1)
+    r.count / sheet * r.across + std.num.min(r.count % sheet, r.across)
+}
+
+pub fn Reel.most(r: Reel) -> f32 { if r.cols() > r.across { (r.cols() - r.across).to_f32() } else { 0.0 } }
+
+pub fn Reel.height(r: Reel) -> f32 {
+    let foot: f32 = match r.shape { .Songs => 24.0, .Dial => 10.0, .Cards => 0.0 }
+    RACK_HEAD + r.deep.to_f32() * r.cell_h + foot
+}
+
+pub fn Reel.item(r: Reel, col: u64, row: u64) -> Option<u64> {
+    let at = if r.shape == .Dial { (col / r.across * r.deep + row) * r.across + col % r.across } else { col * r.deep + row }
+    if at < r.count { .Some(at) } else { .None }
+}
+
+pub fn Reel.back_from(r: Reel, off: f32) -> f32 { std.f32.max(std.f32.ceil(off - 0.01) - r.across.to_f32(), 0.0) }
+
+pub fn Reel.on_from(r: Reel, off: f32) -> f32 { std.f32.min(std.f32.floor(off + 0.01) + r.across.to_f32(), r.most()) }
+
+pub fn State.slid_to(s: State, key: str) -> f32 { if s.slid.get_view(key) is .Some(x) { x } else { 0.0 } }
+
+pub fn State.slide_of(s: State, key: str, r: Reel) -> f32 {
+    let gap = if s.flow.reel == key { s.flow.gap } else { 0.0 }
+    std.f32.clamp(s.slid_to(key) + gap, 0.0, r.most())
+}
+
+pub fn State.turn(mut s: State, key: str, to: f32) {
+    let left = if s.flow.reel == key { s.flow.gap } else { 0.0 }
+    s.flow.gap = s.slid_to(key) + left - to
+    s.flow.reel = key.clone()
+    s.slid.insert(key.clone(), to)
+    s.slips += 1
+}
+
+pub fn State.slip(mut s: State, key: str, by: f32, most: f32) {
+    let left = if s.flow.reel == key { s.flow.gap } else { 0.0 }
+    s.slid.insert(key.clone(), std.f32.clamp(s.slid_to(key) + left + by, 0.0, most))
+    if s.flow.reel == key { s.flow.stop_reel() }
+    s.slips += 1
+}
+
+pub fn State.unwind(mut s: State) {
+    s.slid = Map.new()
+    s.flow.stop_reel()
+    s.slips += 1
+}
+
+pub fn State.unwind_found(mut s: State) {
+    s.slid.retain({ key, _ => !key.starts_with(FOUND) })
+    if s.flow.reel.starts_with(FOUND) { s.flow.stop_reel() }
+    s.slips += 1
+}
+
+pub fn Flow.stop_reel(mut f: Flow) {
+    f.reel = ""
+    f.gap = 0.0
+}
+
+pub fn Flow.glide(mut f: Flow, dt: f32) {
+    if f.reel.is_empty() { return }
+    f.gap *= std.f32.exp(0.0 - dt * GLIDE)
+    if f.gap.abs() < 0.003 { f.stop_reel() }
+}

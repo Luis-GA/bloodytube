@@ -1,0 +1,215 @@
+namespace gui
+
+fn draw_still(mut v: ui.View<Msg>, look: Covers, key: str, x: core.Video, w: f32, h: f32, grade: Grade) {
+    let id = look.get(x.still(), grade)
+    v.stack(key, ui.Box { w: px(w), h: px(h), style: v.style(ui.Style { radius: if w > 200.0 { 12.0 } else { 8.0 }, clip_children: true, bg: .Some(ink(CHIP)) }) }) { v =>
+        v.decorative()
+        if !id.is_none() { v.image("i", ui.Size { w, h }, id) }
+        draw_length(mut v, x)
+    }
+}
+
+priv fn draw_length(mut v: ui.View<Msg>, x: core.Video) {
+    let text = if x.live { "LIVE" } else if x.kind == .Short { "SHORT" } else { x.length.clone() }
+    if text.is_empty() { return }
+    let bg = if x.live { ink(RED) } else { ink_a(0x000000, 0.8) }
+    v.col("low", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(7.0, 7.0) }) { v =>
+        v.row("n", ui.Box { w: .Hug, h: px(19.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(bg) }) }) { v =>
+            word(mut v, "t", text, type_of(12.5, MEDIUM, 0xffffff))
+        }
+    }
+}
+
+priv fn draw_card_words(mut v: ui.View<Msg>, x: core.Video, w: f32) {
+    v.col("w", ui.Box { gap: 0.0, pad: pad(0.0, 1.0, 8.0, 0.0) }) { v =>
+        v.decorative()
+        lines(mut v, "t", wrap(x.title, 16.0, w - 8.0, 2), 22.0, type_of(15.5, MEDIUM, PALE))
+        if !x.by.is_empty() { line(mut v, "b", x.by, .Fill, type_of(14.0, REGULAR, GREY)) }
+        line(mut v, "f", x.facts, .Fill, type_of(14.0, REGULAR, GREY))
+    }
+}
+
+priv fn draw_video_card(mut v: ui.View<Msg>, look: Covers, s: State, x: core.Video, i: u64, w: f32) {
+    let tall = std.f32.round(w * if s.tube_shorts() { 16.0 / 9.0 } else { 9.0 / 16.0 })
+    let face: f32 = if x.face.is_empty() { 0.0 } else { 48.0 }
+    let open = Msg.Tube(.Open(x.clone()))
+    v.col_at("card", i, ui.Box { w: px(w), h: .Fill, gap: 10.0 }) { v =>
+        v.stack("top", ui.Box { w: px(w), h: px(tall) }) { v =>
+            draw_still(mut v, look, "s", x, w, tall, if s.tube_shorts() { .Tall } else { .Still })
+            unseen(mut v, "b", x.title, bare(), open.clone())
+        }
+        v.row("low", ui.Box { h: px(100.0), gap: 0.0 }) { v =>
+            if face > 0.0 { draw_channel_face(mut v, look, x.by, x.by_id, x.face, 36.0); v.spacer("g", px(12.0), px(1.0)) }
+            v.stack("words", ui.Box { w: px(w - face), h: px(86.0) }) { v =>
+                unseen(mut v, "b", "Watch ${x.title}", bare(), open)
+                draw_card_words(mut v, x, w - face)
+            }
+        }
+    }
+}
+
+fn draw_channel_face(mut v: ui.View<Msg>, look: Covers, name: str, id: str, url: str, size: f32) {
+    v.stack("face", ui.Box { w: px(size), h: px(size) }) { v =>
+        portrait(mut v, look, "p", url, name, size)
+        if id.is_empty() { return }
+        unseen(mut v, "b", "Channel $name", ui.Style { corners: .Circle, hover_bg: .Some(white(0.12)), ..bare() }, .Tube(.Visit(channel_spot(id, name))))
+    }
+}
+
+fn has_about_room(x: core.Video, titles: u64, h: f32) -> bool {
+    let used = 2.0 + titles.to_f32() * 25.0 + 20.0 + if x.by.is_empty() { 0.0 } else { 36.0 }
+    !x.about.is_empty() && used + 20.0 <= h
+}
+
+priv fn draw_found_words(mut v: ui.View<Msg>, look: Covers, x: core.Video, w: f32, h: f32) {
+    let titles = wrap(x.title, 18.5, w - 8.0, 2)
+    v.col("w", ui.Box { w: px(w), gap: 0.0, pad: pad(0.0, 2.0, 0.0, 0.0) }) { v =>
+        v.decorative()
+        lines(mut v, "t", titles, 25.0, type_of(18.0, REGULAR, PALE))
+        line(mut v, "f", x.facts, .Fill, type_of(13.5, REGULAR, GREY))
+        if !x.by.is_empty() {
+            v.row("by", ui.Box { h: px(36.0), gap: 8.0, align: .Center }) { v =>
+                if !x.face.is_empty() { portrait(mut v, look, "p", x.face, x.by, 24.0) }
+                line(mut v, "n", x.by, .Fill, type_of(13.5, REGULAR, GREY))
+            }
+        }
+        if has_about_room(x, titles.len(), h) { line(mut v, "a", x.about, .Fill, type_of(13.5, REGULAR, GREY)) }
+    }
+}
+
+priv fn draw_found(mut v: ui.View<Msg>, look: Covers, s: State, x: core.Video, i: u64) {
+    let w = s.found_thumb()
+    let h = std.f32.round(w * 9.0 / 16.0)
+    let rest = std.f32.max(s.tube_inner() - w - 18.0, 100.0)
+    v.stack_ix(i, ui.Box { h: px(h + 16.0) }) { v =>
+        unseen(mut v, "b", x.title, bare(), .Tube(.Open(x.clone())))
+        v.row("in", ui.Box { h: px(h), gap: 18.0 }) { v =>
+            v.decorative()
+            if x.kind == .Channel {
+                v.col("s", ui.Box { w: px(w), h: px(h), align: .Center, justify: .Center }) { v => portrait(mut v, look, "p", x.face, x.title, std.f32.min(h, 136.0)) }
+            } else {
+                draw_still(mut v, look, "s", x, w, h, .Still)
+            }
+            draw_found_words(mut v, look, x, rest, h)
+        }
+    }
+}
+
+priv fn draw_feed_row(mut v: ui.View<Msg>, look: Covers, s: State, row: u64, h: f32) {
+    let items = s.tube.here.items
+    if s.tube.here.listed() { return draw_found(mut v, look, s, items[row], row) }
+    let (n, w) = s.tube_cards()
+    v.row_ix(row, ui.Box { h: px(h), gap: 16.0 }) { v =>
+        for i in row * n..std.num.min((row + 1) * n, items.len()) { draw_video_card(mut v, look, s, items[i], i, w) }
+    }
+}
+
+priv fn draw_chips(mut v: ui.View<Msg>, s: State) {
+    let here = s.tube.here.spot
+    v.row("chips", ui.Box { h: .Fill, gap: 10.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { v =>
+        draw_chip(mut v, "all", "All", here.kind == .Home, 34.0, .Tube(.Visit(Spot {})))
+        for t in topics() { draw_chip(mut v, t.name, t.name, here.kind == .Topic && here.name == t.name, 34.0, .Tube(.Visit(t.spot()))) }
+    }
+}
+
+fn State.spot_title(s: State) -> str {
+    match s.tube.here.spot.kind {
+        .Follows => "Subscriptions"
+        .Past => "Watch history"
+        .Likes => "Liked videos"
+        _ => s.tube.here.spot.name.clone()
+    }
+}
+
+priv fn State.channel(s: State) -> core.Video {
+    let head = s.tube.here.head
+    core.Video { id: s.tube.here.spot.id.clone(), kind: .Channel, title: if head.name.is_empty() { s.tube.here.spot.name.clone() } else { head.name.clone() }, face: head.face.clone(), facts: head.facts.clone() }
+}
+
+priv const FOLLOW_H: f32 = 36.0
+
+fn draw_follow(mut v: ui.View<Msg>, s: State, x: core.Video) {
+    if s.follows(x.id) { return draw_chip(mut v, "follow", "Subscribed", false, FOLLOW_H, .Tube(.Follow(x.clone()))) }
+    let w = std.f32.round(text_w("Subscribe", 14.5) * 1.05 + 36.0)
+    v.stack("follow", ui.Box { w: px(w), h: px(FOLLOW_H) }) { v =>
+        unseen(mut v, "b", "Subscribe", capsule(BLOOD, 0xc90f29), .Tube(.Follow(x.clone())))
+        if s.drips() { v.stack("wet", ui.Box { w: px(w), h: px(FOLLOW_H) }) { v => v.decorative(); drip_box(mut v, w, FOLLOW_H, FOLLOW_H * 0.5, 5.0, s.wet.ms) } }
+        v.row("in", ui.Box { h: .Fill, align: .Center }) { v =>
+            v.decorative()
+            v.text_box("t", "Subscribe", .Fill, px(21.0), v.style(ui.Style { color: .Some(ink(0xffffff)), font: ui.Font.aligned(14.5, HALF, .Center) }))
+        }
+    }
+}
+
+priv fn draw_banner(mut v: ui.View<Msg>, look: Covers, s: State, h: f32) {
+    let id = look.get(s.tube.here.head.banner, .Banner)
+    let st = ui.Style { radius: 12.0, clip_children: true, bg: .Some(ink(CHIP)) }
+    v.stack("banner", ui.Box { h: px(h), style: v.style(st) }) { v => if !id.is_none() { v.image("i", ui.Size { w: s.tube_inner(), h }, id) } }
+}
+
+priv fn draw_channel_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let x = s.channel()
+    let banner = s.banner_h()
+    v.col("channel", ui.Box { h: .Fill, gap: 0.0 }) { v =>
+        if banner > 0.0 { draw_banner(mut v, look, s, banner) }
+        v.row("who", ui.Box { h: px(148.0), gap: 20.0, align: .Center }) { v =>
+            portrait(mut v, look, "p", x.face, x.title, 116.0)
+            v.col("w", ui.Box { gap: 4.0 }) { v =>
+                line(mut v, "n", x.title, .Fill, type_of(30.0, BOLD, PALE))
+                line(mut v, "f", x.facts, .Fill, type_of(14.5, REGULAR, GREY))
+                line(mut v, "a", s.tube.here.head.about.split("\n")[0], .Fill, type_of(14.5, REGULAR, GREY))
+                draw_follow(mut v, s, x)
+            }
+        }
+        v.row("tabs", ui.Box { h: px(48.0), gap: 10.0, align: .Center }) { v =>
+            for t in s.tube.here.head.tabs { draw_chip(mut v, t.name, t.name, t.params == s.tube.here.spot.params, 32.0, .Tube(.Tab(t.params.clone()))) }
+        }
+    }
+}
+
+priv fn draw_feed_head(mut v: ui.View<Msg>, look: Covers, s: State) {
+    match s.tube.here.spot.kind {
+        .Home | .Topic => draw_chips(mut v, s)
+        .Channel => draw_channel_head(mut v, look, s)
+        .Found => draw_found_head(mut v, look, s)
+        .List | .Likes if s.tube.here.plays_whole() => draw_list_head(mut v, look, s)
+        _ => v.row("title", ui.Box { h: .Fill, align: .Center }) { v => line(mut v, "t", s.spot_title(), .Fill, type_of(28.0, BOLD, PALE)) }
+    }
+}
+
+priv fn State.empty_words(s: State) -> str {
+    match s.tube.here.spot.kind {
+        .Follows => "Videos from channels you subscribe to show up here"
+        .Past => "Videos you watch show up here"
+        .Likes => "Videos you like show up here"
+        .Found => "Nothing found for “${s.tube.here.spot.id}”"
+        _ => "There is nothing to show here"
+    }
+}
+
+priv fn draw_feed_end(mut v: ui.View<Msg>, s: State, h: f32) {
+    v.col("end", ui.Box { h: px(h), gap: 14.0, align: .Center, justify: .Center }) { v =>
+        if s.tube.here.loading { return spinner(mut v, "w", 48.0, GREY) }
+        if !s.tube.here.items.is_empty() { return }
+        let bad = s.tube.here.trouble
+        word(mut v, "n", if bad.is_empty() { s.empty_words() } else { bad }, type_of(16.0, MEDIUM, GREY))
+        if !bad.is_empty() { draw_chip(mut v, "again", "Try again", false, 36.0, .Tube(.Retry)) }
+    }
+}
+
+fn draw_feed(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.tube.here.spot.kind == .Saved { return draw_saves(mut v, look, s) }
+    let page = s.tube_page()
+    let sp = page.span(s.tube.here.off, s.tube_h())
+    let at = ui.ListAt { first: sp.first, end: sp.end, anchor: sp.first, top: sp.top, sticky: .None, count: page.blocks() }
+    v.col("feed", ui.Box { h: .Fill, pad: ui.Insets.xy(GAP, 0.0) }) { v =>
+        v.list("list", ui.Box { h: .Fill }, at) { v =>
+            for b in sp.first..sp.end {
+                if b == 0 { v.col("head", fill_v(page.hero)) { v => draw_feed_head(mut v, look, s) }; continue }
+                if b == 1 { v.spacer("none", .Fill, px(0.0)); continue }
+                if b - 2 < page.racks.len() { draw_feed_row(mut v, look, s, b - 2, page.racks[b - 2]) } else { draw_feed_end(mut v, s, page.end) }
+            }
+        }
+    }
+    rolls(mut v) { dy => .Scroll(dy) }
+}

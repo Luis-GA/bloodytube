@@ -1,0 +1,511 @@
+namespace gui
+
+fn palette_field() -> ui.Id {
+    ui.key("window").child("palette").child("panel").child("in").child("ask").child("q")
+}
+
+priv fn is_quiet_tick(s: core.State, msg: core.Msg) -> bool {
+    if msg is .AudioTick { take, status, .. } { take == s.play.take && status == s.play.status && status != .Ended } else { false }
+}
+
+pub fn tell_core(mut s: State, move msg: core.Msg) {
+    let was = s.core.page
+    apply_core(mut s, move msg)
+    if s.core.page != was { arrive(mut s, was) }
+}
+
+priv fn apply_core(mut s: State, move msg: core.Msg) {
+    if !is_quiet_tick(s.core, msg) { s.stirs += 1 }
+    core.on(mut s.core, move msg)
+    if !s.core.tube.on && s.sounding() { s.tube.sang = false }
+    forward_asks(mut s)
+}
+
+priv fn forward_asks(mut s: State) {
+    let asks = std.mem.replace(mut s.core.asks, [])
+    for ask in move asks {
+        if ask is .EnterChannel { page_id } {
+            s.drop_own()
+            knock(mut s, .Restoring, .Restore { page_id: page_id.clone() })
+            continue
+        }
+        if ask is .Search { .. } { open_results(mut s) }
+        s.errands.push(.Core(ask))
+    }
+}
+
+priv fn open_results(mut s: State) {
+    s.off = 0.0
+    s.unwind_found()
+}
+
+priv fn visit(s: State, page: core.Page) -> Visit {
+    if page == .Mix { .Card(s.core.lib.mix.card.clone()) } else { .Page(page) }
+}
+
+priv fn arrive(mut s: State, was: core.Page) {
+    s.back.push(visit(s, was))
+    s.ahead = []
+    reset_page(mut s)
+}
+
+priv fn reset_page(mut s: State) {
+    s.ask_rev += 1
+    s.off = 0.0
+    s.picked = false
+}
+
+priv fn uncover(mut s: State) {
+    if s.staged() { s.core.drawer = s.under }
+    if s.right_alone() { s.core.drawer = .Hidden }
+}
+
+priv fn set_stage(mut s: State) {
+    if s.staged() { return s.core.drawer = s.under }
+    if s.core.play.track is .None { return }
+    s.under = s.core.drawer
+    s.right_off = 0.0
+    tell_core(mut s, .ToggleDrawer(.Now))
+}
+
+priv fn set_film(mut s: State, on: bool) {
+    if on && !s.staged() { set_stage(mut s) }
+    if !on { s.film.broad = false }
+    if s.staged() { tell_core(mut s, .ShowClips(on)) }
+}
+
+priv fn set_broad(mut s: State) {
+    if !s.films() || !s.staged() { return }
+    s.film.broad = !s.film.broad
+}
+
+priv fn set_stage_list(mut s: State, on: bool) {
+    s.stage_list = on
+    s.right_off = 0.0
+}
+
+fn go(mut s: State, page: core.Page) {
+    uncover(mut s)
+    if s.core.page == page {
+        if page == .Home && s.off == 0.0 { reload(mut s) }
+        s.off = 0.0
+    }
+    tell_core(mut s, .Go(page))
+}
+
+priv fn wander(mut s: State, back: bool) {
+    let next = if back { (try s.back.pop()).ok() } else { (try s.ahead.pop()).ok() }
+    let .Some(dest) = next else { return }
+    let here = visit(s, s.core.page)
+    if back { s.ahead.push(here) } else { s.back.push(here) }
+    uncover(mut s)
+    reset_page(mut s)
+    match move dest {
+        .Page(page) => apply_core(mut s, .Go(page))
+        .Card(card) => show_card(mut s, move card)
+    }
+}
+
+priv fn open_card(mut s: State, move card: core.Card) {
+    uncover(mut s)
+    if s.core.page != .Mix || s.core.lib.mix.card.id != card.id { arrive(mut s, s.core.page) }
+    show_card(mut s, move card)
+}
+
+priv fn show_card(mut s: State, move card: core.Card) {
+    apply_core(mut s, .OpenCard(card))
+    if s.core.lib.mix.loading { s.errands.push(.Mix { id: s.core.lib.mix.card.id.clone() }) }
+}
+
+priv fn play_card(mut s: State, card: core.Card) {
+    if s.pending == card.id { return }
+    if s.core.lib.mix.card.id == card.id && !s.core.lib.mix.tracks.is_empty() {
+        return play_from(mut s, card.id, s.core.lib.mix.tracks.clone(), 0)
+    }
+    s.pending = card.id.clone()
+    s.errands.push(.Mix { id: card.id.clone() })
+}
+
+priv fn play_loaded(mut s: State, id: str, move tracks: Vec<core.Track>) {
+    s.pending = ""
+    if tracks.is_empty() { s.core.toast = "There are no songs to play in here" }
+    let ids = [s.core.lib.intern(t.clone()) for t in tracks]
+    play_from(mut s, id, ids, 0)
+}
+
+priv fn press(mut s: State, spot: str, play: Play) {
+    if play is .Nothing || s.awaited(spot) { return }
+    if !(play is .Toggle) || !s.sounding() { s.pour(spot) }
+    start(mut s, play)
+}
+
+priv fn start(mut s: State, play: Play) {
+    match play {
+        .Toggle => tell_core(mut s, .TogglePlay)
+        .Card(card) => play_card(mut s, card)
+        .From { key, tracks, at } => play_from(mut s, key, tracks.clone(), at)
+        .Nothing => {}
+    }
+}
+
+fn play_from(mut s: State, key: str, move tracks: Vec<u32>, at: u64) {
+    if tracks.is_empty() { return }
+    s.pending = ""
+    s.from = key.clone()
+    tell_core(mut s, .PlayListAt { tracks, at })
+}
+
+priv fn queue_more(mut s: State, tracks: Vec<core.Track>) {
+    s.core.queue.extend([s.core.lib.intern(t.clone()) for t in tracks])
+    core.prefetch_upcoming(mut s.core)
+    core.prepare_ahead(mut s.core)
+}
+
+priv fn rewind(mut s: State, msg: core.Msg) { if msg is .HomeLoaded { .. } && !s.core.is_late(msg) { s.unwind() } }
+
+priv fn door_news(door: Door, account: core.Account) -> str {
+    match door {
+        .Entering => if account == .In { "Signed in to YouTube" } else { "Sign-in did not finish. You are still a guest" }
+        .Leaving => if account == .Out { "Signed out. You are a guest now" } else { "Sign-out did not finish. Try again" }
+        _ => ""
+    }
+}
+
+priv fn meet(mut s: State, account: core.Account) {
+    s.leaving = false
+    let news = door_news(s.door, account)
+    s.door = .Idle
+    if !news.is_empty() { s.core.toast = news }
+    tell_core(mut s, .AccountChanged(account))
+    s.turn_account()
+}
+
+pub fn hear(mut s: State, move msg: core.Msg) {
+    rewind(mut s, msg)
+    if msg is .AccountChanged(account) { meet(mut s, account) } else { hear_rest(mut s, move msg) }
+}
+
+priv fn hear_rest(mut s: State, move msg: core.Msg) {
+    if msg is .MixLoaded { id, tracks } && id == s.pending {
+        let (wanted, songs) = (id.clone(), tracks.clone())
+        tell_core(mut s, move msg)
+        return play_loaded(mut s, wanted, songs)
+    }
+    if msg is .MixMore { id, tracks } && id == s.from { queue_more(mut s, tracks) }
+    let found = msg is .SearchFound { .. }
+    tell_core(mut s, move msg)
+    if found { s.off = roll(s.off, 0.0, s.main_most()) }
+}
+
+priv fn ask(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
+    s.ask = move text
+    s.ask_rev += 1
+    if s.core.page != .Search { go(mut s, .Search) }
+    if s.ask.trim().is_empty() {
+        open_results(mut s)
+        return tell_core(mut s, .SearchInput(""))
+    }
+    cmds.after(std.time.millis(160), .AskSettled(s.ask_rev))
+}
+
+priv fn State.asked_well(s: State) -> bool {
+    !s.core.search_failed && (s.core.searching || s.core.finding || !s.core.lib.search_ids.is_empty())
+}
+
+priv fn ask_now(mut s: State) {
+    s.ask_rev += 1
+    let text = s.ask.trim()
+    if text.is_empty() || (text == s.core.query && s.asked_well()) { return }
+    tell_core(mut s, .SubmitSearch(text))
+}
+
+priv fn settle_ask(mut s: State, rev: u64) { if rev == s.ask_rev { ask_now(mut s) } }
+
+priv fn on_ask(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Ask(text) => ask(mut s, move text, mut cmds)
+        .AskSettled(rev) => settle_ask(mut s, rev)
+        .AskNow => ask_now(mut s)
+        .ClearAsk => ask(mut s, "", mut cmds)
+        _ => {
+            uncover(mut s)
+            cmds.focus(ask_field())
+        }
+    }
+}
+
+fn roll(off: f32, by: f32, most: f32) -> f32 { std.f32.clamp(off + by, 0.0, most) }
+
+priv fn fit_window(mut s: State, w: f32, h: f32, scale: f32, awake: bool) {
+    if !awake { s.let_go() }
+    resize(mut s, w, h, scale)
+}
+
+priv fn on_scroll(mut s: State, move msg: Msg) {
+    match move msg {
+        .Scroll(by) => s.off = roll(s.off, by, s.main_most())
+        .SideScroll(by) => s.side_off = roll(s.side_off, by, s.side_most())
+        .RightScroll(by) => roll_right(mut s, by)
+        .Resized { w, h, scale, awake } => fit_window(mut s, w, h, scale, awake)
+        other => on_slip(mut s, other)
+    }
+}
+
+priv fn on_slip(mut s: State, msg: Msg) { if msg is .Slip { key, by, most } { s.slip(key, by, most) } }
+
+priv fn roll_right(mut s: State, by: f32) {
+    if s.sings() { return s.roll_words(by) }
+    s.right_off = roll(s.right_off, by, s.right_most())
+}
+
+priv fn resize(mut s: State, w: f32, h: f32, scale: f32) {
+    s.w = w
+    s.h = h
+    s.scale = scale
+    s.off = roll(s.off, 0.0, s.main_most())
+    s.side_off = roll(s.side_off, 0.0, s.side_most())
+    s.tube.here.off = roll(s.tube.here.off, 0.0, s.tube_most())
+    s.settle_guide()
+}
+
+priv fn on_vein(mut s: State, move msg: Msg) {
+    match move msg {
+        .Slide(at) => s.held = .Some(at)
+        .Drop(at) => {
+            s.held = .None
+            tell_core(mut s, .SeekTo(s.ms_at(at)))
+        }
+        _ => s.held = .None
+    }
+}
+
+priv fn escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(ui.Id.none())
+    if s.core.palette is .Some(_) { return tell_core(mut s, .CloseOverlay) }
+    if s.film.broad { s.film.broad = false; return }
+    if s.staged() { set_stage(mut s) }
+}
+
+priv fn pick(mut s: State, at: u64) {
+    let .Some(p) = std.mem.replace(mut s.core.palette, .None) else { return }
+    p.at = at
+    if at < p.found.len() && p.found[at].msg is .PlayTrack(_) {
+        s.from = ""
+        s.pending = ""
+    }
+    s.core.palette = .Some(move p)
+    let folded = s.core.side_compact
+    tell_core(mut s, .PaletteAccept)
+    s.fold_by_name(folded)
+    s.ask = s.core.query.clone()
+}
+
+priv fn open_palette(mut s: State, move kind: core.Msg, mut cmds: ui.Cmds<Msg>) {
+    tell_core(mut s, move kind)
+    cmds.focus(palette_field())
+}
+
+priv fn on_palette(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .OpenPalette => open_palette(mut s, .OpenPalette, mut cmds)
+        .OpenChannels => open_palette(mut s, .OpenChannels, mut cmds)
+        .Pick(at) => {
+            pick(mut s, at)
+            cmds.focus(if s.core.search_editing { ask_field() } else { ui.Id.none() })
+        }
+        _ => escape(mut s, mut cmds)
+    }
+}
+
+priv fn enqueue(mut s: State, idx: u32) {
+    s.core.queue.enqueue(idx)
+    core.prefetch_upcoming(mut s.core)
+    core.prepare_ahead(mut s.core)
+    forward_asks(mut s)
+    s.core.toast = "Added to queue"
+}
+
+priv fn move_by(mut s: State, by: i64) {
+    if s.core.page == .Home { return }
+    let step = if s.picked { by } else { 0 }
+    s.picked = true
+    tell_core(mut s, .MoveSelection(step))
+    s.show_row(s.core.selected)
+}
+
+priv fn on_list(mut s: State, move msg: Msg) {
+    match move msg {
+        .Press { spot, play } => press(mut s, spot, play)
+        .Enqueue(idx) => enqueue(mut s, idx)
+        .Move(by) => move_by(mut s, by)
+        _ => if s.picked { play_from(mut s, s.page_key(), s.rows(), s.core.selected) }
+    }
+}
+
+priv fn on_place(mut s: State, move msg: Msg) {
+    match move msg {
+        .Go(page) => go(mut s, page)
+        .Back => wander(mut s, true)
+        .Ahead => wander(mut s, false)
+        .Open(card) => open_card(mut s, move card)
+        other => on_rest(mut s, move other)
+    }
+}
+
+priv fn on_stage(mut s: State, move msg: Msg) {
+    match move msg {
+        .Stage => set_stage(mut s)
+        .StageList(on) => set_stage_list(mut s, on)
+        .Turn { key, to } => s.turn(key, to)
+        .Film(on) => set_film(mut s, on)
+        other => press_broad(mut s, other)
+    }
+}
+
+priv fn press_broad(mut s: State, msg: Msg) { if msg is .Broad { set_broad(mut s) } }
+
+priv fn on_rest(mut s: State, move msg: Msg) {
+    match move msg {
+        .Core(told) => s.pass_on(move told)
+        .ToastGone(rev) => forget_toast(mut s, rev)
+        .Reload => reload(mut s)
+        .Sing(i) => s.sing_from(i)
+        other => on_shelf(mut s, move other)
+    }
+}
+
+priv fn on_shelf(mut s: State, move msg: Msg) {
+    if msg is .Save(told) { return on_save(mut s, told) }
+    on_stage(mut s, move msg)
+}
+
+priv fn forget_toast(mut s: State, rev: u64) { if rev == s.toast_rev { s.core.toast = "" } }
+
+pub fn reload(mut s: State) {
+    tell_core(mut s, .LoadHome)
+}
+
+priv fn knock(mut s: State, door: Door, move errand: Errand) {
+    s.core.account = .Waiting
+    s.door = door
+    s.errands.push(move errand)
+}
+
+pub fn greet(mut s: State) {
+    s.core.home_loading = true
+    knock(mut s, .Restoring, .Restore { page_id: s.core.channel.clone() })
+}
+
+priv fn sign_out(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.leaving {
+        s.leaving = true
+        cmds.after(std.time.millis(4000), .AccountKept)
+        return
+    }
+    s.leaving = false
+    knock(mut s, .Leaving, .SignOut)
+}
+
+priv fn press_account(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.core.account == .In {
+        sign_out(mut s, mut cmds)
+    } else if s.core.account == .Out {
+        knock(mut s, .Entering, .SignIn)
+    }
+}
+
+priv fn on_account(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Account => press_account(mut s, mut cmds)
+        .AccountKept => s.leaving = false
+        .FullScreen => cmds.fullscreen()
+        other => on_update(mut s, move other, mut cmds)
+    }
+}
+
+priv fn on_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Update => press_update(mut s, mut cmds)
+        .UpdateKept => s.restarting = false
+        .Fold => s.fold()
+        .Home => s.go_home(mut cmds)
+        other => on_place(mut s, move other)
+    }
+}
+
+priv fn is_ask(m: Msg) -> bool { m is .Ask(_) | .AskSettled(_) | .AskNow | .ClearAsk | .FocusAsk }
+
+priv fn is_scroll(m: Msg) -> bool { m is .Scroll(_) | .SideScroll(_) | .RightScroll(_) | .Resized { .. } | .Slip { .. } }
+
+priv fn is_flow(m: Msg) -> bool { m is .GripSide(_) | .LetSide(_) | .Frame | .Verse | .Pip(_) || is_vein(m) }
+
+priv fn on_flow(mut s: State, move msg: Msg) {
+    match move msg {
+        .GripSide(x) => s.grip_side(x)
+        .LetSide(x) => s.drop_side(x)
+        .Frame => s.next_frame()
+        .Verse => s.words.due_ns = 0
+        other => on_vein(mut s, move other)
+    }
+}
+
+priv fn is_vein(m: Msg) -> bool { m is .Slide(_) | .Drop(_) | .LetGo }
+
+priv fn is_list(m: Msg) -> bool { m is .Press { .. } | .Enqueue(_) | .Move(_) | .Enter }
+
+priv fn State.turns_tube(s: State, msg: Msg) -> bool {
+    let picking = msg is .Escape && s.core.palette is .Some(_)
+    s.tube.on && !picking && is_tube_turn(msg)
+}
+
+priv fn route(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.shut_aside(msg) { return }
+    if msg is .Tube(told) { s.heed_ask(msg); return on_tube(mut s, told, mut cmds) }
+    if msg is .Hint(told) { return on_hint(mut s, told, mut cmds) }
+    route_rest(mut s, move msg, mut cmds)
+}
+
+priv fn route_rest(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Pip(told) { return on_pip(mut s, told) }
+    if s.heed_ask(msg) { return }
+    if s.turns_tube(msg) { on_tube_turn(mut s, move msg, mut cmds) } else { route_music(mut s, move msg, mut cmds) }
+}
+
+priv fn route_music(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if is_ask(msg) { return on_ask(mut s, move msg, mut cmds) }
+    if is_scroll(msg) { return on_scroll(mut s, move msg) }
+    if is_list(msg) { return on_list(mut s, move msg) }
+    if is_flow(msg) { return on_flow(mut s, move msg) }
+    if msg is .OpenPalette | .OpenChannels | .Pick(_) | .Escape { return on_palette(mut s, move msg, mut cmds) }
+    on_account(mut s, move msg, mut cmds)
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Drip { return s.drip() }
+    if !is_scroll(msg) && !is_flow(msg) { s.stirs += 1 }
+    let was = s.core.toast.clone()
+    let side = s.side_w()
+    route(mut s, move msg, mut cmds)
+    settle_toast(mut s, was, mut cmds)
+    s.start_slide(side)
+    s.carry_on(mut cmds)
+}
+
+pub fn State.carry_on(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.settle_aside()
+    s.tend_saves()
+    s.follow_video()
+    s.settle_reel()
+    s.settle_pip(mut cmds)
+    s.follow_song(mut cmds)
+    s.follow_player(mut cmds)
+    s.keep_flowing(mut cmds)
+    s.tend_own(mut cmds)
+    s.note_place()
+}
+
+pub fn settle_toast(mut s: State, was: str, mut cmds: ui.Cmds<Msg>) {
+    if s.core.toast == was || s.core.toast.is_empty() { return }
+    s.toast_rev += 1
+    cmds.after(std.time.millis(2600), .ToastGone(s.toast_rev))
+}

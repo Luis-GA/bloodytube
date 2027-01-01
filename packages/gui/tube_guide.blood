@@ -1,0 +1,331 @@
+namespace gui
+
+priv const OWN_PAGES: u64 = 30
+priv const QUIET_NS: u64 = 45_000_000_000
+priv const OWN_RETRY_NS: u64 = 30_000_000_000
+priv const OWN_RETRY_LEAST_NS: u64 = 5_000_000_000
+priv const OWN_RETRY_DOUBLINGS: u64 = 6
+pub const ENTRY_H: f32 = NAV_ROW + NAV_GAP
+pub const ENTRY_SMALL: f32 = 64.0
+priv const HEAD_H: f32 = SHELF_H
+priv const INVITE_H: f32 = 56.0
+pub const FOOT_H: f32 = 78.0
+
+@derive(Copy, Eq, Show)
+pub enum OwnStep { Rest, Guide, Lists, Channels }
+
+pub struct Change { pub turn: u64, pub channel: core.Video, pub on: bool }
+
+pub struct Own {
+    pub turn: u64 = 0
+    pub asked: bool = false
+    pub step: OwnStep = .Rest
+    pub pages: u64 = 0
+    pub fresh: Vec<core.Video> = []
+    pub lists: Vec<core.Video> = []
+    pub lists_known: bool = false
+    pub channels: Vec<core.Video> = []
+    pub changes: Vec<Change> = []
+    pub change_turn: u64 = 0
+    pub read_turn: u64 = 0
+    pub owes_lists: bool = false
+    pub owes_channels: bool = false
+    pub missed: bool = false
+    pub tries: u64 = 0
+    pub tried_ns: u64 = 0
+    pub due_ns: u64 = 0
+    pub timer_ns: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Crew { Lists, Channels }
+
+@derive(Eq)
+pub enum GuideRow { Head(str), First(u64), List(u64), Channel(u64), Topic(u64), More(Crew), Invite }
+
+pub fn GuideRow.height(r: GuideRow) -> f32 {
+    match r {
+        .Head(_) => HEAD_H
+        .Invite => INVITE_H
+        _ => ENTRY_H
+    }
+}
+
+pub fn State.fans(s: State) -> view Vec<core.Video> from { s } {
+    if s.core.account is .Off | .Out { s.tube.kept.follows } else { s.tube.own.channels }
+}
+
+priv fn holds(list: Vec<core.Video>, id: str) -> bool {
+    for x in list { if x.id == id { return true } }
+    false
+}
+
+pub fn State.follows(s: State, id: str) -> bool { holds(s.fans(), id) }
+
+priv fn only_kind(list: Vec<core.Video>, kind: core.VideoKind) -> Vec<core.Video> { [x.clone() for x in list if x.kind == kind] }
+
+priv fn joined_lists(first: Vec<core.Video>, rest: Vec<core.Video>) -> Vec<core.Video> {
+    let known: Map<str, bool> = Map.new()
+    let out: Vec<core.Video> = []
+    for x in first { known.insert(x.id.clone(), true); out.push(x.clone()) }
+    for x in rest { if !known.contains(x.id) { out.push(x.clone()) } }
+    out
+}
+
+priv fn Own.changed(o: Own, move list: Vec<core.Video>) -> Vec<core.Video> {
+    let out = move list
+    for x in o.changes {
+        if !x.on { out = without(out, x.channel.id); continue }
+        if !holds(out, x.channel.id) { out = joined_lists([x.channel.clone()], out) }
+    }
+    out
+}
+
+priv fn Own.gather(mut o: Own, items: Vec<core.Video>) {
+    let wanted = [x.clone() for x in items if x.kind == .Channel || (x.kind == .List && x.id != "LL" && x.id != "LM")]
+    o.fresh = joined_lists(o.fresh, wanted)
+}
+
+priv fn Own.keep_lists(mut o: Own, whole: bool) {
+    let found = only_kind(o.fresh, .List)
+    o.lists_known = whole
+    if !found.is_empty() { o.lists = if whole { found } else { joined_lists(found, o.lists) } }
+}
+
+priv fn Own.keep_channels(mut o: Own, whole: bool) {
+    let found = only_kind(o.fresh, .Channel)
+    if found.is_empty() { return }
+    o.channels = o.changed(if whole { found } else { joined_lists(found, o.channels) })
+}
+
+priv fn Own.settle_step(mut o: Own, whole: bool) {
+    match o.step {
+        .Guide => o.keep_channels(false)
+        .Lists => o.keep_lists(whole)
+        .Channels => o.keep_channels(whole)
+        .Rest => {}
+    }
+}
+
+priv fn Own.step_after(o: Own) -> OwnStep {
+    if o.step is .Rest | .Guide && o.owes_lists { return .Lists }
+    if o.step != .Channels && o.owes_channels { .Channels } else { .Rest }
+}
+
+priv fn Own.settle_debt(mut o: Own) {
+    if o.step == .Lists { o.owes_lists = false }
+    if o.step != .Channels { return }
+    let told = o.read_turn
+    o.changes = [x.clone() for x in o.changes if x.turn > told]
+    o.owes_channels = !o.changes.is_empty()
+}
+
+priv fn Own.end_run(mut o: Own, now_ns: u64) {
+    o.fresh = []
+    if !std.mem.replace(mut o.missed, false) { o.tries = 0; return }
+    let pause = OWN_RETRY_NS
+    for _ in 0..std.num.min(o.tries, OWN_RETRY_DOUBLINGS) { pause *= 2 }
+    o.tries += 1
+    o.tried_ns = now_ns
+    o.due_ns = now_ns + pause
+}
+
+priv fn first_want(step: OwnStep) -> TubeWant {
+    match step {
+        .Lists => .Load(.Page { id: "FEplaylist_aggregation", params: "" })
+        .Channels => .Load(.Page { id: "FEchannels", params: "" })
+        _ => .Guide
+    }
+}
+
+priv fn State.ask_own(mut s: State, move want: TubeWant) { s.tube.asks.push(TubeAsk { slot: .Own, turn: s.tube.own.turn, want }) }
+
+priv fn State.begin_step(mut s: State, step: OwnStep) {
+    s.tube.own.step = step
+    s.tube.own.pages = 1
+    if step == .Rest { return s.tube.own.end_run(s.now_ns) }
+    if step == .Channels { s.tube.own.read_turn = s.tube.own.change_turn }
+    s.ask_own(first_want(step))
+}
+
+pub fn State.load_own(mut s: State) {
+    if !s.is_member() || !s.tube.on { return }
+    s.tube.own.asked = true
+    s.tube.own.owes_lists = !s.tube.own.lists_known
+    s.tube.own.owes_channels = true
+    s.begin_run(.Guide)
+}
+
+priv fn State.begin_run(mut s: State, step: OwnStep) {
+    s.tube.own.turn += 1
+    s.tube.own.fresh = []
+    s.tube.own.missed = false
+    s.begin_step(step)
+}
+
+priv fn State.owes_own(s: State) -> bool {
+    s.tube.on && s.is_member() && s.tube.own.step == .Rest && s.tube.own.step_after() != .Rest
+}
+
+fn State.tend_own(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.owes_own() { return }
+    let due = s.tube.own.due_ns
+    if s.now_ns >= due { return s.begin_run(s.tube.own.step_after()) }
+    if s.tube.own.timer_ns == due { return }
+    s.tube.own.timer_ns = due
+    cmds.after(std.time.millis(((due - s.now_ns) / 1_000_000 + 1).to_i64()), .Tube(.CheckOwn))
+}
+
+fn State.hurry_own(mut s: State) {
+    if s.tube.own.tries > 0 { s.tube.own.due_ns = std.num.min(s.tube.own.due_ns, s.tube.own.tried_ns + OWN_RETRY_LEAST_NS) }
+}
+
+priv fn State.end_step(mut s: State) {
+    s.begin_step(s.tube.own.step_after())
+    s.settle_guide()
+}
+
+pub fn State.take_own(mut s: State, feed: innertube.TubeFeed) {
+    s.tube.own.gather(feed.items)
+    let more = s.tube.own.step != .Guide && !feed.next.is_empty() && !feed.items.is_empty()
+    if !more || s.tube.own.pages >= OWN_PAGES { return s.pass_step(!more) }
+    s.tube.own.pages += 1
+    s.ask_own(.Load(.Token(feed.next.clone())))
+}
+
+priv fn State.pass_step(mut s: State, whole: bool) {
+    s.tube.own.settle_step(whole)
+    s.tube.own.settle_debt()
+    s.end_step()
+}
+
+pub fn State.miss_own(mut s: State) {
+    s.tube.own.settle_step(false)
+    if s.tube.own.step != .Guide { s.tube.own.missed = true }
+    s.end_step()
+}
+
+pub fn State.drop_own(mut s: State) {
+    let old = s.tube.own
+    s.tube.own = Own { turn: old.turn + 1, change_turn: old.change_turn }
+    s.settle_guide()
+}
+
+pub fn State.tell_follow(mut s: State, channel: core.Video, on: bool) {
+    s.tube.own.change_turn += 1
+    let turn = s.tube.own.change_turn
+    let others: Vec<Change> = []
+    for x in s.tube.own.changes { if x.channel.id != channel.id { others.push(x.clone()) } }
+    others.push(Change { turn, channel: channel.clone(), on })
+    s.tube.own.changes = move others
+    s.tube.own.channels = s.tube.own.changed(s.tube.own.channels.clone())
+    s.tube.asks.push(TubeAsk { slot: .Act, turn, want: .Follow { id: channel.id.clone(), on } })
+    s.tube.own.owes_channels = true
+    s.tube.own.due_ns = s.now_ns + QUIET_NS
+}
+
+fn State.keep_follow(mut s: State, channel: core.Video, on: bool) {
+    let others = without(s.tube.kept.follows, channel.id)
+    if on { others.push(channel.clone()) }
+    s.tube.kept.follows = move others
+    s.tube.owes = true
+}
+
+pub fn State.undo_follow(mut s: State, turn: u64) {
+    let others: Vec<Change> = []
+    let was = std.mem.replace(mut s.tube.own.changes, [])
+    for x in was {
+        if x.turn != turn { others.push(x.clone()); continue }
+        s.tube.own.channels = turned_back(s.tube.own.channels, x)
+    }
+    s.tube.own.changes = move others
+}
+
+priv fn turned_back(list: Vec<core.Video>, x: Change) -> Vec<core.Video> {
+    if x.on { return without(list, x.channel.id) }
+    if holds(list, x.channel.id) { list.clone() } else { joined_lists([x.channel.clone()], list) }
+}
+
+priv fn is_personal(kind: SpotKind) -> bool { kind is .Home | .Follows | .Past | .Likes | .List }
+
+priv fn forget_pages(mut list: Vec<Shown>) {
+    for i in 0..list.len() {
+        if list[i].spot.kind == .Watch { continue }
+        list[i] = Shown { spot: list[i].spot.clone(), asked: true }
+    }
+}
+
+pub fn State.turn_account(mut s: State) {
+    s.drop_own()
+    forget_pages(mut s.tube.back)
+    forget_pages(mut s.tube.ahead)
+    let kind = s.tube.here.spot.kind
+    if s.tube.on && is_personal(kind) { s.load_spot() }
+    if !s.tube.on && kind != .Watch {
+        s.tube.page_turn += 1
+        s.tube.here = Shown {}
+    }
+    s.load_own()
+}
+
+priv fn State.guide_most(s: State, n: u64, crew: Crew) -> u64 {
+    if s.tube.unfolded.contains(crew) { n } else { std.num.min(n, s.prefs.guide_rows.to_u64()) }
+}
+
+priv fn State.crew_size(s: State, crew: Crew) -> u64 { if crew == .Lists { s.tube.own.lists.len() } else { s.fans().len() } }
+
+priv fn State.push_crew(s: State, mut out: Vec<GuideRow>, title: str, crew: Crew) {
+    let n = s.crew_size(crew)
+    if n == 0 { return }
+    out.push(.Head(title.clone()))
+    for i in 0..s.guide_most(n, crew) { out.push(if crew == .Lists { .List(i) } else { .Channel(i) }) }
+    if n > s.prefs.guide_rows.to_u64() { out.push(.More(crew)) }
+}
+
+pub fn State.guide_rows(s: State) -> Vec<GuideRow> {
+    let out: Vec<GuideRow> = [GuideRow.First(i) for i in 0u64..6]
+    if s.core.account == .Out {
+        out.push(.Head("Playlists"))
+        out.push(.Invite)
+    }
+    s.push_crew(mut out, "Playlists", .Lists)
+    s.push_crew(mut out, "Subscriptions", .Channels)
+    out.push(.Head("Explore"))
+    for i in 0..topics().len() { out.push(.Topic(i)) }
+    out
+}
+
+pub fn State.more_label(s: State, crew: Crew) -> str {
+    if s.tube.unfolded.contains(crew) { return "Show less" }
+    "Show ${s.crew_size(crew) - s.prefs.guide_rows.to_u64()} more"
+}
+
+pub fn State.foot_h(s: State) -> f32 {
+    if s.core.account == .Off { return 0.0 }
+    if s.guide_small() { ENTRY_SMALL } else { FOOT_H }
+}
+
+pub fn State.guide_h(s: State) -> f32 { std.f32.max(s.h - s.guide_top() - s.foot_h(), 0.0) }
+
+pub fn guide_page(rows: Vec<GuideRow>) -> Page { Page { racks: [r.height() for r in rows], end: 10.0 } }
+
+pub fn State.guide_deep(s: State) -> f32 {
+    if s.guide_small() { return 0.0 }
+    std.f32.max(guide_page(s.guide_rows()).height() - s.guide_h(), 0.0)
+}
+
+pub fn State.roll_guide(mut s: State, by: f32) { s.tube.guide_off = roll(s.tube.guide_off, by, s.guide_deep()) }
+
+pub fn State.settle_guide(mut s: State) { if s.tube.guide_off > 0.0 { s.roll_guide(0.0) } }
+
+pub fn State.unfold(mut s: State, crew: Crew) {
+    let was = s.tube.unfolded.clone()
+    s.tube.unfolded = [x for x in was if x != crew]
+    if !was.contains(crew) { s.tube.unfolded.push(crew) }
+    s.settle_guide()
+}
+
+fn State.guide_place(s: State) -> u64 {
+    let own = s.tube.own
+    stamp([bits(s.tube.guide_off), own.lists.len(), s.fans().len(), s.tube.unfolded.len()])
+}

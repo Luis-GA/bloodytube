@@ -1,0 +1,275 @@
+namespace gui
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SaveStep { Waiting, Loading, Done, Failed }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SaveSide { Songs, Videos }
+
+@derive(Eq, std.Json)
+pub struct Saved {
+    pub side: SaveSide = .Songs
+    pub id: str = ""
+    pub title: str = ""
+    pub by: str = ""
+    pub by_id: str = ""
+    pub album: str = ""
+    pub art: str = ""
+    pub ms: u64 = 0
+    pub tallest: u64 = 0
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub step: SaveStep = .Waiting
+    pub got: u64 = 0
+    pub size: u64 = 0
+    pub trouble: str = ""
+    pub own: bool = true
+}
+
+@derive(Eq, std.Json)
+pub struct Pack {
+    pub side: SaveSide = .Songs
+    pub id: str = ""
+    pub title: str = ""
+    pub by: str = ""
+    pub holds: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct SaveBook { pub all: Vec<Saved> = [], pub packs: Vec<Pack> = [] }
+
+pub enum SaveOrder { Load { turn: u64, item: Saved }, Drop(Vec<str>) }
+
+pub struct Saves {
+    pub all: Vec<Saved> = []
+    pub packs: Vec<Pack> = []
+    pub index: Map<str, u64> = Map.new()
+    pub open: Vec<str> = []
+    pub doubt: str = ""
+    pub turn: u64 = 0
+    pub busy: str = ""
+    pub orders: Vec<SaveOrder> = []
+    pub owes: bool = false
+    pub dir: str = ""
+    pub grows: str = ""
+    pub grown: u64 = 0
+    pub rev: u64 = 0
+}
+
+pub fn save_key(side: SaveSide, id: str) -> str { if side == .Songs { "song-$id" } else { "video-$id" } }
+
+pub fn Saved.key(x: Saved) -> str { save_key(x.side, x.id) }
+
+pub fn Pack.key(p: Pack) -> str { save_key(p.side, p.id) }
+
+pub fn Saves.file(b: Saves, key: str, part: str) -> str { "${b.dir}/$key.$part" }
+
+pub fn Saves.face(b: Saves, x: Saved) -> str { if x.step == .Done && !b.dir.is_empty() { b.file(x.key(), "art") } else { x.art.clone() } }
+
+pub fn Saves.find(b: Saves, key: str) -> Option<view Saved> from { b } {
+    let .Some(i) = b.index.get_view(key) else { return .None }
+    b.all.get_view(i)
+}
+
+pub fn Saves.pack_at(b: Saves, key: str) -> Option<u64> {
+    for i in 0..b.packs.len() { if b.packs[i].key() == key { return .Some(i) } }
+    .None
+}
+
+fn Saves.settle(mut b: Saves) {
+    b.index = Map.new()
+    for i in 0..b.all.len() { b.index.insert(b.all[i].key(), i) }
+    b.rev += 1
+    b.owes = true
+}
+
+pub fn Saves.members(b: Saves, p: Pack) -> Vec<Saved> {
+    let out: Vec<Saved> = []
+    for id in p.holds { if b.find(save_key(p.side, id)) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+pub fn Saves.on_side(b: Saves, side: SaveSide) -> Vec<Saved> { [x.clone() for x in b.all if x.side == side] }
+
+fn Saves.listed(b: Saves, side: SaveSide, pack: str) -> Vec<Saved> {
+    if pack.is_empty() { return b.on_side(side) }
+    if b.pack_at(pack) is .Some(i) { b.members(b.packs[i]) } else { [] }
+}
+
+pub fn Saves.ready(b: Saves, side: SaveSide, pack: str) -> Vec<Saved> { [x.clone() for x in b.listed(side, pack) if x.step == .Done] }
+
+priv fn is_odd_id(id: str) -> bool { id.is_empty() || id.contains("/") || id.contains(".") }
+
+pub fn Saves.add(mut b: Saves, list: Vec<Saved>) -> u64 {
+    let fresh: u64 = 0
+    for x in list {
+        if is_odd_id(x.id) { continue }
+        if b.index.lookup(x.key()) is .Some(i) {
+            if x.own { b.all[i].own = true }
+            continue
+        }
+        b.index.insert(x.key(), b.all.len())
+        b.all.push(x.clone())
+        fresh += 1
+    }
+    b.settle()
+    fresh
+}
+
+priv fn once_each(ids: Vec<str>) -> Vec<str> {
+    let known: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for id in ids {
+        if id.is_empty() || known.contains(id) { continue }
+        known.insert(id.clone(), true)
+        out.push(id.clone())
+    }
+    out
+}
+
+pub fn Saves.add_pack(mut b: Saves, p: Pack, list: Vec<Saved>) -> u64 {
+    let next = p.clone()
+    next.holds = once_each([x.id.clone() for x in list])
+    if b.pack_at(p.key()) is .Some(i) { b.packs[i] = move next } else { b.packs = joined_packs(next, b.packs) }
+    let parts: Vec<Saved> = []
+    for x in list {
+        let part = x.clone()
+        part.own = false
+        parts.push(move part)
+    }
+    b.add(parts)
+}
+
+priv fn joined_packs(first: Pack, rest: Vec<Pack>) -> Vec<Pack> {
+    let out: Vec<Pack> = [first.clone()]
+    for p in rest { out.push(p.clone()) }
+    out
+}
+
+priv fn Saves.held(b: Saves, x: Saved) -> bool {
+    for p in b.packs { if p.side == x.side && p.holds.contains(x.id) { return true } }
+    false
+}
+
+priv fn Saves.forget(mut b: Saves, keys: Vec<str>) {
+    if keys.is_empty() { return }
+    b.all = [x.clone() for x in b.all if !keys.contains(x.key())]
+    if keys.contains(b.busy) {
+        b.busy = ""
+        b.turn += 1
+    }
+    b.orders.push(.Drop(keys.clone()))
+}
+
+pub fn Saves.drop_one(mut b: Saves, key: str) {
+    let .Some(x) = b.find(key) else { return }
+    let (side, id) = (x.side, x.id.clone())
+    let kept: Vec<Pack> = []
+    for p in b.packs {
+        let next = p.clone()
+        if p.side == side { next.holds = [h.clone() for h in p.holds if h != id] }
+        if !next.holds.is_empty() { kept.push(move next) }
+    }
+    b.packs = move kept
+    b.forget([key.clone()])
+    b.settle()
+}
+
+pub fn Saves.drop_pack(mut b: Saves, key: str) {
+    let .Some(i) = b.pack_at(key) else { return }
+    let gone = b.members(b.packs[i])
+    b.packs = [p.clone() for p in b.packs if p.key() != key]
+    b.forget([x.key() for x in gone if !x.own && !b.held(x)])
+    b.settle()
+}
+
+pub fn Saves.again(mut b: Saves, key: str) {
+    let .Some(i) = b.index.lookup(key) else { return }
+    if b.all[i].step != .Failed { return }
+    b.all[i].step = .Waiting
+    b.all[i].trouble = ""
+    b.settle()
+}
+
+pub fn Saves.start_next(mut b: Saves) {
+    if !b.busy.is_empty() { return }
+    for i in 0..b.all.len() {
+        if b.all[i].step != .Waiting { continue }
+        b.all[i].step = .Loading
+        b.turn += 1
+        b.busy = b.all[i].key()
+        b.orders.push(.Load { turn: b.turn, item: b.all[i].clone() })
+        return
+    }
+}
+
+pub struct SaveNews {
+    pub turn: u64
+    pub step: SaveStep = .Loading
+    pub got: u64 = 0
+    pub size: u64 = 0
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub trouble: str = ""
+}
+
+pub fn Saves.hear(mut b: Saves, news: SaveNews) -> bool {
+    if news.turn != b.turn || b.busy.is_empty() { return false }
+    let .Some(i) = b.index.lookup(b.busy) else { return false }
+    b.all[i].step = news.step
+    b.all[i].trouble = news.trouble.clone()
+    b.all[i].got = news.got
+    if news.size > 0 { b.all[i].size = news.size }
+    if news.high > 0 {
+        b.all[i].wide = news.wide
+        b.all[i].high = news.high
+    }
+    if news.step == .Loading { return false }
+    b.busy = ""
+    b.settle()
+    true
+}
+
+pub fn Saves.sounds(b: Saves) -> Map<str, core.StreamInfo> {
+    let out: Map<str, core.StreamInfo> = Map.new()
+    for x in b.all {
+        if x.step == .Done { out.insert(x.id.clone(), core.StreamInfo { url: b.file(x.key(), "sound"), duration_ms: x.ms }) }
+    }
+    out
+}
+
+pub fn Saves.picture(b: Saves, id: str) -> Option<innertube.Film> {
+    let .Some(x) = b.find(save_key(.Videos, id)) else { return .None }
+    if x.step != .Done || x.high == 0 { return .None }
+    let picture = core.StreamInfo { url: b.file(x.key(), "picture"), duration_ms: x.ms }
+    .Some(innertube.Film { picture, width: x.wide, height: x.high, heights: [std.num.min(x.wide, x.high)] })
+}
+
+priv fn Saves.check(mut b: Saves) needs { std.sys.Fs } {
+    for i in 0..b.all.len() {
+        if b.all[i].step == .Loading { b.all[i].step = .Waiting }
+        if b.all[i].step != .Done || (std.sys.Fs.exists(b.file(b.all[i].key(), "sound")) ?? false) { continue }
+        b.all[i].step = .Failed
+        b.all[i].trouble = "The file is no longer on this computer"
+    }
+}
+
+pub fn State.load_saves(mut s: State, dir: str) needs { std.sys.Fs } {
+    s.saves.dir = "$dir/saved"
+    let text = (try std.sys.Fs.read_text("$dir/downloads.json")).ok() ?? ""
+    let .Some(book) = (try std.json.decode<SaveBook>(text)).ok() else { return }
+    s.saves.all = book.all
+    s.saves.packs = book.packs
+    s.saves.check()
+    s.saves.settle()
+    s.saves.owes = false
+    s.core.files = s.saves.sounds()
+}
+
+pub fn Saves.keep(mut b: Saves, dir: str) needs { std.sys.Fs } {
+    if !b.owes || dir.is_empty() { return }
+    b.owes = false
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let book = SaveBook { all: b.all.clone(), packs: b.packs.clone() }
+    let _ = try std.sys.Fs.write_atomic("$dir/downloads.json", std.bytes.of_str(std.json.encode(book)).view_of())
+}

@@ -1,0 +1,602 @@
+/// Reading one column of tiles: how the picture is cut into blocks, how each is predicted, and its coefficients (6.4).
+///
+/// Nothing here fails. Behind the end of the data come zeros, every loop has a limit, and `Tile.fault` is set when a value cannot be
+/// right; the caller looks at it after each row of superblocks. The functions calculate without overflow checks: rows, columns and
+/// sizes come from the header, whose limits are 8,192 blocks of 8x8 in each direction, and everything read from the data is masked
+/// or taken from a table before it becomes a place in memory. Every access to memory is checked.
+namespace vp9
+
+// Sizes of blocks by their number, 4x4, 4x8, 8x4, 8x8 and so on to 64x64: in units of 8 samples and of 4.
+pub const WIDE_8: [u8; 16] = [1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8, 8, 8, 8]
+pub const HIGH_8: [u8; 16] = [1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8, 8, 8, 8]
+/// The logarithms of the size in units of 4 samples.
+pub const WIDE_LOG: [u8; 16] = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4]
+pub const HIGH_LOG: [u8; 16] = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4, 4, 4, 4]
+/// The largest transform for luma and for chroma.
+pub const MOST_TX: [u8; 16] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3]
+pub const MOST_TX_UV: [u8; 16] = [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3]
+pub const SIZE_GROUP: [u8; 16] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3]
+
+priv const BLOCK_8X8: u64 = 3
+priv const BLOCK_64X64: u64 = 12
+
+// Modes: 0 to 9 predict inside the picture.
+priv const DC_PRED: u64 = 0
+priv const V_PRED: u64 = 1
+priv const H_PRED: u64 = 2
+priv const D45_PRED: u64 = 3
+priv const D135_PRED: u64 = 4
+priv const D117_PRED: u64 = 5
+priv const D153_PRED: u64 = 6
+priv const D207_PRED: u64 = 7
+priv const D63_PRED: u64 = 8
+priv const TM_PRED: u64 = 9
+priv const NEAREST: u64 = 10
+priv const NEAR: u64 = 11
+priv const ZERO: u64 = 12
+priv const NEW: u64 = 13
+
+/// What a neighbour tells about itself, in one number: the references (two bits each, 0 for none), the size of its transforms, whether
+/// it is skipped, its filter, its mode's counter for the context of inter_mode, and whether it is there at all.
+pub const TELLS_TX: u32 = 4
+pub const TELLS_SKIP: u32 = 6
+pub const TELLS_FILTER: u32 = 7
+pub const TELLS_COUNTER: u32 = 9
+pub const TELLS_THERE: u32 = 0x2000
+
+pub struct Tile {
+    priv h: Header = Header {}
+    priv choice: Choice = Choice {}
+    priv probs: Probs
+    priv counts: Counts = Counts {}
+    priv counting: bool = false
+    priv a: Arith = Arith {}
+    pub fault: bool = false
+    /// Which references have a size to predict from, as bits by their numbers.
+    priv usable: u64 = 0
+    /// Which of them have another size than the picture.
+    priv scaled: u64 = 0
+    /// How many bands of each reference this row of superblocks may need.
+    priv needs: [u64; 3] = [0; 3]
+    /// The columns of the tile, in units of 8 samples.
+    priv first: u64 = 0
+    priv last: u64 = 0
+
+    // What the blocks above and on the left had. Above, places count from the first column of the tile.
+    priv above: Vec<u32> = []
+    priv left: [u32; 8] = [0; 8]
+    priv above_cut: Vec<u8> = []
+    priv left_cut: [u8; 8] = [0; 8]
+    priv above_known: Vec<u8> = []
+    priv left_known: [u8; 8] = [0; 8]
+    /// Modes of prediction inside the picture, for each 4 samples.
+    priv above_mode: Vec<u8> = []
+    priv left_mode: [u8; 16] = [0; 16]
+    /// Whether transform blocks had coefficients, for each 4 samples of each plane.
+    priv above_full: [Vec<u8>; 3] = [[], [], []]
+    priv left_full: [u8; 64] = [0; 64]
+    /// Vectors inside a block of 8x8, which only its neighbours need: that of its lower left part, for the blocks below, and that of
+    /// its upper right part, for those on the right.
+    priv above_part: [Vec<u32>; 2] = [[], []]
+    priv left_part: [u32; 16] = [0; 16]
+
+    // The block that is being read.
+    priv row: u64 = 0
+    priv col: u64 = 0
+    priv size: u64 = 0
+    priv up: u32 = 0
+    priv side: u32 = 0
+    priv segment: u64 = 0
+    priv skip: bool = false
+    priv inter: bool = false
+    priv tx: u64 = 0
+    priv refs: [u64; 2] = [0; 2]
+    priv taps: u64 = 0
+    /// The mode, or that of the last part, and the modes and vectors of its four parts.
+    priv mode: u64 = 0
+    priv modes: [u8; 4] = [0; 4]
+    priv uv_mode: u64 = 0
+    priv vectors: [u32; 8] = [0; 8]
+
+    priv field: Field = Field {}
+    /// The motion of the picture before, and the segments that hold until now; one for each of their columns of tiles.
+    priv old_fields: Vec<std.sync.Shared<Field>> = Vec.new_linear()
+    priv old_segments: Vec<std.sync.Shared<Field>> = Vec.new_linear()
+    /// Which of the old fields had the last block.
+    priv old_at: u64 = 0
+    priv leaf: Leaf = Leaf {}
+    /// How much of `leaf.coefs` is used.
+    priv used: u64 = 0
+    priv cache: [u8; 1024] = [0; 1024]
+    /// Factors for each segment: luma first and others, chroma first and others.
+    priv factors: [u32; 32] = [0; 32]
+    /// Filter levels for each segment: by reference and whether the mode moves.
+    priv levels: [u8; 64] = [0; 64]
+}
+
+pub fn Tile.new() -> Tile { Tile { probs: Probs.start() } }
+
+pub fn Tile.close(move t: Tile) {
+    let Tile { old_fields, old_segments, .. } = move t
+    old_fields.drain_with { move h => h.release() }
+    old_segments.drain_with { move h => h.release() }
+}
+
+/// Prepares the memory for a column of tiles.
+pub fn Tile.begin(mut t: Tile, h: Header, probs: Probs, choice: Choice, first: u64, last: u64) {
+    t.h = h
+    t.probs = probs
+    t.choice = choice
+    t.counting = !h.settled
+    t.counts = Counts {}
+    t.fault = false
+    t.first = first
+    t.last = last
+    let n = (last - first + 7) / 8 * 8 + 8
+    t.above = Vec.filled(n, 0)
+    t.above_cut = Vec.filled(n, 0)
+    t.above_known = Vec.filled(n, 0)
+    t.above_mode = Vec.filled(2 * n, 0)
+    t.above_full = [Vec.filled(2 * n, 0), Vec.filled(n, 0), Vec.filled(n, 0)]
+    t.above_part = [Vec.filled(n, 0), Vec.filled(n, 0)]
+    for s in 0..8 {
+        let q = h.factor.to_i64()
+        if h.segments.active(s, SEGMENT_FACTOR) {
+            let v = h.segments.values[s * 4 + SEGMENT_FACTOR].to_i64()
+            q = std.num.clamp(if h.segments.absolute { v } else { q + v }, 0, 255)
+        }
+        t.factors[s * 4] = factor(DC_FACTORS, h.form.depth, q + h.factor_dc)
+        t.factors[s * 4 + 1] = factor(AC_FACTORS, h.form.depth, q)
+        t.factors[s * 4 + 2] = factor(DC_FACTORS, h.form.depth, q + h.factor_uv_dc)
+        t.factors[s * 4 + 3] = factor(AC_FACTORS, h.form.depth, q + h.factor_uv_ac)
+    }
+    t.set_levels(h)
+}
+
+/// Clause 8.6.1: dc_q and ac_q.
+priv fn factor(table: [u16; 768], depth: u64, q: i64) -> u32 { table[(depth - 8) / 2 * 256 + std.num.clamp(q, 0, 255).to_u64()].to_u32() }
+
+/// Clause 8.8.1.
+pub fn Tile.set_levels(mut t: Tile, h: Header) {
+    let scale: i64 = if h.level >= 32 { 2 } else { 1 }
+    for s in 0..8 {
+        let level = h.level.to_i64()
+        if h.segments.active(s, SEGMENT_FILTER) {
+            let v = h.segments.values[s * 4 + SEGMENT_FILTER].to_i64()
+            level = std.num.clamp(if h.segments.absolute { v } else { level + v }, 0, 63)
+        }
+        for r in 0..4 {
+            for m in 0..2 {
+                let v = level
+                if h.deltas.on {
+                    v += h.deltas.refs[r] * scale
+                    if r > 0 { v += h.deltas.modes[m] * scale }
+                    v = std.num.clamp(v, 0, 63)
+                }
+                // Without a level for the whole picture nothing is filtered.
+                t.levels[s * 8 + r * 2 + m] = if h.level == 0 { 0 } else { v.to_u8() }
+            }
+        }
+    }
+}
+
+/// Reads one row of superblocks (6.4.2). The leaf is complete afterwards.
+pub fn Tile.read_row(mut t: Tile, d: [u8], row: u64) {
+    t.left = [0; 8]
+    t.left_cut = [0; 8]
+    t.left_known = [0; 8]
+    t.left_mode = [0; 16]
+    t.left_full = [0; 64]
+    t.used = 0
+    t.needs = [0; 3]
+    t.leaf.blocks.clear()
+    let c = t.first
+    while c < t.last {
+        // The most that a superblock can have: all coefficients, and a head for each block of 4x4.
+        let most = t.used + 6144 + 384
+        if t.leaf.coefs.len() < most { lengthen(mut t.leaf.coefs, most) }
+        t.partition(d, row, c, 3)
+        c += 8
+    }
+}
+
+/// Makes a vector at least `n` long.
+priv fn lengthen(mut v: Vec<u32>, n: u64) {
+    // More than asked for, so that this is seldom needed.
+    let more = n + n / 2 - v.len()
+    for _ in 0..more { v.push(0) }
+}
+
+/// Clause 6.4.3, for a square of `8 << log` samples.
+@overflow(wrap)
+pub fn Tile.partition(mut t: Tile, d: [u8], r: u64, c: u64, log: u64) {
+    if r >= t.h.rows || c >= t.last { return }
+    let half = (1u64 << log) >> 1
+    let x = c - t.first
+    let shift = (3 - log).to_u8()
+    let above = (t.above_cut[x] >> shift) & 1
+    let left = (t.left_cut[r & 7] >> shift) & 1
+    let ctx = log * 4 + left.to_u64() * 2 + above.to_u64()
+    let p: [u64; 3] = [0; 3]
+    for i in 0..3 { p[i] = (if t.h.intra { KF_PARTITION[ctx * 3 + i] } else { t.probs.partition[ctx * 3 + i] }).to_u64() }
+    let (has_rows, has_cols) = (r + half < t.h.rows, c + half < t.h.cols)
+    let cut: u64 = 3
+    if has_rows && has_cols {
+        cut = if !t.a.get(d, p[0]) { 0 } else if !t.a.get(d, p[1]) { 1 } else if !t.a.get(d, p[2]) { 2 } else { 3 }
+    } else if has_cols {
+        if !t.a.get(d, p[1]) { cut = 1 }
+    } else if has_rows {
+        if !t.a.get(d, p[2]) { cut = 2 }
+    }
+    if t.counting { t.counts.partition[ctx * 4 + cut] += 1 }
+    let size = SUBSIZE[cut * 13 + 3 * log + 3].to_u64()
+    if size < BLOCK_8X8 || cut == 0 {
+        t.block(d, r, c, size)
+    } else if cut == 1 {
+        t.block(d, r, c, size)
+        if has_rows { t.block(d, r + half, c, size) }
+    } else if cut == 2 {
+        t.block(d, r, c, size)
+        if has_cols { t.block(d, r, c + half, size) }
+    } else {
+        t.partition(d, r, c, log - 1)
+        t.partition(d, r, c + half, log - 1)
+        t.partition(d, r + half, c, log - 1)
+        t.partition(d, r + half, c + half, log - 1)
+        if log > 0 { return }
+    }
+    let n = 1u64 << log
+    let (wide, high) = (15u8 >> WIDE_LOG[size], 15u8 >> HIGH_LOG[size])
+    for i in 0..n {
+        t.above_cut[x + i] = wide
+        t.left_cut[(r + i) & 7] = high
+    }
+}
+
+/// One block (6.4.4).
+@overflow(wrap)
+pub fn Tile.block(mut t: Tile, d: [u8], r: u64, c: u64, size: u64) {
+    let size = size & 15
+    let x = c - t.first
+    t.row = r
+    t.col = c
+    t.size = size
+    t.up = if r > 0 { t.above[x] } else { 0 }
+    t.side = if c > t.first { t.left[r & 7] } else { 0 }
+    t.refs = [0, 0]
+    t.taps = 0
+    if t.h.intra { t.intra_picture(d) } else { t.inter_picture(d) }
+    let place = t.leaf.blocks.len()
+    t.leaf.blocks.push(0)
+    if t.inter {
+        t.leaf.blocks.push((t.refs[0] | (t.refs[1] << 2) | (t.taps << 4)).to_u32())
+        for l in 0..(if t.refs[1] > 0 { 2u64 } else { 1 }) {
+            if size < BLOCK_8X8 {
+                for i in 0..4 { t.leaf.blocks.push(t.vectors[l * 4 + i]) }
+            } else {
+                t.leaf.blocks.push(t.vectors[l * 4])
+            }
+        }
+    } else {
+        let m = t.modes
+        t.leaf.blocks.push(m[0].to_u32() | (m[1].to_u32() << 4) | (m[2].to_u32() << 8) | (m[3].to_u32() << 12) | (t.uv_mode.to_u32() << 16))
+    }
+    if t.skip {
+        t.clear_full()
+    } else {
+        let before = t.used
+        let some = t.residual(d)
+        if t.inter && size >= BLOCK_8X8 && !some {
+            t.skip = true
+            t.used = before
+        }
+    }
+    let moves = t.mode != ZERO && t.inter
+    let level = t.levels[(t.segment & 7) * 8 + t.refs[0] * 2 + bit(moves)]
+    t.leaf.blocks[place] = pack_block(c, r, size, t.inter, t.skip, t.tx, level.to_u64())
+    let counter: u32 = if !t.inter { 9 } else if t.mode == NEW { 1 } else if t.mode == ZERO { 3 } else { 0 }
+    let tells = (t.refs[0] | (t.refs[1] << 2) | (t.tx << 4) | (bit(t.skip) << 6) | (t.taps << 7)).to_u32() | (counter << TELLS_COUNTER) | TELLS_THERE
+    let (w, n) = (WIDE_8[size].to_u64(), HIGH_8[size].to_u64())
+    for i in 0..w { t.above[x + i] = tells }
+    for i in 0..n { t.left[(r + i) & 7] = tells }
+    if !t.h.intra {
+        t.keep_motion(x, w, n)
+        if t.inter { t.note_needs(n) }
+    }
+}
+
+/// The place in units of 8 samples (the row only inside its superblock), the size, whether other pictures predict the block, whether it
+/// has no coefficients, the size of its transforms and the level for the filter.
+@inline(always)
+@overflow(wrap)
+priv fn pack_block(c: u64, r: u64, size: u64, inter: bool, skip: bool, tx: u64, level: u64) -> u32 {
+    (c | ((r & 7) << 13) | (size << 16) | (bit(inter) << 20) | (bit(skip) << 21) | (tx << 22) | (level << 24)).to_u32()
+}
+
+/// Notes which bands of the references the block may need, rather too many than too few.
+@inline
+@overflow(wrap)
+pub fn Tile.note_needs(mut t: Tile, n: u64) {
+    for l in 0..2 {
+        let r = t.refs[l]
+        if r == 0 { return }
+        let most = std.num.max(std.num.max(down(t.vectors[4 * l]), down(t.vectors[4 * l + 1])), std.num.max(down(t.vectors[4 * l + 2]), down(t.vectors[4 * l + 3])))
+        // Four rows below the block for the taps. A band ends 8 rows before its superblocks, and in chroma 8 rows are 16 of luma; so its
+        // limit is (y / 2 + 4 + 8) / 32, and with rounding never above this.
+        let y = ((t.row + n) * 8 + 28).to_i64() + (most >> 3).to_i64()
+        let bands = if (t.scaled >> r) & 1 == 1 { 0xFFFF } else if y < 0 { 1 } else { std.num.min(y.to_u64() / 64, t.h.high - 1) + 1 }
+        t.needs[r - 1] = std.num.max(t.needs[r - 1], bands)
+    }
+}
+
+/// Notes the motion of the block for its neighbours and for the next picture.
+@inline
+@overflow(wrap)
+pub fn Tile.keep_motion(mut t: Tile, x: u64, w: u64, n: u64) {
+    let refs = (t.refs[0] | (t.refs[1] << 2)).to_u8()
+    let (v0, v1) = (t.vectors[3], t.vectors[7])
+    let at = t.row * t.field.stride + x
+    for _ in 0..n {
+        if at + 8 > t.field.refs.len() { break }
+        if w == 1 {
+            t.field.refs[at] = refs
+            t.field.vectors[0][at] = v0
+            t.field.vectors[1][at] = v1
+        } else {
+            // Eight at once; what is too much belongs to blocks that come later, or to nobody.
+            std.bytes.store_u64_le_slice(mut t.field.refs, at, refs.to_u64() * 0x0101_0101_0101_0101)
+            std.simd.u32x8.splat(v0).store_slice(mut t.field.vectors[0], at)
+            std.simd.u32x8.splat(v1).store_slice(mut t.field.vectors[1], at)
+        }
+        at += t.field.stride
+    }
+    for i in 0..w {
+        t.above_part[0][x + i] = t.vectors[2]
+        t.above_part[1][x + i] = t.vectors[6]
+    }
+    for i in 0..n {
+        t.left_part[(t.row + i) & 7] = t.vectors[1]
+        t.left_part[8 + ((t.row + i) & 7)] = t.vectors[5]
+    }
+}
+
+/// One of ten modes of prediction inside the picture; `p` has nine probabilities from `at` on.
+@inline
+@overflow(wrap)
+pub fn Tile.read_mode(mut t: Tile, d: [u8], p: [u8], at: u64) -> u64 {
+    let a = t.a
+    let m = if !a.get(d, p[at].to_u64()) {
+        DC_PRED
+    } else if !a.get(d, p[at + 1].to_u64()) {
+        TM_PRED
+    } else if !a.get(d, p[at + 2].to_u64()) {
+        V_PRED
+    } else if !a.get(d, p[at + 3].to_u64()) {
+        if !a.get(d, p[at + 4].to_u64()) { H_PRED } else if !a.get(d, p[at + 5].to_u64()) { D135_PRED } else { D117_PRED }
+    } else if !a.get(d, p[at + 6].to_u64()) {
+        D45_PRED
+    } else if !a.get(d, p[at + 7].to_u64()) {
+        D63_PRED
+    } else if !a.get(d, p[at + 8].to_u64()) {
+        D153_PRED
+    } else {
+        D207_PRED
+    }
+    t.a = a
+    m
+}
+
+/// A block of a picture that refers to no other (6.4.6).
+@overflow(wrap)
+pub fn Tile.intra_picture(mut t: Tile, d: [u8]) {
+    t.inter = false
+    t.segment = 0
+    if t.h.segments.on && t.h.segments.update_map {
+        t.segment = t.read_segment(d)
+        t.keep_segment()
+    }
+    t.read_skip(d)
+    t.read_tx(d, true)
+    let (x, y) = ((t.col - t.first) * 2, (t.row & 7) * 2)
+    if t.size >= BLOCK_8X8 {
+        let (above, left) = (t.above_mode[x].to_u64(), t.left_mode[y].to_u64())
+        t.mode = t.read_mode(d, KF_Y_MODE, (above * 10 + left) * 9)
+        t.modes = [t.mode.to_u8(); 4]
+    } else {
+        let (w, n) = (1u64 << WIDE_LOG[t.size], 1u64 << HIGH_LOG[t.size])
+        let j: u64 = 0
+        while j < 2 {
+            let i: u64 = 0
+            while i < 2 {
+                let above = if j > 0 { t.modes[i] } else { t.above_mode[x + i] }
+                let left = if i > 0 { t.modes[j * 2] } else { t.left_mode[y + j] }
+                t.mode = t.read_mode(d, KF_Y_MODE, (above.to_u64() * 10 + left.to_u64()) * 9)
+                t.fill_modes(i, j, w, n)
+                i += w
+            }
+            j += n
+        }
+    }
+    for i in 0..WIDE_8[t.size].to_u64() {
+        t.above_mode[x + 2 * i] = t.modes[2]
+        t.above_mode[x + 2 * i + 1] = t.modes[3]
+    }
+    for i in 0..HIGH_8[t.size].to_u64() {
+        t.left_mode[(y + 2 * i) & 15] = t.modes[1]
+        t.left_mode[(y + 2 * i + 1) & 15] = t.modes[3]
+    }
+    t.uv_mode = t.read_mode(d, KF_UV_MODE, t.mode * 9)
+}
+
+/// Notes the mode for a part of a small block, `w` x `n` parts large.
+@overflow(wrap)
+pub fn Tile.fill_modes(mut t: Tile, i: u64, j: u64, w: u64, n: u64) {
+    for b in 0..n { for a in 0..w { t.modes[((j + b) * 2 + i + a) & 3] = t.mode.to_u8() } }
+}
+
+@overflow(wrap)
+pub fn Tile.read_segment(mut t: Tile, d: [u8]) -> u64 {
+    let p = t.h.segments.tree
+    let a = bit(t.a.get(d, p[0].to_u64()))
+    let b = bit(t.a.get(d, p[1 + a].to_u64()))
+    let c = bit(t.a.get(d, p[std.num.min(3 + 2 * a + b, 6)].to_u64()))
+    4 * a + 2 * b + c
+}
+
+/// Notes the segment of the block for later pictures.
+@overflow(wrap)
+pub fn Tile.keep_segment(mut t: Tile) {
+    let s = t.segment.to_u8()
+    let w = std.num.min(WIDE_8[t.size].to_u64(), t.last - t.col)
+    for y in 0..std.num.min(HIGH_8[t.size].to_u64(), t.h.rows - t.row) {
+        let at = (t.row + y) * t.field.stride + t.col - t.first
+        for i in 0..w { t.field.segments[at + i] = s }
+    }
+}
+
+/// The segment that the last pictures gave this place: the smallest that the block covers (6.4.14).
+@overflow(wrap)
+pub fn Tile.old_segment(t: Tile) -> u64 {
+    let least: u64 = 7
+    let any = false
+    for h in t.old_segments {
+        h.with { f =>
+            let from = std.num.max(f.first, t.col)
+            let to = std.num.min(f.first + f.cols, std.num.min(t.last, t.col + WIDE_8[t.size].to_u64()))
+            if from < to && !f.segments.is_empty() {
+                any = true
+                for y in 0..std.num.min(HIGH_8[t.size].to_u64(), t.h.rows - t.row) {
+                    for x in from..to { least = std.num.min(least, f.segments[(t.row + y) * f.stride + x - f.first].to_u64()) }
+                }
+            }
+        }
+    }
+    // Without a map all segments are 0.
+    if any { least } else { 0 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Tile.read_skip(mut t: Tile, d: [u8]) {
+    if t.h.segments.active(t.segment, SEGMENT_SKIP) {
+        t.skip = true
+        return
+    }
+    let ctx = (((t.up >> TELLS_SKIP) & 1) + ((t.side >> TELLS_SKIP) & 1)).to_u64()
+    t.skip = t.a.get(d, t.probs.skip[ctx].to_u64())
+    if t.counting { t.counts.skip[ctx * 2 + bit(t.skip)] += 1 }
+}
+
+/// Clause 6.4.10.
+@overflow(wrap)
+pub fn Tile.read_tx(mut t: Tile, d: [u8], choose: bool) {
+    let most = MOST_TX[t.size].to_u64()
+    if !choose || t.choice.tx_mode != TX_SELECT || t.size < BLOCK_8X8 {
+        t.tx = std.num.min(most, std.num.min(t.choice.tx_mode, 3))
+        return
+    }
+    let (up, side) = (t.up, t.side)
+    let above = if up & TELLS_THERE != 0 && (up >> TELLS_SKIP) & 1 == 0 { ((up >> TELLS_TX) & 3).to_u64() } else { most }
+    let left = if side & TELLS_THERE != 0 && (side >> TELLS_SKIP) & 1 == 0 { ((side >> TELLS_TX) & 3).to_u64() } else { most }
+    if side & TELLS_THERE == 0 { left = above }
+    if up & TELLS_THERE == 0 { above = left }
+    let ctx = bit(above + left > most)
+    let p = most * 6 + ctx * 3
+    let x = bit(t.a.get(d, t.probs.tx[p].to_u64()))
+    if x == 1 && most > 1 {
+        x += bit(t.a.get(d, t.probs.tx[p + 1].to_u64()))
+        if x == 2 && most > 2 { x += bit(t.a.get(d, t.probs.tx[p + 2].to_u64())) }
+    }
+    t.tx = x
+    if t.counting { t.counts.tx[most * 8 + ctx * 4 + x] += 1 }
+}
+
+/// A block of a picture that may refer to others (6.4.11).
+@overflow(wrap)
+pub fn Tile.inter_picture(mut t: Tile, d: [u8]) {
+    t.read_inter_segment(d)
+    t.read_skip(d)
+    let s = t.h.segments
+    if s.active(t.segment, SEGMENT_REFERENCE) {
+        t.inter = s.values[t.segment * 4 + SEGMENT_REFERENCE] != 0
+    } else {
+        let ctx = t.pair().inter_context()
+        t.inter = t.a.get(d, t.probs.is_inter[ctx].to_u64())
+        if t.counting { t.counts.is_inter[ctx * 2 + bit(t.inter)] += 1 }
+    }
+    t.read_tx(d, !t.skip || !t.inter)
+    if t.inter {
+        t.inter_modes(d)
+        return
+    }
+    if t.size >= BLOCK_8X8 {
+        t.mode = t.read_counted_mode(d, SIZE_GROUP[t.size].to_u64())
+        t.modes = [t.mode.to_u8(); 4]
+    } else {
+        let (w, n) = (1u64 << WIDE_LOG[t.size], 1u64 << HIGH_LOG[t.size])
+        let j: u64 = 0
+        while j < 2 {
+            let i: u64 = 0
+            while i < 2 {
+                t.mode = t.read_counted_mode(d, 0)
+                t.fill_modes(i, j, w, n)
+                i += w
+            }
+            j += n
+        }
+    }
+    t.uv_mode = t.read_mode(d, t.probs.uv_mode, t.mode * 9)
+    if t.counting { t.counts.uv_mode[t.mode * 10 + t.uv_mode] += 1 }
+    t.vectors = [0; 8]
+}
+
+@inline
+@overflow(wrap)
+pub fn Tile.read_counted_mode(mut t: Tile, d: [u8], ctx: u64) -> u64 {
+    let m = t.read_mode(d, t.probs.y_mode, ctx * 9)
+    if t.counting { t.counts.y_mode[ctx * 10 + m] += 1 }
+    m
+}
+
+/// Clause 6.4.12.
+@overflow(wrap)
+pub fn Tile.read_inter_segment(mut t: Tile, d: [u8]) {
+    let s = t.h.segments
+    t.segment = 0
+    if !s.on { return }
+    if !s.update_map {
+        t.segment = t.old_segment()
+        return
+    }
+    if !s.from_before {
+        t.segment = t.read_segment(d)
+    } else {
+        let x = t.col - t.first
+        let ctx = (t.left_known[t.row & 7] + t.above_known[x]).to_u64()
+        let same = t.a.get(d, s.before[ctx].to_u64())
+        t.segment = if same { t.old_segment() } else { t.read_segment(d) }
+        for i in 0..WIDE_8[t.size].to_u64() { t.above_known[x + i] = bit(same).to_u8() }
+        for i in 0..HIGH_8[t.size].to_u64() { t.left_known[(t.row + i) & 7] = bit(same).to_u8() }
+    }
+    t.keep_segment()
+}
+
+/// Notes that all transform blocks of the block have no coefficients.
+@inline
+@overflow(wrap)
+pub fn Tile.clear_full(mut t: Tile) {
+    let (x, y) = (t.col - t.first, t.row & 7)
+    let (w, n) = (WIDE_8[t.size].to_u64(), HIGH_8[t.size].to_u64())
+    for i in 0..w {
+        t.above_full[0][2 * (x + i)] = 0
+        t.above_full[0][2 * (x + i) + 1] = 0
+        t.above_full[1][x + i] = 0
+        t.above_full[2][x + i] = 0
+    }
+    for i in 0..n {
+        t.left_full[2 * (y + i)] = 0
+        t.left_full[2 * (y + i) + 1] = 0
+        t.left_full[16 + y + i] = 0
+        t.left_full[32 + y + i] = 0
+    }
+}

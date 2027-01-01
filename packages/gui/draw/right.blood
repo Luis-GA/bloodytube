@@ -1,0 +1,108 @@
+namespace gui
+
+fn draw_right(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.right_w() == 0.0 { return }
+    let st = v.style(ui.Style { bg: .Some(ink(BAR)), clip_children: true })
+    v.col("right", ui.Box { w: px(s.right_w()), h: .Fill, pad: pad(0.0, TOP_H, 0.0, 0.0), style: st }) { v =>
+        if s.panel() == .Queue { draw_queue(mut v, look, s) } else { draw_lyrics(mut v, look, s) }
+    }
+}
+
+priv fn draw_right_head(mut v: ui.View<Msg>, look: Covers, title: str, d: core.Drawer) {
+    v.row("head", ui.Box { h: px(56.0), align: .Center, pad: pad(20.0, 0.0, 12.0, 0.0) }) { v =>
+        line(mut v, "t", title, .Fill, type_of(16.0, HALF, TEXT))
+        icon(mut v, look, "x", "close", "Close the panel", Glyph { box: 32.0, size: 15.0 }, .Core(.ToggleDrawer(d)))
+    }
+}
+
+fn draw_quiet(mut v: ui.View<Msg>, words: str) {
+    v.col("quiet", ui.Box { h: .Fill, align: .Center, justify: .Center }) { v =>
+        if words.is_empty() { spinner(mut v, "s", 40.0, BLOOD) } else { v.text("t", words, v.style(type_of(15.5, MEDIUM, FAINT))) }
+    }
+}
+
+pub fn State.liked_now(s: State) -> bool { if s.core.play.track is .Some(idx) { s.core.lib.is_liked(idx) } else { false } }
+
+fn draw_badge(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(white(0.08)) })
+    v.row("badge", ui.Box { w: .Hug, h: px(28.0), gap: 7.0, align: .Center, pad: pad(10.0, 0.0, 12.0, 0.0), style: st }) { v =>
+        sign(mut v, look, "i", "wave", 16.0, 16.0, DIM)
+        word(mut v, "t", s.badge(), type_of(13.0, MEDIUM, DIM))
+    }
+}
+
+priv fn draw_line(mut v: ui.View<Msg>, look: Covers, s: State, idx: u32, i: u64) {
+    let .Some(t) = s.track(idx) else { return }
+    let st = ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.07)) }
+    v.row_ix(i, ui.Box { h: px(QUEUE_ROW), gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(st) }) { v =>
+        v.on_click(.Core(.SkipAhead(i + 1)))
+        cover(mut v, look, "c", t.cover_url, t.album, 44.0, 4.0)
+        v.col("w", ui.Box { gap: 0.0 }) { v =>
+            line(mut v, "t", t.title, .Fill, type_of(15.0, REGULAR, TEXT))
+            line(mut v, "b", t.artist, .Fill, type_of(14.0, REGULAR, DIM))
+        }
+        v.text_box("l", core.format_clock(t.duration_ms), px(44.0), px(19.0), v.style(digits(13.0, FAINT, .Right)))
+    }
+}
+
+priv fn draw_queue_now(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let .Some(t) = s.core.current_track() else { return }
+    v.row("now", ui.Box { h: px(80.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { v =>
+        cover(mut v, look, "c", t.cover_url, t.album, 56.0, 6.0)
+        v.col("w", ui.Box { gap: 1.0 }) { v =>
+            line(mut v, "t", t.title, .Fill, type_of(16.0, MEDIUM, BRIGHT))
+            line(mut v, "b", t.artist, .Fill, type_of(14.0, REGULAR, DIM))
+        }
+        if s.sounding() { sign(mut v, look, "on", "wave", 24.0, 20.0, BLOOD) }
+    }
+}
+
+fn draw_queue(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let next = s.core.queue.upcoming(500)
+    draw_right_head(mut v, look, "Queue", .Queue)
+    draw_queue_now(mut v, look, s)
+    v.row("next", ui.Box { h: px(QUEUE_TOP - TOP_H - 136.0), align: .End, pad: pad(20.0, 0.0, 20.0, 12.0) }) { v =>
+        line(mut v, "t", if next.is_empty() { "Nothing after this" } else { "Up next" }, .Fill, type_of(15.5, HALF, TEXT))
+    }
+    draw_queue_rows(mut v, look, s, next)
+}
+
+fn draw_queue_rows(mut v: ui.View<Msg>, look: Covers, s: State, next: Vec<u32>) {
+    let off = std.f32.min(s.right_off, s.right_most())
+    let first = std.num.min((off / QUEUE_ROW).to_u64(), next.len())
+    let end = std.num.min(first + (s.main_h() / QUEUE_ROW).to_u64() + 1, next.len())
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * QUEUE_ROW - off, sticky: .None, count: next.len() }
+    v.list("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 0.0) }, at) { v =>
+        for i in first..end { draw_line(mut v, look, s, next[i], i) }
+    }
+    rolls(mut v) { dy => .RightScroll(dy) }
+}
+
+fn draw_lyrics(mut v: ui.View<Msg>, look: Covers, s: State) {
+    draw_right_head(mut v, look, "Lyrics", .Lyrics)
+    if s.core.lyrics_loading { return draw_quiet(mut v, "") }
+    if s.core.play.track is .None { return draw_quiet(mut v, "Play a song to see its words") }
+    if s.core.lyrics.text.is_empty() { return draw_quiet(mut v, "No words for this song") }
+    if s.sings() { return draw_song_words(mut v, s, ink(BAR), ink(BAR)) }
+    v.stack("sung", ui.Box { h: .Fill }) { v =>
+        draw_verses(mut v, s)
+        draw_dusk(mut v, "dusk", 96.0, true, ink(BAR))
+    }
+}
+
+fn draw_verses(mut v: ui.View<Msg>, s: State) {
+    v.scroll(s.core.lyrics.video_id, ui.Box { h: .Fill, gap: 0.0, pad: pad(22.0, 8.0, 18.0, 110.0) }) { v =>
+        let rows = s.core.lyrics.text.split("\n")
+        for i in 0..rows.len() { draw_verse(mut v, i, rows[i].trim()) }
+        v.spacer("g", .Fill, px(20.0))
+        line(mut v, "src", "Words from YouTube Music", .Fill, type_of(13.0, REGULAR, FAINT))
+    }
+}
+
+priv fn draw_verse(mut v: ui.View<Msg>, i: u64, words: str) {
+    if words.is_empty() {
+        v.row_ix(i, fill_v(22.0)) { _v => {} }
+        return
+    }
+    v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 7.0) }) { v => v.text("t", words, v.style(type_of(24.0, BOLD, 0xf0e8e9))) }
+}

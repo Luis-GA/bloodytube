@@ -1,0 +1,332 @@
+namespace gui
+
+priv fn tell_tube(mut s: State, msg: Msg) { on(mut s, msg.clone(), mut ui.Cmds.new<Msg>()) }
+
+priv fn a_video(id: str) -> core.Video { core.Video { id: id.clone(), title: "Video $id", by: "Someone", by_id: "UCsome", length: "2:00", facts: "1K views" } }
+
+priv fn page_of(ids: Vec<str>, next: str) -> TubeGot {
+    .Page { head: innertube.TubeHead {}, feed: innertube.TubeFeed { items: [a_video(id) for id in ids], next: next.clone() } }
+}
+
+priv fn watch_of(id: str, ahead: Vec<str>) -> TubeGot {
+    .Watch(innertube.TubeWatch { video: a_video(id), views: "9 views", when: "1 day ago", talk: "tok", ahead: innertube.TubeFeed { items: [a_video(x) for x in ahead] } })
+}
+
+priv fn give(mut s: State, slot: Slot, move got: TubeGot) {
+    let turn = if slot == .Page { s.tube.page_turn } else { s.tube.watch_turn }
+    s.hear_tube(TubeNews { slot, turn, got })
+}
+
+priv fn on_side() -> State {
+    let s = State {}
+    tell_tube(mut s, .Tube(.Switch))
+    s
+}
+
+test "the switch opens youtube, rests the song, and plays it again on the way back" {
+    let s = State {}
+    let id = s.core.lib.intern(core.Track { id: "song", title: "Song" })
+    tell_core(mut s, .PlayTrack(id))
+    s.core.play.status = .Playing
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.tube.on && s.core.play.status == .Paused && s.core.now_id() == "song"
+    assert s.tube.here.loading && s.tube.asks.len() == 1
+    tell_tube(mut s, .Tube(.Switch))
+    assert !s.tube.on && s.core.play.status == .Playing && s.core.now_id() == "song"
+}
+
+test "a video started here stops the song, and switching back brings the song" {
+    let s = State {}
+    let id = s.core.lib.intern(core.Track { id: "song", title: "Song" })
+    tell_core(mut s, .PlayTrack(id))
+    s.core.play.pos_ms = 20_000
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    assert s.core.tube.on && s.core.now_id() == "v1" && s.tube.here.spot.kind == .Watch && s.film_id() == "v1"
+    tell_tube(mut s, .Tube(.Switch))
+    assert !s.core.tube.on && s.core.now_id() == "song" && s.core.play.pos_ms == 20_000 && s.film_id() == ""
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.tube.here.spot.id == "v1" && s.film_id() == ""
+    tell_tube(mut s, .Tube(.Press))
+    assert s.core.tube.on && s.core.now_id() == "v1" && s.film_id() == "v1"
+}
+
+test "the song comes back even after the small player was closed" {
+    let s = State {}
+    let id = s.core.lib.intern(core.Track { id: "song", title: "Song" })
+    tell_core(mut s, .PlayTrack(id))
+    s.core.play.status = .Playing
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    tell_tube(mut s, .Pip(.Drop))
+    assert !s.core.tube.on && !s.sounding()
+    tell_tube(mut s, .Tube(.Switch))
+    assert s.core.now_id() == "song" && s.sounding()
+}
+
+test "recommendations line up behind the video and the page follows them" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    give(mut s, .Watch, watch_of("v1", ["v2", "v3"]))
+    assert s.core.queue.upcoming(9).len() == 2 && s.tube.kept.past[0].id == "v1"
+    tell_tube(mut s, .Core(.Next))
+    assert s.tube.here.spot.id == "v2" && s.tube.watch.video.title == "Video v2"
+    assert s.tube.asks[s.tube.asks.len() - 1].want is .Watch(_)
+}
+
+test "autoplay off leaves nothing behind the video" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Autoplay))
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    give(mut s, .Watch, watch_of("v1", ["v2"]))
+    assert s.core.queue.upcoming(9).is_empty()
+    tell_tube(mut s, .Tube(.Autoplay))
+    assert s.core.queue.upcoming(9).len() == 1
+}
+
+test "a late answer of an older page is dropped" {
+    let s = on_side()
+    let old = s.tube.page_turn
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    s.hear_tube(TubeNews { slot: .Page, turn: old, got: page_of(["x"], "") })
+    assert s.tube.here.items.is_empty()
+    give(mut s, .Page, page_of(["y"], ""))
+    assert s.tube.here.items.len() == 1
+}
+
+test "back brings a page and its place, and forward returns" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    give(mut s, .Page, page_of(["r$i" for i in 0..30], ""))
+    tell_tube(mut s, .Scroll(700.0))
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    tell_tube(mut s, .Back)
+    assert s.tube.here.spot.id == "cats" && s.tube.here.off == 700.0 && s.tube.here.items.len() == 30
+    assert s.core.now_id() == "v1" && s.film_id() == "v1" && s.screen() == .Mini
+    tell_tube(mut s, .Ahead)
+    assert s.tube.here.spot.kind == .Watch && s.film_id() == "v1"
+}
+
+test "scrolling near the end asks for more once" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    give(mut s, .Page, page_of(["r$i" for i in 0..30], "search more"))
+    s.tube.asks = []
+    tell_tube(mut s, .Scroll(99_999.0))
+    tell_tube(mut s, .Scroll(10.0))
+    assert s.tube.asks.len() == 1
+    give(mut s, .Page, page_of(["r1", "new"], ""))
+    assert s.tube.here.items.len() == 31
+}
+
+test "a page that fails says so and an empty search ends" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Found, id: "cats" })))
+    give(mut s, .Page, .Failed("No internet"))
+    assert s.tube.here.trouble == "No internet" && !s.tube.here.loading
+    tell_tube(mut s, .Tube(.Retry))
+    give(mut s, .Page, page_of([], "search on"))
+    assert !s.tube.here.loading && s.tube.here.trouble.is_empty()
+}
+
+test "likes and subscriptions are kept and taken back" {
+    provide { std.sys.MemFs } {
+        let s = on_side()
+        tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+        give(mut s, .Watch, watch_of("v1", []))
+        tell_tube(mut s, .Tube(.Like))
+        tell_tube(mut s, .Tube(.Follow(core.Video { id: "UCsome", kind: .Channel, title: "Someone" })))
+        assert s.likes_video("v1") && s.follows("UCsome")
+        s.tube.save("/cfg")
+        let again = State {}
+        again.tube.load("/cfg")
+        assert again.likes_video("v1") && again.follows("UCsome") && again.tube.kept.past.len() == 1
+        tell_tube(mut s, .Tube(.Like))
+        assert !s.likes_video("v1")
+    }
+}
+
+test "a live stream opens like any video" {
+    let s = on_side()
+    let x = a_video("v1")
+    x.live = true
+    tell_tube(mut s, .Tube(.Open(x)))
+    assert s.tube.here.spot.kind == .Watch && s.core.tube.on && s.core.now_id() == "v1" && s.core.toast.is_empty()
+}
+
+test "a video of a playlist is followed by the rest of the playlist" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .List, id: "PL1", name: "Mix" })))
+    give(mut s, .Page, page_of(["a", "b", "c"], ""))
+    tell_tube(mut s, .Tube(.Open(a_video("b"))))
+    give(mut s, .Watch, watch_of("b", ["z"]))
+    tell_tube(mut s, .Core(.Next))
+    assert s.core.now_id() == "c"
+}
+
+test "escape leaves the theatre and back leaves the page" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    tell_tube(mut s, .Broad)
+    assert s.film.broad && s.player_size() == (s.w, s.h)
+    tell_tube(mut s, .Escape)
+    assert !s.film.broad && s.tube.here.spot.kind == .Watch
+    tell_tube(mut s, .FullScreen)
+    assert s.film.broad && s.tube.full
+    tell_tube(mut s, .Tube(.Switch))
+    assert !s.film.broad && !s.tube.full && !s.tube.on
+}
+
+test "text is wrapped by its width and cut with dots" {
+    let rows = wrap("one two three four five six seven", 16.0, 90.0, 2)
+    assert rows.len() == 2 && rows[1].ends_with("…")
+    for row in rows { assert text_w(row, 16.0) <= 110.0 }
+    assert wrap("a\n\nb", 16.0, 90.0, 9).len() == 3
+    assert wrap("", 16.0, 90.0, 2).is_empty()
+    assert wrap("Supercalifragilisticexpialidocious", 16.0, 60.0, 20).len() > 2
+}
+
+test "pictures of videos are cut wide and fall back when youtube has no large one" {
+    let want = want_of(core.still_of("abc"), .Still, 2.0)
+    assert want.side == 480 && want.tall() == 270
+    assert sources_of(want) == ["https://i.ytimg.com/vi/abc/hq720.jpg", "https://i.ytimg.com/vi/abc/hqdefault.jpg"]
+    assert sources_of(want_of(core.still_of("abc"), .Strip, 2.0)) == ["https://i.ytimg.com/vi/abc/mqdefault.jpg"]
+}
+
+test "comments are asked for as soon as their place is near" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    s.tube.asks = []
+    give(mut s, .Watch, watch_of("v1", ["r$i" for i in 0..30]))
+    let talks = [x.turn for x in s.tube.asks if x.want is .Talk(_)]
+    assert talks.len() == 1 && s.tube.talk_state == .Loading
+}
+
+test "a video at rest has no controls while a song plays" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    tell_tube(mut s, .Tube(.Near))
+    assert s.show_controls()
+    tell_tube(mut s, .Tube(.Switch))
+    tell_core(mut s, .PlayTrack(s.core.lib.intern(core.Track { id: "song", title: "Song" })))
+    tell_tube(mut s, .Tube(.Switch))
+    tell_tube(mut s, .Tube(.Near))
+    assert s.tube.here.spot.id == "v1" && !s.show_controls() && s.screen() == .Away
+    tell_tube(mut s, .Tube(.Press))
+    assert s.core.now_id() == "v1" && s.show_controls() && s.screen() == .Watch
+}
+
+test "pressing the side already shown leaves the wide stage alone" {
+    let s = State {}
+    s.core.drawer = .Now
+    s.core.clips.on = true
+    tell_tube(mut s, .Nothing)
+    assert !s.film.broad
+    tell_tube(mut s, .Broad)
+    assert s.film.broad
+    tell_tube(mut s, .Nothing)
+    assert s.film.broad
+}
+
+test "the guide opens beside a video and leaves the music sidebar as it is" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    let compact = s.core.side_compact
+    assert s.guide_w() == GUIDE_SMALL
+    tell_tube(mut s, .Tube(.Guide))
+    assert s.guide_w() == s.full_w() && s.core.side_compact == compact
+    assert s.guide_w() + s.watch_w() + s.recs_w() < s.w
+    tell_tube(mut s, .Tube(.Open(a_video("v2"))))
+    assert s.guide_w() == GUIDE_SMALL
+    tell_tube(mut s, .Back)
+    tell_tube(mut s, .Back)
+    tell_tube(mut s, .Tube(.Guide))
+    assert s.core.side_compact != compact
+}
+
+priv fn a_short(id: str) -> core.Video { core.Video { id: id.clone(), kind: .Short, title: "Short $id" } }
+
+priv fn shorts_of(ids: Vec<str>, next: str) -> TubeGot { .Page { head: innertube.TubeHead {}, feed: innertube.TubeFeed { items: [a_short(id) for id in ids], next: next.clone() } } }
+
+priv fn on_reels() -> State {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .Shorts })))
+    give(mut s, .Page, shorts_of(["a", "b", "c"], "more"))
+    tell_tube(mut s, .Nothing)
+    s.core.play.status = .Playing
+    s
+}
+
+test "a playlist loads whole, adds up its time and plays from the first to the last" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(Spot { kind: .List, id: "PL1", name: "Long list" })))
+    give(mut s, .Page, page_of(["v$i" for i in 0..90], "more"))
+    assert s.tube.here.loading && s.tube.asks[s.tube.asks.len() - 1].want is .Load(.Token(_))
+    assert s.tube.here.list_facts() == "90 videos  •  3 h 0 min  •  adding up the rest"
+    tell_tube(mut s, .Tube(.Autoplay))
+    tell_tube(mut s, .Tube(.PlayAll(false)))
+    assert s.core.now_id() == "v0" && s.tube.line.len() == 90
+    tell_tube(mut s, .Back)
+    s.tube.here.loading = true
+    give(mut s, .Page, page_of(["w0", "w1"], ""))
+    assert s.tube.here.list_facts() == "92 videos  •  3 h 4 min" && s.tube.line.len() == 92
+    give(mut s, .Watch, watch_of("v0", ["other"]))
+    assert s.core.queue.upcoming(200).len() == 91
+}
+
+test "shuffle keeps every video of the list once" {
+    let list = [a_video("v$i") for i in 0..40]
+    let mixed = mixed_up(list, 12345)
+    let ids = [x.id.clone() for x in mixed]
+    ids.sort()
+    let was = [x.id.clone() for x in list]
+    was.sort()
+    assert ids == was && [x.id.clone() for x in mixed] != [x.id.clone() for x in list]
+}
+
+test "shorts begin by themselves, repeat, and move one at a time" {
+    let s = on_reels()
+    assert s.core.now_id() == "a" && s.screen() == .Watch && s.loops()
+    tell_tube(mut s, .Tube(.Reel(1)))
+    assert s.core.now_id() == "b" && s.loops() && s.tube.here.spot.id == "b"
+    tell_tube(mut s, .Core(.Prev))
+    assert s.core.now_id() == "a"
+    tell_tube(mut s, .Tube(.Reel(-1)))
+    assert s.core.now_id() == "a" && s.back_len() == 1
+}
+
+priv fn State.back_len(s: State) -> u64 { s.tube.back.len() }
+
+test "one turn of the wheel moves one short however long it rolls" {
+    let s = on_reels()
+    s.now_ns = 1_000_000_000
+    for _ in 0u64..6 { tell_tube(mut s, .Tube(.Wheel(30.0))); s.now_ns += 16_000_000 }
+    assert s.core.now_id() == "b"
+    s.now_ns += 400_000_000
+    for _ in 0u64..3 { tell_tube(mut s, .Tube(.Wheel(30.0))); s.now_ns += 16_000_000 }
+    assert s.core.now_id() == "c"
+}
+
+test "a short rests when its page is left and goes on when it is back" {
+    let s = on_reels()
+    tell_tube(mut s, .Tube(.Visit(Spot {})))
+    assert !s.sounding() && s.screen() == .Away
+    tell_tube(mut s, .Tube(.Pip))
+    assert !s.tube.pip
+    tell_tube(mut s, .Back)
+    assert s.sounding() && s.screen() == .Watch && s.core.now_id() == "a"
+    s.wet.seen = false
+    tell_tube(mut s, .Nothing)
+    assert !s.sounding()
+}
+
+test "a short in a channel opens among the shorts of that channel" {
+    let s = on_side()
+    tell_tube(mut s, .Tube(.Visit(channel_spot("UCx", "Maker"))))
+    give(mut s, .Page, shorts_of(["a", "b", "c"], ""))
+    tell_tube(mut s, .Tube(.Open(a_short("b"))))
+    assert s.on_shorts() && s.core.now_id() == "b" && s.tube.here.at == 1
+    tell_tube(mut s, .Tube(.Open(a_video("v1"))))
+    assert s.core.now_id() == "v1" && !s.loops()
+}

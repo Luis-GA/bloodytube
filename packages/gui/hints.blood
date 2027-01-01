@@ -1,0 +1,90 @@
+namespace gui
+
+priv const HINTS_KEPT: u64 = 60
+priv const HINTS_ROWS: u64 = 8
+pub const HINT_ROW: f32 = 38.0
+
+@derive(Copy, Eq)
+pub enum HintMsg { Step(i64), Take(u64), Shut }
+
+pub struct HintNews { pub text: str, pub list: Vec<str> }
+
+pub struct Hints {
+    pub typed: str = ""
+    pub list: Vec<str> = []
+    pub at: i64 = -1
+    pub open: bool = false
+    pub ask: str = ""
+}
+
+pub fn State.asked_text(s: State) -> str { if s.tube.on { s.tube.ask.clone() } else { s.ask.clone() } }
+
+pub fn State.hints_shown(s: State) -> bool { s.hints.open && !s.hints.list.is_empty() && s.head_shown() }
+
+priv fn State.fill_ask(mut s: State, text: str) { if s.tube.on { s.tube.ask = text.clone() } else { s.ask = text.clone() } }
+
+fn State.type_hint(mut s: State, text: str) {
+    s.hints.typed = text.clone()
+    s.hints.at = -1
+    let bare = text.trim()
+    s.hints.open = !bare.is_empty()
+    s.hints.ask = bare
+    if s.hints.ask.is_empty() { s.hints.list = [] }
+}
+
+fn State.shut_hints(mut s: State) {
+    s.hints.open = false
+    s.hints.at = -1
+    s.hints.ask = ""
+}
+
+pub fn State.hear_hints(mut s: State, news: HintNews) {
+    if news.text != s.hints.typed.trim() { return }
+    s.hints.list = [x.clone() for x in news.list if x != news.text]
+    if s.hints.list.len() > HINTS_ROWS { s.hints.list.truncate(HINTS_ROWS) }
+    s.hints.at = -1
+    s.stirs += 1
+}
+
+priv fn State.step_hint(mut s: State, by: i64) {
+    if !s.hints_shown() { return }
+    let n = s.hints.list.len().to_i64() + 1
+    s.hints.at = (s.hints.at + 1 + by + n) % n - 1
+    let text = if s.hints.at < 0 { s.hints.typed.clone() } else { s.hints.list[s.hints.at.to_u64()].clone() }
+    s.fill_ask(text)
+}
+
+fn on_hint(mut s: State, told: HintMsg, mut cmds: ui.Cmds<Msg>) {
+    match told {
+        .Step(by) => s.step_hint(by)
+        .Shut => s.shut_hints()
+        .Take(i) => {
+            if i >= s.hints.list.len() { return }
+            s.fill_ask(s.hints.list[i].clone())
+            cmds.focus(ui.Id.none())
+            cmds.send(.AskNow)
+        }
+    }
+}
+
+priv fn ends_hints(m: Msg) -> bool { m is .AskNow | .ClearAsk | .Escape | .Back | .Ahead | .Go(_) | .Home | .Tube(.Switch) | .Tube(.Visit(_)) | .OpenPalette }
+
+fn State.heed_ask(mut s: State, msg: Msg) -> bool {
+    let shutting = msg is .Escape && s.hints_shown()
+    if msg is .Ask(text) { s.type_hint(text) } else if ends_hints(msg) { s.shut_hints() }
+    shutting
+}
+
+pub fn hints_worker(asks: std.sync.Channel<str>, news: std.sync.Channel<HintNews>, wake: Wake) needs { http.Client, std.os.Libc } {
+    let kept: Map<str, Vec<str>> = Map.new()
+    while (try asks.recv()).ok() is .Some(first) {
+        let waiting: Vec<str> = [move first]
+        let _ = asks.drain(mut waiting)
+        let text = waiting[waiting.len() - 1].clone()
+        let list = if kept.get_view(text) is .Some(known) { [x.clone() for x in known] } else { innertube.fetch_hints(text) }
+        if kept.len() >= HINTS_KEPT { kept = Map.new() }
+        if !list.is_empty() { kept.insert(text.clone(), list.clone()) }
+        let _ = news.try_send(HintNews { text, list })
+        wake.ring()
+    }
+}

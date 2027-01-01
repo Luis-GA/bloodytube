@@ -1,0 +1,141 @@
+namespace gui
+
+priv const AIM: motion.Token = motion.Token { enter: motion.Spring { duration: 0.02, bounce: 0.0 }, exit: motion.Spring { duration: 0.02, bounce: 0.0 } }
+
+pub fn draw(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let _ = v.width()
+    look.drawn()
+    let _ = v.spring("aim", (s.shifts % 2).to_f32(), AIM)
+    let risen = v.spring("stage", if s.staged() { 1.0 } else { 0.0 }, motion.SETTLE)
+    v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BACK)) }) }) { v =>
+        if !s.head_shown() { return draw_theatre(mut v, look, s) }
+        if s.tube.on { draw_tube_pages(mut v, look, s) } else { draw_music_pages(mut v, look, s, risen) }
+        draw_hints(mut v, look, s)
+        draw_aside(mut v, look, s)
+        draw_curtain(mut v, s)
+        if s.core.palette is .Some(p) { draw_palette(mut v, look, s, p) }
+        draw_toast(mut v, s)
+        bind_keys(mut v, s)
+    }
+}
+
+priv fn draw_shield(mut v: ui.View<Msg>) { unseen(mut v, "shield", "Switching sides", bare(), .Nothing) }
+
+priv fn draw_tube_pages(mut v: ui.View<Msg>, look: Covers, s: State) {
+    look.over_edge.set(false)
+    if s.music_shown() > 0.0 {
+        draw_room(mut v, look, s)
+        draw_low(mut v, look, s)
+        draw_shield(mut v)
+    }
+    draw_tube(mut v, look, s)
+    draw_shared_head(mut v, look, s)
+    if !s.laid_out() { draw_nav_blood(mut v, look, s, s.guide_w()) }
+    draw_mini(mut v, look, s)
+    draw_over_player(mut v, look, s)
+    draw_guide_tip(mut v, s)
+}
+
+priv fn draw_music_pages(mut v: ui.View<Msg>, look: Covers, s: State, risen: f32) {
+    if s.tube_shown() > 0.0 {
+        draw_tube(mut v, look, s)
+        draw_shield(mut v)
+    }
+    if risen < 1.0 {
+        draw_room(mut v, look, s)
+        draw_room_edge(mut v, look, s)
+        draw_shared_head(mut v, look, s)
+        if !s.laid_out() { draw_nav_blood(mut v, look, s, s.side_w()) }
+        draw_side_tip(mut v, s)
+    }
+    if risen > 0.0 { draw_stage(mut v, look, s, risen) }
+    draw_low(mut v, look, s)
+}
+
+priv fn draw_low(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.col("low", ui.Box { h: .Fill, justify: .End, style: v.style(ui.Style { opacity: s.music_shown() }) }) { v => draw_bar(mut v, look, s) }
+}
+
+priv fn draw_room(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let part = s.side_at()
+    v.col("all", ui.Box { h: .Fill, pad: pad(std.f32.round(part * SLIDE), 0.0, 0.0, 0.0), style: v.style(ui.Style { opacity: s.music_shown() }) }) { v =>
+        v.row("up", ui.Box { w: px(s.w), h: px(s.main_h()) }) { v => draw_upper(mut v, look, s) }
+    }
+}
+
+priv fn draw_room_edge(mut v: ui.View<Msg>, look: Covers, s: State) {
+    draw_edge(mut v, s)
+    draw_grip(mut v, look, s)
+}
+
+priv fn draw_upper(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let all = stamp([s.stirs, look.rev, bits(s.w), bits(s.h), bits(s.scale), bits(s.side_w())])
+    if s.laid_out() {
+        v.rect("side", ui.Box { w: px(s.side_w()), h: .Fill, style: v.style(ui.Style { bg: .Some(ink(SIDE)) }) })
+    } else if v.begin_memo("side", stamp([all, 1, bits(s.side_off)])) is .Some(g) {
+        draw_side(mut v, look, s)
+        v.end_memo(move g)
+    }
+    if !s.right_alone() { draw_main(mut v, look, s) }
+    if v.begin_memo("right", stamp([all, 2, bits(s.right_off), s.words.verse, bits(s.words.at), bits(s.words.off)])) is .Some(g) {
+        draw_right(mut v, look, s)
+        v.end_memo(move g)
+    }
+}
+
+fn ch(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
+
+priv fn chords() -> Vec<(ui.KeyIn, Msg)> {
+    [
+        (ch('k'), .OpenPalette),
+        (ch('l'), .FocusAsk),
+        (ch('q'), .Core(.Quit)),
+        (ch('['), .Back),
+        (ch(']'), .Ahead),
+        (ch('1'), .Go(.Home)),
+        (ch('2'), .Go(.Liked)),
+        (ch('3'), .Go(.Saved)),
+        (ch('f'), .FullScreen),
+        (.Left, .Core(.Prev)),
+        (.Right, .Core(.Next)),
+        (.Up, .Core(.VolumeBy(5))),
+        (.Down, .Core(.VolumeBy(-5))),
+    ]
+}
+
+fn key_of(chosen: str, usual: u8) -> ui.KeyIn { if chosen.len() == 1 { ch(std.text.lower(chosen).byte(0)) } else { ch(usual) } }
+
+priv fn plain_keys(s: State) -> Vec<(ui.KeyIn, Msg)> {
+    let k = s.prefs.keys
+    [
+        (.Space, .Core(.TogglePlay)),
+        (.Left, .Core(.SeekBy(-s.prefs.skip_seconds.to_i64()))),
+        (.Right, .Core(.SeekBy(s.prefs.skip_seconds.to_i64()))),
+        (.Up, .Move(-1)),
+        (.Down, .Move(1)),
+        (.Enter, .Enter),
+        (key_of(k.search, '/'), .FocusAsk),
+        (key_of(k.next, 'n'), .Core(.Next)),
+        (key_of(k.previous, 'p'), .Core(.Prev)),
+        (key_of(k.shuffle, 's'), .Core(.ToggleShuffle)),
+        (key_of(k.repeat, 'r'), .Core(.CycleRepeat)),
+        (key_of(k.mute, 'm'), .Core(.ToggleMute)),
+        (key_of(k.like, 'f'), .Core(.ToggleLikeNow)),
+        (key_of(k.sidebar, 'b'), .Fold),
+        (key_of(k.big_view, 'i'), .Stage),
+        (key_of(k.lyrics, 'l'), s.words_press()),
+        (key_of(k.queue, 'q'), s.list_press()),
+        (key_of(k.video, 'v'), .Film(!s.films())),
+        (key_of(k.wide_video, 'w'), .Broad),
+        (key_of(k.switch_side, 'y'), .Tube(.Switch)),
+    ]
+}
+
+fn bind_keys(mut v: ui.View<Msg>, s: State) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    if s.tube.on { return bind_tube_keys(mut v, s) }
+    let mods = if on_mac() { ui.Mods { cmd: true } } else { ui.Mods { ctrl: true } }
+    for (key, msg) in chords() { v.key(key, mods, msg.clone()) }
+    if s.core.palette is .Some(_) { return }
+    for (key, msg) in plain_keys(s) { v.key(key, ui.Mods {}, msg.clone()) }
+}

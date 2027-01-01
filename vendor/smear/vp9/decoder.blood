@@ -1,0 +1,819 @@
+/// The decoder as others use it. One thread asks for pictures one after the other, and as many as it likes decode them:
+///
+///     let crew = vp9.Crew.new()
+///     let v = vp9.Video.new(move packets, vp9.Options { threads: 4 })
+///     scope {
+///         ... fork { crew.work(data) } four times ...
+///         while v.next(crew, data)? is .Some(f) {
+///             ... f.write(mut out) ...
+///             crew.give_back(move f)
+///         }
+///         crew.stop()
+///     }
+///     v.close(crew)
+///     crew.close()
+///
+/// vp9.cli shows it in full. With `threads: 1` nobody has to be started: [[Video.next]] decodes by itself. What comes out never
+/// depends on the number of threads.
+namespace vp9
+
+pub struct Options {
+    /// How many threads run [[Crew.work]]; with 1 none does.
+    pub threads: u64 = 1
+}
+
+/// A picture to show; [[Frame.write]] gives its samples. It has to go back with [[Crew.give_back]].
+pub struct Frame {
+    priv picture: std.sync.Shared<Store>
+    pub shape: Shape
+    /// When it is shown, in units of [[Video.timescale]].
+    pub time: Option<i64>
+}
+
+/// One picture to decode, with all that it needs from others. It is shared by the threads that work on it.
+pub struct Job {
+    /// Counts all pictures in decoding order.
+    id: u64
+    h: Header
+    shape: Shape
+    /// How much the probabilities of coefficients follow the counts.
+    most: u64
+    refs: Refs
+    own: std.sync.Shared<Store>
+    script: std.sync.Shared<Script>
+    /// Whose probabilities it starts with, or none for those of the specification.
+    context: Option<std.sync.Shared<Script>>
+    /// The picture before, if vectors are guessed from it.
+    past: Option<std.sync.Shared<Script>>
+    /// The picture that gave the segments that hold until now.
+    map: Option<std.sync.Shared<Script>>
+    setup: std.sync.Mutex<Option<Setup>>
+}
+
+/// What the second header gives, and where each tile's data are.
+pub struct Setup { probs: Probs, choice: Choice, tiles: Vec<(u64, u64)> }
+
+/// A column of tiles to read.
+pub struct Task { job: std.sync.Shared<Job>, id: u64, tile: u64 }
+
+/// A picture that is being painted, or waits for it.
+pub struct Easel {
+    job: std.sync.Shared<Job>
+    id: u64
+    /// The next row of superblocks.
+    row: u64 = 0
+    good: bool = true
+    /// None before the first row.
+    worker: Option<std.sync.Shared<std.sync.Mutex<Worker>>> = .None
+}
+
+/// What there is to do. Reading comes first, because the next picture often has to wait for it, and older pictures come before newer
+/// ones. A picture is painted row by row, and a row only when everything it needs is there; otherwise it goes back to the board and
+/// the thread takes something else. So nobody waits while there is work.
+pub struct Board {
+    reads: Vec<Task> = Vec.new_linear()
+    paints: Vec<Easel> = Vec.new_linear()
+    /// The numbers of all pictures that are not finished.
+    open: Vec<u64> = []
+}
+
+/// Whether the next step of the picture can be done now.
+pub fn Easel.can_go(e: Easel) -> bool {
+    e.job.with { j =>
+        j.script.with { s =>
+            if e.row >= j.h.high || !e.good {
+                s.whole.load(.Acquire)
+            } else {
+                let all_there = true
+                let needs: [u64; 3] = [0; 3]
+                for t in 0..s.ready.len() {
+                    if s.ready[t].load(.Acquire) <= e.row { all_there = false }
+                    let x = s.needs[t * s.high + e.row].load(.Relaxed)
+                    for i in 0..3 { needs[i] = std.num.max(needs[i], (x >> (16 * i)) & 0xFFFF) }
+                }
+                if all_there {
+                    for i in 0..j.refs.stores.len() { if !j.refs.stores[i].with({ r => r.ready.load(.Acquire) >= std.num.min(needs[i], r.shape.high) }) { all_there = false } }
+                }
+                all_there
+            }
+        }
+    }
+}
+
+/// Whether a thread could take something.
+pub fn Board.has_work(b: Board) -> bool {
+    if !b.reads.is_empty() { return true }
+    for e in b.paints { if e.can_go() { return true } }
+    false
+}
+
+/// A decoded picture and what is wrong with it.
+pub struct Done { id: u64, damage: Option<str> = .None }
+
+/// What the threads share.
+pub struct Crew {
+    /// An entry wakes a thread. Whoever makes something possible sends one if somebody sleeps, see [[Crew.nudge]].
+    priv calls: std.sync.Channel<u64>
+    priv board: std.sync.Mutex<Board>
+    /// How many threads sleep or are about to.
+    priv idle: std.sync.Atomic<u64>
+    priv workers: std.sync.Mutex<Vec<std.sync.Shared<std.sync.Mutex<Worker>>>>
+    /// The number of the oldest picture that is not finished.
+    priv turn: std.sync.Atomic<u64>
+    priv done: std.sync.Channel<Done>
+    /// Pictures that wait until others are read.
+    priv waiting: std.sync.Mutex<Vec<std.sync.Shared<Job>>>
+    priv shelf: Shelf
+    priv drawer: Drawer
+    /// Whether nobody wants more pictures.
+    priv over: std.sync.Atomic<bool>
+}
+
+/// A picture to show, once so many pictures are decoded.
+priv struct Turn { after: u64, picture: std.sync.Shared<Store>, time: Option<i64>, hidden: bool }
+
+pub struct Video {
+    pub packets: Packets
+    /// The next packet, and the pictures of the present one that are left, the last first.
+    priv packet: u64 = 0
+    priv parts: Vec<(u64, u64)> = []
+    priv planner: Planner = Planner {}
+    /// For decoding without other threads.
+    priv tile: Tile
+    priv threads: u64
+    /// What to show, in order; `given` tells how much of it is given out.
+    priv shown: Vec<Option<Turn>> = Vec.new_linear()
+    priv given: u64 = 0
+    /// The last picture to show in the present packet. Only that one is given out, as libvpx does: a packet with several layers
+    /// of a video shows the largest.
+    priv last_turn: Option<Turn> = .None
+    /// The packet of the picture that is planned now.
+    priv present: Packet = Packet { from: 0, len: 0 }
+    /// How many pictures are being decoded or wait for it.
+    priv flying: u64 = 0
+    /// All pictures with smaller numbers are decoded; `beyond` are those after it that are, too.
+    priv whole: u64 = 0
+    priv beyond: Vec<u64> = []
+    /// Whether all packets are read.
+    priv over: bool = false
+    /// What is wrong with the stream, told when all pictures before it are given out.
+    priv trouble: Option<str> = .None
+    /// The first damaged picture and why; what was shown after it is not given out.
+    priv damaged: Option<(u64, str)> = .None
+}
+
+/// What later pictures take over from earlier ones.
+pub struct Planner {
+    priv before: Before = Before {}
+    priv slots: Vec<Option<std.sync.Shared<Store>>> = Vec.new_linear()
+    /// The four places for probabilities; none is as at the start.
+    priv contexts: Vec<Option<std.sync.Shared<Script>>> = Vec.new_linear()
+    priv map: Option<std.sync.Shared<Script>> = .None
+    priv last: Option<std.sync.Shared<Script>> = .None
+    priv last_width: u64 = 0
+    priv last_height: u64 = 0
+    priv last_shown: bool = false
+    priv last_key: bool = false
+    priv next_id: u64 = 0
+}
+
+pub fn Crew.new() -> Crew {
+    Crew {
+        calls: std.sync.Channel.unbounded(), board: std.sync.Mutex.new(Board {}), turn: std.sync.Atomic.new(0u64), idle: std.sync.Atomic.new(0u64),
+        workers: std.sync.Mutex.new(Vec.new_linear()),
+        done: std.sync.Channel.unbounded(), waiting: std.sync.Mutex.new(Vec.new_linear()), shelf: Shelf.new(), drawer: Drawer.new(),
+        over: std.sync.Atomic.new(false),
+    }
+}
+
+/// Works until [[Crew.stop]]; for a thread of its own.
+pub fn Crew.work(c: Crew, data: [u8]) {
+    let t = Tile.new()
+    while !c.over.load(.Relaxed) {
+        if c.one_task(mut t, data) { continue }
+        // Whoever makes something possible after this sees that somebody sleeps; what became possible before is seen here.
+        let _ = c.idle.fetch_add(1, .SeqCst)
+        let go_on = c.board.with({ mut b => b.has_work() }) || (try c.calls.recv()) is .Ok(_)
+        let _ = c.idle.fetch_sub(1, .SeqCst)
+        if !go_on { break }
+    }
+    t.close()
+}
+
+/// Wakes a thread if one sleeps and there is something to do.
+pub fn Crew.nudge(c: Crew) {
+    // A plain load could happen before the change that this call is about.
+    if c.idle.fetch_add(0, .SeqCst) == 0 { return }
+    if c.board.with({ mut b => b.has_work() }) { let _ = c.calls.send(0) }
+}
+
+pub fn Crew.take_read(c: Crew) -> Option<Task> {
+    c.board.with { mut b =>
+        let first: u64 = 0
+        for i in 1..std.num.max(b.reads.len(), 1) { if b.reads[i].id < b.reads[first].id { first = i } }
+        (try b.reads.remove(first)).ok()
+    }
+}
+
+pub fn Crew.take_easel(c: Crew) -> Option<Easel> {
+    c.board.with { mut b =>
+        let i: u64 = 0
+        while i < b.paints.len() && !b.paints[i].can_go() { i += 1 }
+        (try b.paints.remove(i)).ok()
+    }
+}
+
+/// Does something that there is to do. False when there is nothing.
+pub fn Crew.one_task(c: Crew, mut t: Tile, data: [u8]) -> bool {
+    if c.over.load(.Relaxed) { return false }
+    let read = c.take_read()
+    if move read is .Some(task) {
+        c.nudge()
+        let Task { job, tile, .. } = move task
+        job.with { j => c.read(j, tile, mut t, data) }
+        drop_job(c.shelf, c.drawer, move job)
+        return true
+    }
+    let easel = c.take_easel()
+    let .Some(e) = move easel else { return false }
+    c.nudge()
+    let done = c.paint(mut e)
+    if move done is .Some(d) {
+        let Easel { job, id, worker, .. } = move e
+        drop_job(c.shelf, c.drawer, move job)
+        if move worker is .Some(w) { c.workers.with { mut l => l.push_linear(move w) } }
+        c.board.with { mut b =>
+            b.open.retain { x => x != id }
+            let oldest: u64 = 0xFFFF_FFFF_FFFF
+            for x in b.open { oldest = std.num.min(oldest, x) }
+            c.turn.store(oldest, .Release)
+        }
+        let _ = c.done.send(move d)
+        c.advance(data)
+    } else {
+        c.board.with { mut b =>
+            b.paints.push_linear(move e)
+            // Back to its place in decoding order.
+            let at = b.paints.len() - 1
+            while at > 0 && b.paints[at - 1].id > b.paints[at].id {
+                b.paints.swap(at - 1, at)
+                at -= 1
+            }
+        }
+        c.nudge()
+    }
+    true
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with what they do.
+pub fn Crew.stop(c: Crew) {
+    c.over.store(true, .Relaxed)
+    c.calls.close()
+}
+
+/// Lets the decoder use the memory of a picture again.
+pub fn Crew.give_back(c: Crew, move f: Frame) {
+    let Frame { picture, .. } = move f
+    c.shelf.drop_store(move picture)
+}
+
+/// Gives a share of a job back.
+priv fn drop_job(shelf: Shelf, drawer: Drawer, move h: std.sync.Shared<Job>) {
+    h.release_with { move j =>
+        let Job { refs, own, script, context, past, map, setup, .. } = move j
+        let Refs { stores } = move refs
+        stores.drain_with { move s => shelf.drop_store(move s) }
+        shelf.drop_store(move own)
+        drawer.drop_script(move script)
+        if move context is .Some(s) { drawer.drop_script(move s) }
+        if move past is .Some(s) { drawer.drop_script(move s) }
+        if move map is .Some(s) { drawer.drop_script(move s) }
+        let _ = std.sync.Mutex.into_inner(move setup)
+    }
+}
+
+priv fn drop_task(shelf: Shelf, drawer: Drawer, move t: Task) {
+    let Task { job, .. } = move t
+    drop_job(shelf, drawer, move job)
+}
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { calls, board, done, waiting, workers, shelf, drawer, .. } = move c
+    calls.release()
+    let Board { reads, paints, .. } = std.sync.Mutex.into_inner(move board)
+    reads.drain_with { move t => drop_task(shelf, drawer, move t) }
+    paints.drain_with { move e =>
+        let Easel { job, worker, .. } = move e
+        drop_job(shelf, drawer, move job)
+        if move worker is .Some(w) { w.release_mutex_with { move x => x.close() } }
+    }
+    let idle = std.sync.Mutex.into_inner(move workers)
+    idle.drain_with { move w => w.release_mutex_with { move x => x.close() } }
+    done.release()
+    let rest = std.sync.Mutex.into_inner(move waiting)
+    rest.drain_with { move j => drop_job(shelf, drawer, move j) }
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+    drawer.close()
+}
+
+// --- Reading ---
+
+/// Whether everything is there that reading the picture needs from others.
+pub fn Job.can_start(j: Job) -> bool {
+    if j.context is .Some(s) { if !s.with({ x => x.has_probs.load(.Acquire) }) { return false } }
+    if j.past is .Some(s) { if !s.with({ x => x.whole.load(.Acquire) }) { return false } }
+    if j.map is .Some(s) { if !s.with({ x => x.whole.load(.Acquire) }) { return false } }
+    true
+}
+
+/// Takes a new picture.
+pub fn Crew.admit(c: Crew, move j: std.sync.Shared<Job>, data: [u8]) {
+    let id = j.with { x => x.id }
+    let easel = Easel { id, job: j.share() }
+    c.board.with { mut b =>
+        if b.open.is_empty() { c.turn.store(id, .Release) }
+        b.open.push(id)
+        b.paints.push_linear(move easel)
+    }
+    c.waiting.with { mut l => l.push_linear(move j) }
+    c.advance(data)
+}
+
+/// Starts all waiting pictures that can start. Everybody calls it who has made something that others may wait for.
+pub fn Crew.advance(c: Crew, data: [u8]) {
+    loop {
+        let next = c.waiting.with { mut l =>
+            let found: Option<u64> = .None
+            // The oldest picture may always start: only painting makes room.
+            let room = c.drawer.out.load(.Relaxed) < MOST_OUT
+            let turn = c.turn.load(.Acquire)
+            for i in 0..l.len() { if found is .None && l[i].with({ j => (room || j.id == turn) && j.can_start() }) { found = .Some(i) } }
+            if found is .Some(i) { (try l.swap_remove(i)).ok() } else { Option<std.sync.Shared<Job>>.None }
+        }
+        let .Some(job) = move next else { return }
+        let (id, tiles) = job.with { j => (j.id, c.begin(j, data)) }
+        c.board.with { mut b => for t in 0..tiles { b.reads.push_linear(Task { job: job.share(), id, tile: t }) } }
+        drop_job(c.shelf, c.drawer, move job)
+        c.nudge()
+    }
+}
+
+/// Reads the second header and finds the tiles. Returns how many columns of tiles there are to read; none after a fault.
+pub fn Crew.begin(c: Crew, j: Job, data: [u8]) -> u64 {
+    let probs = j.start_probs()
+    let r = try {
+        let choice = probs.read(j.h, data, j.h.from, j.h.middle)?
+        let tiles = find_tiles(j.h, data)?
+        (choice, tiles)
+    }
+    let columns = 1u64 << j.h.tile_cols
+    match r {
+        .Ok((choice, tiles)) => {
+            // Without adaptation the next picture can start at once.
+            if j.h.settled { j.script.with { s => s.leave_probs(probs) } }
+            let _ = j.setup.with { mut v => std.mem.replace(mut v, .Some(Setup { probs, choice, tiles: tiles.clone() })) }
+            columns
+        }
+        .Err(Bad { why }) => {
+            j.script.with { s =>
+                s.blame(0, why)
+                for t in 0..columns { s.stop(t) }
+                s.leave_probs(probs)
+                s.end()
+            }
+            0
+        }
+    }
+}
+
+pub fn Job.start_probs(j: Job) -> Probs {
+    if j.context is .Some(s) {
+        let old = s.with { x => x.probs.with { mut v => if v is .Some(p) { Option<Probs>.Some(p) } else { Option<Probs>.None } } }
+        if old is .Some(p) { return p }
+    }
+    Probs.start()
+}
+
+/// Clause 6.4: where the data of each tile are.
+priv fn find_tiles(h: Header, d: [u8]) -> Vec<(u64, u64)> fails { Bad } {
+    let n = 1u64 << (h.tile_cols + h.tile_rows)
+    let out: Vec<(u64, u64)> = []
+    let at = h.middle
+    for i in 0..n {
+        let len = h.end - at
+        if i + 1 < n {
+            if len < 4 { fail Bad { why: "it ends too early" } }
+            let size = std.bytes.load_u32_be(d, at).to_u64()
+            at += 4
+            if size > len - 4 { fail Bad { why: "a tile is longer than the picture's data" } }
+            len = size
+        }
+        out.push((at, at + len))
+        at += len
+    }
+    out
+}
+
+/// Reads one column of tiles, from the top of the picture to the bottom.
+pub fn Crew.read(c: Crew, j: Job, column: u64, mut t: Tile, data: [u8]) {
+    let h = j.h
+    let (first, last) = (tile_start(column, h.cols, h.tile_cols), tile_start(column + 1, h.cols, h.tile_cols))
+    let tiles: Vec<(u64, u64)> = []
+    let ready = j.setup.with { mut v =>
+        if v is .Some(s) {
+            t.begin(h, s.probs, s.choice, first, last)
+            tiles = s.tiles.clone()
+            true
+        } else { false }
+    }
+    t.usable = 0
+    for i in 0..j.refs.stores.len() { if j.refs.stores[i].with({ s => h.can_use(s.shape.width, s.shape.height) }) { t.usable |= 2u64 << i } }
+    t.scaled = 0
+    for i in 0..j.refs.stores.len() { if !j.refs.same_size(i, j.shape) { t.scaled |= 2u64 << i } }
+    t.take_old(j)
+    t.field = c.drawer.field(first, last, h.rows, h.segments.on && h.segments.update_map)
+    // Blocks of a picture without references note no motion, and the memory still has that of an older picture.
+    if h.intra { std.slice.fill(mut t.field.refs, 0) }
+    j.script.with { s =>
+        let why = ""
+        if ready {
+            for r in 0..1u64 << h.tile_rows {
+                if why != "" || c.over.load(.Relaxed) { break }
+                let (from, end) = tiles[(r << h.tile_cols) + column]
+                why = t.read_tile(data, from, end, tile_start(r, h.rows, h.tile_rows), tile_start(r + 1, h.rows, h.tile_rows), s, column, c)
+            }
+        }
+        if why != "" { s.blame(column, why) }
+        s.stop(column)
+        let f = std.sync.Shared.new(std.mem.replace(mut t.field, Field {}))
+        let none = s.fields[column].with { mut v => std.mem.replace(mut v, .Some(move f)) }
+        if move none is .Some(x) { c.drawer.drop_field(move x) }
+        if t.counting {
+            s.counts.with { mut v =>
+                let all = std.mem.replace(mut t.counts, Counts {})
+                if v is .Some(others) { all.add(others) }
+                v = .Some(move all)
+            }
+        }
+        if s.left.fetch_sub(1, .AcqRel) == 1 {
+            if !h.settled { j.adapt(s) }
+            s.end()
+        }
+    }
+    t.drop_old(c.drawer)
+    c.advance(data)
+}
+
+/// Clause 6.1.2: what the next picture starts with after this one's symbols were counted.
+pub fn Job.adapt(j: Job, s: Script) {
+    let old = j.start_probs()
+    let setup = j.setup.with { mut v => if v is .Some(x) { Option<(Probs, Choice)>.Some((x.probs, x.choice)) } else { Option<(Probs, Choice)>.None } }
+    if setup is .Some((now, choice)) {
+        s.counts.with { mut v =>
+            if v is .Some(counts) {
+                old.adapt_coefs(counts, j.most)
+                if j.h.intra {
+                    old.tx = now.tx
+                    old.skip = now.skip
+                } else {
+                    old.adapt_rest(counts, j.h, choice.tx_mode)
+                }
+            }
+        }
+    }
+    s.leave_probs(old)
+}
+
+/// Reads the rows `from_row` to `to_row` of a tile and hands over their leaves. Returns what is wrong, or nothing.
+pub fn Tile.read_tile(mut t: Tile, data: [u8], from: u64, end: u64, from_row: u64, to_row: u64, s: Script, column: u64, c: Crew) -> str {
+    match try Arith.new(data, from, end) {
+        .Ok(a) => { t.a = a }
+        .Err(Bad { why }) => return why.clone()
+    }
+    let row = from_row
+    while row < to_row {
+        t.leaf = c.drawer.leaf()
+        t.read_row(data, row)
+        if t.fault { return "a block has settings that are not allowed" }
+        if t.a.beyond() { return "a tile ends too early" }
+        // Only for the last tile, as libvpx does it: there the rest would be taken for another picture.
+        if row + 8 >= to_row && end == t.h.end && !t.a.ends_clean(data) { return "it has more data than its blocks need" }
+        s.publish(column, row / 8, std.mem.replace(mut t.leaf, Leaf {}), t.needs[0] | (t.needs[1] << 16) | (t.needs[2] << 32), c.drawer)
+        c.nudge()
+        row += 8
+    }
+    ""
+}
+
+/// Takes shares of the fields that this column needs from earlier pictures.
+pub fn Tile.take_old(mut t: Tile, j: Job) {
+    t.old_at = 0
+    if j.past is .Some(s) { s.with { x => for i in 0..x.fields.len() { if x.field(i) is .Some(f) { t.old_fields.push(move f) } } } }
+    if j.map is .Some(s) { s.with { x => for i in 0..x.fields.len() { if x.field(i) is .Some(f) { t.old_segments.push(move f) } } } }
+}
+
+pub fn Tile.drop_old(mut t: Tile, drawer: Drawer) {
+    while (try t.old_fields.pop_linear()).ok() is .Some(f) { drawer.drop_field(move f) }
+    while (try t.old_segments.pop_linear()).ok() is .Some(f) { drawer.drop_field(move f) }
+}
+
+// --- Painting ---
+
+/// Paints row after row as long as everything is there. Returns the picture's result when it is finished, or none when it has to wait.
+pub fn Crew.paint(c: Crew, mut e: Easel) -> Option<Done> {
+    if e.worker is .None {
+        let used = c.workers.with { mut l => (try l.pop_linear()).ok() }
+        let none = std.mem.replace(mut e.worker, .Some(if move used is .Some(w) { move w } else { std.sync.Shared.new_mutex(Worker.new()) }))
+        if move none is .Some(w) { w.release_mutex_with { move x => x.close() } }
+    }
+    let high = e.job.with { j => j.h.high }
+    while !c.over.load(.Relaxed) && e.can_go() {
+        if e.row >= high || !e.good { return .Some(c.finish(e)) }
+        let row = e.row
+        let good = e.job.with { j =>
+            if e.worker is .Some(shared) {
+                shared.with_mutex { mut w =>
+                    if row == 0 { w.begin(j.h, j.shape) }
+                    w.paint_row(j, c.shelf, c.drawer, row)
+                }
+            } else { false }
+        }
+        e.good = good
+        e.row += 1
+        // Also after a failure: others may wait for this picture.
+        if !good || e.row == high { e.job.with { j => j.own.with { own => own.finish() } } }
+        c.nudge()
+    }
+    .None
+}
+
+/// The result of a picture whose painting has ended and that is read to the end.
+pub fn Crew.finish(c: Crew, e: Easel) -> Done {
+    if e.worker is .Some(shared) { shared.with_mutex { mut w => w.let_go(c.shelf) } }
+    let why = e.job.with { j => j.script.with { s => s.fault.with { mut v => if v is .Some((_, x)) { Option<str>.Some(x.clone()) } else { Option<str>.None } } } }
+    let done = Done { id: e.id }
+    if why is .Some(x) { done.damage = .Some(x.clone()) } else if !e.good { done.damage = .Some("a block refers to samples that are not there") }
+    move done
+}
+
+// --- The order of things ---
+
+pub fn Planner.close(move p: Planner, c: Crew) {
+    let Planner { slots, contexts, map, last, .. } = move p
+    slots.drain_with { move s => if move s is .Some(h) { c.shelf.drop_store(move h) } }
+    contexts.drain_with { move s => if move s is .Some(h) { c.drawer.drop_script(move h) } }
+    if move map is .Some(h) { c.drawer.drop_script(move h) }
+    if move last is .Some(h) { c.drawer.drop_script(move h) }
+}
+
+/// Puts a script, or none, into a place and gives back what was there.
+priv fn put_script(mut place: Option<std.sync.Shared<Script>>, move new: Option<std.sync.Shared<Script>>, drawer: Drawer) {
+    let old = std.mem.replace(mut place, move new)
+    if move old is .Some(h) { drawer.drop_script(move h) }
+}
+
+priv fn share_of(place: Option<std.sync.Shared<Script>>) -> Option<std.sync.Shared<Script>> {
+    match place { .Some(h) => .Some(h.share()), .None => .None }
+}
+
+/// Makes a job of a header and notes what later pictures take over (clauses 7.2, 7.2.6 and 8.10).
+pub fn Planner.plan(mut p: Planner, h: Header, c: Crew) -> Job {
+    while p.slots.len() < 8 { p.slots.push(.None) }
+    while p.contexts.len() < 4 { p.contexts.push(.None) }
+    let drawer: view Drawer = c.drawer
+    let shape = Shape { width: h.width, height: h.height, depth: h.form.depth, stride: h.wide * 64, high: h.high }
+    let same_size = h.width == p.last_width && h.height == p.last_height
+    if h.intra || h.resilient || !same_size { put_script(mut p.map, .None, drawer) }
+    if h.resets == 2 { for i in 0..4 { put_script(mut p.contexts[i], .None, drawer) } }
+    if h.resets == 1 { put_script(mut p.contexts[h.reset_place], .None, drawer) }
+    let refs = Refs {}
+    if !h.intra { for i in h.refs { if p.slots[i] is .Some(s) { refs.stores.push(s.share()) } } }
+    let script = std.sync.Shared.new(Script.new(h.high, 1u64 << h.tile_cols))
+    let own = std.sync.Shared.new(Store.new(shape))
+    let past: Option<std.sync.Shared<Script>> = if same_size && p.last_shown && !h.resilient && !h.intra { share_of(p.last) } else { .None }
+    let map: Option<std.sync.Shared<Script>> = if h.segments.on { share_of(p.map) } else { .None }
+    let j = Job {
+        id: p.next_id, h, shape, most: if !h.intra && p.last_key { 128 } else { 112 }, refs: move refs, own: move own, script: move script,
+        context: share_of(p.contexts[h.place]), past: move past, map: move map, setup: std.sync.Mutex.new(.None),
+    }
+    if h.keeps { put_script(mut p.contexts[h.place], .Some(j.script.share()), drawer) }
+    if h.segments.on && h.segments.update_map { put_script(mut p.map, .Some(j.script.share()), drawer) }
+    put_script(mut p.last, .Some(j.script.share()), drawer)
+    for i in 0..8 {
+        if (h.replaces >> i) & 1 == 0 { continue }
+        let old = std.mem.replace(mut p.slots[i], .Some(j.own.share()))
+        if move old is .Some(s) { c.shelf.drop_store(move s) }
+        p.before.widths[i] = h.width
+        p.before.heights[i] = h.height
+        p.before.forms[i] = h.form
+    }
+    p.before.segments = h.segments
+    p.before.deltas = h.deltas
+    p.last_width = h.width
+    p.last_height = h.height
+    p.last_shown = h.shown
+    p.last_key = h.key
+    p.next_id += 1
+    move j
+}
+
+/// A share of reference `k`.
+pub fn Planner.slot(p: Planner, k: u64) -> Option<std.sync.Shared<Store>> {
+    if k < p.slots.len() { if p.slots[k] is .Some(s) { return .Some(s.share()) } }
+    .None
+}
+
+pub fn Planner.forget(mut p: Planner, c: Crew) {
+    let old = std.mem.replace(mut p, Planner { next_id: p.next_id })
+    old.close(c)
+}
+
+pub fn Video.new(move packets: Packets, o: Options) -> Video {
+    Video { packets: move packets, tile: Tile.new(), threads: std.num.clamp(o.threads, 1, 256) }
+}
+
+pub fn Video.close(move v: Video, c: Crew) {
+    let Video { planner, tile, shown, last_turn, .. } = move v
+    drop_turn(c.shelf, move last_turn)
+    shown.drain_with { move s => drop_turn(c.shelf, move s) }
+    planner.close(c)
+    tile.close()
+}
+
+priv fn drop_turn(shelf: Shelf, move s: Option<Turn>) {
+    if move s is .Some(x) {
+        let Turn { picture, .. } = move x
+        shelf.drop_store(move picture)
+    }
+}
+
+/// How many units of time a second has, when the file says so.
+pub fn Video.timescale(v: Video) -> Option<u64> { v.packets.timescale }
+
+/// The most samples of luma that pictures in work may have together: 24 pictures of 3840 x 2160.
+priv const MOST_AHEAD: u64 = 200_000_000
+
+/// The next picture in the order of showing. `data` is the whole file, the same in every call.
+pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } {
+    // Enough work for all threads, but only so many pictures that their number stays small.
+    let most = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
+    loop {
+        // Fewer of very large ones.
+        let ahead = if most == 1 { 1 } else { std.num.min(most, std.num.max(MOST_AHEAD / std.num.max(v.planner.last_width * v.planner.last_height, 1), 2)) }
+        while c.done.try_recv().ok() is .Some(d) { v.take(d) }
+        while !v.over && v.flying < ahead && v.shown.len() - v.given < ahead { v.plan(c, data) }
+        if v.given == v.shown.len() {
+            if !v.over && v.flying < ahead { continue }
+            if v.flying > 0 {
+                v.wait(c, data)
+                continue
+            }
+            if v.damaged is .Some((_, why)) { fail Bad { why: why.clone() } }
+            if v.trouble is .Some(why) { fail Bad { why: why.clone() } }
+            return .None
+        }
+        let after = if v.shown[v.given] is .Some(s) { s.after } else { 0 }
+        // Whether an earlier picture is damaged is known only when all earlier ones are done.
+        if v.whole < after {
+            v.wait(c, data)
+            continue
+        }
+        if v.damaged is .Some((k, why)) { if after > k { fail Bad { why: why.clone() } } }
+        let next = std.mem.take(mut v.shown[v.given])
+        v.given += 1
+        if v.given > 256 { v.tidy(c.shelf) }
+        let .Some(s) = move next else { continue }
+        let Turn { picture, time, hidden, .. } = move s
+        if hidden {
+            c.shelf.drop_store(move picture)
+            continue
+        }
+        let shape = picture.with { x => x.shape }
+        return .Some(Frame { picture: move picture, shape, time })
+    }
+}
+
+/// Removes the pictures that are given out from the list.
+pub fn Video.tidy(mut v: Video, shelf: Shelf) {
+    let old: Vec<Option<Turn>> = Vec.new_linear()
+    std.mem.swap(mut v.shown, mut old)
+    old.drain_with { move s => if s is .Some(_) { v.shown.push_linear(move s) } else { drop_turn(shelf, move s) } }
+    v.given = 0
+}
+
+/// Waits for a picture to be decoded, or does the next task if there are no other threads.
+pub fn Video.wait(mut v: Video, c: Crew, data: [u8]) {
+    if v.threads == 1 {
+        let _ = c.one_task(mut v.tile, data)
+        return
+    }
+    let r = (try c.done.recv()).ok()
+    if r is .Some(d) { v.take(d) }
+}
+
+/// Notes a decoded picture.
+pub fn Video.take(mut v: Video, d: Done) {
+    v.flying -= 1
+    if d.damage is .Some(why) {
+        let first = if v.damaged is .Some((k, _)) { d.id < k } else { true }
+        if first { v.damaged = .Some((d.id, "picture ${d.id} is damaged: $why")) }
+    }
+    v.beyond.push(d.id)
+    while v.beyond.find_index({ x => x == v.whole }) is .Some(i) {
+        let _ = try v.beyond.swap_remove(i)
+        v.whole += 1
+    }
+}
+
+/// Goes one picture further in the stream and gives it to the threads.
+pub fn Video.plan(mut v: Video, c: Crew, data: [u8]) {
+    let r = try v.plan_next(c, data)
+    if r is .Err(Bad { why }) {
+        v.over = true
+        v.trouble = .Some("picture ${v.planner.next_id} is damaged or not supported: $why")
+    }
+}
+
+pub fn Video.plan_next(mut v: Video, c: Crew, data: [u8]) fails { Bad } {
+    while v.parts.is_empty() {
+        if v.packet >= v.packets.list.len() {
+            v.over = true
+            return
+        }
+        let p = v.packets.list[v.packet]
+        v.packet += 1
+        if p.anew { v.planner.forget(c) }
+        v.parts = pictures_of(data, p)?
+        v.parts.reverse()
+        v.present = p
+    }
+    let .Some((from, end)) = (try v.parts.pop()).ok() else { return }
+    let after = v.planner.next_id
+    match read_header(data, from, end, v.planner.before)? {
+        .Again(k) => {
+            let .Some(picture) = v.planner.slot(k) else { fail Bad { why: "it shows a picture that is missing" } }
+            v.present_turn(c.shelf, Turn { after, picture: move picture, time: v.present.time, hidden: v.present.hidden })
+        }
+        .Decode(h) => {
+            let j = v.planner.plan(h, c)
+            if h.shown { v.present_turn(c.shelf, Turn { after: after + 1, picture: j.own.share(), time: v.present.time, hidden: v.present.hidden }) }
+            v.flying += 1
+            c.admit(std.sync.Shared.new(move j), data)
+        }
+    }
+    if v.parts.is_empty() {
+        let turn = std.mem.replace(mut v.last_turn, .None)
+        if turn is .Some(_) { v.shown.push_linear(move turn) } else { drop_turn(c.shelf, move turn) }
+    }
+}
+
+/// Makes a picture the one that the present packet shows.
+pub fn Video.present_turn(mut v: Video, shelf: Shelf, move t: Turn) {
+    let old = std.mem.replace(mut v.last_turn, .Some(move t))
+    drop_turn(shelf, move old)
+}
+
+// --- Giving out ---
+
+/// Appends the picture to `out`: luma, Cb and Cr one after the other, with two bytes for each sample if it has more than 8 bits.
+pub fn Frame.write(f: Frame, mut out: std.bytes.Bytes) { for i in 0..f.pieces() { f.with_piece(i) { x => out.push_bytes(x) } } }
+
+/// How many pieces [[Frame.with_piece]] can give. One after the other they are the whole picture.
+pub fn Frame.pieces(f: Frame) -> u64 { 3 * f.shape.high }
+
+/// Whether the rows of the picture lie in memory without gaps, so that [[Frame.look_at]] works.
+pub fn Frame.whole_rows(f: Frame) -> bool { f.shape.width == f.shape.stride }
+
+/// Where piece `i` lies in its band: the first byte, the bytes of a row, the distance of rows, and their number.
+pub fn Frame.place(f: Frame, i: u64) -> (u64, u64, u64, u64) {
+    let s = f.shape
+    let (c, k) = (i / s.high, i % s.high)
+    let sub: u64 = if c == 0 { 0 } else { 1 }
+    let (from, stride) = plane_at(s.stride, c)
+    let (width, height) = ((s.width + sub) >> sub, (s.height + sub) >> sub)
+    let rows = 64u64 >> sub
+    // The rows of the picture that this band has.
+    let first = if k == 0 { 0 } else { k * rows - LIFT }
+    let end = if k + 1 == s.high { height } else { std.num.min((k + 1) * rows - LIFT, height) }
+    let unit = s.unit()
+    ((from + (first + LIFT - k * rows) * stride) * unit, width * unit, stride * unit, if first < end { end - first } else { 0 })
+}
+
+/// Lets `each` write piece `i`, which is given in one part; only for pictures with [[Frame.whole_rows]].
+pub fn Frame.look_at(f: Frame, i: u64, each: [u8] -> Result<(), std.sys.IoError>) -> Result<(), std.sys.IoError> {
+    let (at, width, _, rows) = f.place(i)
+    if !f.whole_rows() || rows == 0 { return .Ok(()) }
+    let .Some(h) = f.picture.with { p => p.share(i % f.shape.high) } else { return .Ok(()) }
+    let r = h.with { b => each(b.samples[at..at + rows * width]) }
+    h.release()
+    move r
+}
+
+/// Calls `each` with the rows of piece `i`: those of one component in one band.
+pub fn Frame.with_piece(f: Frame, i: u64, each: [u8] -> ()) {
+    let (at, width, stride, rows) = f.place(i)
+    let .Some(h) = f.picture.with { p => p.share(i % f.shape.high) } else { return }
+    h.with { b => for r in 0..rows { each(b.samples[at + r * stride..at + r * stride + width]) } }
+    h.release()
+}

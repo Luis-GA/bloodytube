@@ -1,0 +1,171 @@
+namespace gui
+
+priv const VERSE_LINE: f32 = 32.0
+priv const GUESS_MOST_MS: u64 = 1_500
+priv const SOUND_LAG_NS: u64 = 190_000_000
+priv const WAIT_MOST_MS: u64 = 1_200
+priv const HAND_NS: u64 = 4_000_000_000
+priv const LETTER_RATIO: f32 = 0.517
+
+pub struct Words {
+    pub verse: u64 = 0
+    pub at: f32 = 0.0
+    pub off: f32 = 0.0
+    pub rolled_ns: u64 = 0
+    pub shown: str = ""
+    pub pos_ms: u64 = 0
+    pub status: core.PlayStatus = .Stopped
+    pub heard_ns: u64 = 0
+    pub due_ns: u64 = 0
+    pub speed: u32 = 100
+    pub was: u32 = 100
+    pub turn_ns: u64 = 0
+    pub ahead_ms: u64 = 0
+}
+
+priv fn Words.speed_at(w: Words, now_ns: u64) -> u32 { if now_ns < w.turn_ns { w.was } else { w.speed } }
+
+priv fn Words.run_ms(w: Words, now_ns: u64) -> u64 {
+    let turn = std.num.clamp(w.turn_ns, w.heard_ns, now_ns)
+    ((turn - w.heard_ns) * w.was.to_u64() + (now_ns - turn) * w.speed.to_u64()) / 100_000_000
+}
+
+pub fn lines_begun(lines: Vec<core.LyricLine>, ms: u64) -> u64 {
+    let n: u64 = 0
+    while n < lines.len() && lines[n].at_ms <= ms { n += 1 }
+    n
+}
+
+pub fn State.wordless(s: State) -> bool { !s.core.lyrics_loading && s.core.lyrics.text.is_empty() }
+
+pub fn State.shows_words(s: State) -> bool { s.core.drawer == .Lyrics || (s.stage_wide() && !s.stage_list && !s.wordless()) }
+
+pub fn State.shows_list(s: State) -> bool { s.core.drawer == .Queue || (s.stage_wide() && !s.shows_words()) }
+
+priv fn State.keeps_time(s: State) -> bool { s.core.sound_id() == s.core.now_id() }
+
+pub fn State.sings(s: State) -> bool {
+    s.shows_words() && !s.core.lyrics_loading && !s.core.lyrics.lines.is_empty() && s.keeps_time()
+}
+
+pub fn State.reads(s: State) -> bool { s.shows_words() && !s.core.lyrics_loading && !s.sings() }
+
+pub fn State.sung_ms(s: State) -> u64 {
+    if s.core.play.status != .Playing || s.now_ns < s.words.heard_ns { return s.core.play.pos_ms }
+    s.core.play.pos_ms + std.num.min(s.words.ahead_ms + s.words.run_ms(s.now_ns), GUESS_MOST_MS)
+}
+
+pub fn State.heard_speed(s: State) -> u32 { s.words.speed_at(s.now_ns) }
+
+priv fn State.hear_speed(mut s: State) {
+    let speed = s.core.sound_speed()
+    if speed == s.words.speed { return }
+    s.words.ahead_ms = s.sung_ms() - s.core.play.pos_ms
+    s.words.was = s.heard_speed()
+    s.words.speed = speed
+    s.words.heard_ns = s.now_ns
+    s.words.turn_ns = s.now_ns + SOUND_LAG_NS
+}
+
+priv fn State.hear_place(mut s: State) -> bool {
+    let moved = s.core.play.pos_ms != s.words.pos_ms
+    if !moved && s.core.play.status == s.words.status { return false }
+    s.words.pos_ms = s.core.play.pos_ms
+    s.words.status = s.core.play.status
+    s.words.heard_ns = s.now_ns
+    s.words.ahead_ms = 0
+    moved
+}
+
+priv fn State.words_goal(s: State) -> f32 { if s.words.verse == 0 { 0.0 } else { (s.words.verse - 1).to_f32() } }
+
+priv fn State.open_words(mut s: State) -> bool {
+    let id = if s.sings() { s.core.lyrics.video_id.clone() } else { "" }
+    if id == s.words.shown { return false }
+    s.words.shown = id
+    true
+}
+
+priv fn State.find_verse(mut s: State, opened: bool) {
+    s.words.verse = lines_begun(s.core.lyrics.lines, s.sung_ms())
+    if !opened { return }
+    s.words.at = s.words_goal()
+    s.words.off = 0.0
+    s.words.rolled_ns = 0
+}
+
+pub fn State.follow_song(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.hear_speed()
+    let moved = s.hear_place()
+    let opened = s.open_words()
+    if !s.sings() { return }
+    if s.core.play.status == .Playing {
+        s.find_verse(opened)
+        s.sing_on(mut cmds)
+    } else if moved || opened {
+        s.find_verse(opened)
+    }
+}
+
+priv fn State.sing_on(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.now_ns > s.words.rolled_ns + HAND_NS { s.words.rolled_ns = 0 }
+    s.await_verse(mut cmds)
+}
+
+priv fn State.await_verse(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.words.verse >= s.core.lyrics.lines.len() { return }
+    let now = s.sung_ms()
+    let next = s.core.lyrics.lines[s.words.verse].at_ms
+    if next > now + WAIT_MOST_MS { return }
+    let wait = next - now + 4
+    let due = s.now_ns + wait * 1_000_000
+    if s.words.due_ns > s.now_ns && s.words.due_ns <= due + 5_000_000 { return }
+    s.words.due_ns = due
+    cmds.after(std.time.millis(wait.to_i64()), .Verse)
+}
+
+pub fn State.verse_size(s: State) -> f32 { if s.staged() { 32.0 } else { 24.0 } }
+
+pub fn State.verse_line(s: State) -> f32 { std.f32.round(VERSE_LINE * s.verse_size() / 24.0) }
+
+pub fn State.verse_gap(s: State) -> f32 { if s.staged() { 28.0 } else { 22.0 } }
+
+priv fn State.guess_height(s: State, text: str) -> f32 {
+    let rows = std.f32.ceil(text.len().to_f32() * s.verse_size() * LETTER_RATIO / s.words_w())
+    std.f32.max(rows, 1.0) * s.verse_line() + s.verse_gap()
+}
+
+pub fn State.words_w(s: State) -> f32 { if s.staged() { s.stage_side_w() - 44.0 } else { s.right_w() - 44.0 } }
+
+pub fn State.roll_words(mut s: State, by: f32) {
+    let here = s.words.at.to_u64()
+    let (above, below): (f32, f32) = (0.0, 0.0)
+    for i in 0..s.core.lyrics.lines.len() {
+        let h = s.guess_height(s.core.lyrics.lines[i].text)
+        if i < here { above += h } else { below += h }
+    }
+    s.words.off = std.f32.clamp(s.words.off + by, 0.0 - above, below)
+    s.words.rolled_ns = std.num.max(s.now_ns, 1)
+}
+
+pub fn State.words_moving(s: State) -> bool {
+    s.sings() && (s.words.at != s.words_goal() || (s.words.rolled_ns == 0 && s.words.off != 0.0))
+}
+
+priv fn glide(from: f32, to: f32, pull: f32, near: f32) -> f32 {
+    let next = from + (to - from) * pull
+    if (to - next).abs() < near { to } else { next }
+}
+
+pub fn State.step_words(mut s: State, dt: f32) {
+    if !s.words_moving() { return }
+    let pull = 1.0 - std.f32.exp(0.0 - dt * 8.5)
+    s.words.at = glide(s.words.at, s.words_goal(), pull, 0.002)
+    if s.words.rolled_ns == 0 { s.words.off = glide(s.words.off, 0.0, pull, 0.3) }
+}
+
+pub fn State.sing_from(mut s: State, i: u64) {
+    if i >= s.core.lyrics.lines.len() { return }
+    s.words.rolled_ns = 0
+    tell_core(mut s, .SeekTo(s.core.lyrics.lines[i].at_ms))
+}

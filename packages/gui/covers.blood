@@ -1,0 +1,297 @@
+namespace gui
+
+pub const SMALL_PT: f32 = 48.0
+pub const BIG_PT: f32 = 208.0
+pub const WIDE_PT: f32 = 480.0
+priv const SMALL_MOST: u64 = 90
+priv const BIG_MOST: u64 = 16
+priv const WIDE_MOST: u64 = 2
+priv const REELS_MOST: u64 = 3
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Grade { Small, Big, Wide, Still, Strip, Tall, Banner, Moving }
+
+priv const ALL_GRADES: [Grade; 7] = [.Small, .Big, .Wide, .Still, .Strip, .Tall, .Banner]
+
+@derive(Eq, Hash)
+pub struct Want {
+    pub url: str
+    pub grade: Grade
+    pub side: u32
+}
+
+pub struct Painted {
+    pub want: Want
+    pub pixels: Vec<u8> = []
+    pub tint: u32 = DEFAULT_TINT
+}
+
+@derive(Eq, Hash)
+pub struct SignWant {
+    pub name: str
+    pub rgb: u32
+    pub side: u32
+}
+
+priv struct Cover {
+    image: ui.ImageId
+    tint: u32
+    used: std.cell.Cell<u64>
+}
+
+pub linear struct Covers {
+    priv all: Map<Want, Cover>
+    priv signs: Map<SignWant, ui.ImageId>
+    priv wanted: std.sync.Mutex<Vec<Want>>
+    priv signs_wanted: std.sync.Mutex<Vec<SignWant>>
+    priv asked: Map<Want, bool>
+    priv waiting: Vec<Want>
+    priv flying: u64
+    priv frame: std.cell.Cell<u64>
+    pub over_edge: std.cell.Cell<bool>
+    priv came: u64
+    priv reels: Vec<(str, Vec<u8>)>
+    priv lean: bool
+    pub rev: u64
+    pub scale: f32
+}
+
+pub fn Covers.new(scale: f32) -> Covers {
+    Covers {
+        all: Map.new()
+        signs: Map.new()
+        wanted: std.sync.Mutex.new([])
+        signs_wanted: std.sync.Mutex.new([])
+        asked: Map.new()
+        waiting: []
+        flying: 0
+        frame: std.cell.Cell.new(1)
+        over_edge: std.cell.Cell.new(false)
+        came: 0
+        reels: []
+        lean: false
+        rev: 1
+        scale
+    }
+}
+
+pub fn Covers.close(move c: Covers) {
+    let Covers { wanted, signs_wanted, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move wanted)
+    let _ = std.sync.Mutex.into_inner(move signs_wanted)
+}
+
+pub fn base_url(url: str) -> str {
+    if !url.contains("googleusercontent.com") && !url.contains("ggpht.com") { return url.clone() }
+    url.split("=")[0].clone()
+}
+
+pub fn grade_for(size: f32) -> Grade {
+    if size > 240.0 { return .Wide }
+    if size > 64.0 { .Big } else { .Small }
+}
+
+priv fn points_of(grade: Grade) -> f32 {
+    match grade { .Small => SMALL_PT, .Big => BIG_PT, .Wide => WIDE_PT, .Still => 320.0, .Strip => 168.0, .Tall => 200.0, .Banner => 1060.0, .Moving => 320.0 }
+}
+
+pub fn Want.tall(w: Want) -> u32 {
+    match w.grade {
+        .Still | .Strip => w.side * 9 / 16
+        .Tall => w.side * 16 / 9
+        .Banner => w.side * 175 / 1060
+        _ => w.side
+    }
+}
+
+priv fn sharpness(grade: Grade, scale: f32) -> f32 {
+    match grade {
+        .Still | .Tall => std.f32.min(scale, 1.5)
+        .Banner => 1.0
+        _ => scale
+    }
+}
+
+priv fn fewest_of(grade: Grade) -> u64 {
+    match grade { .Small => 24, .Big => 4, .Strip => 14, .Still => 6, .Tall => 6, _ => 1 }
+}
+
+priv fn most_of(grade: Grade) -> u64 {
+    match grade { .Small => SMALL_MOST, .Big => BIG_MOST, .Strip => 32, .Still => 24, .Tall => 18, .Banner => 1, _ => WIDE_MOST }
+}
+
+pub fn Covers.empty(mut c: Covers) {
+    c.all = Map.new()
+    c.signs = Map.new()
+    c.asked = Map.new()
+    c.rev += 1
+}
+
+pub fn Covers.drawn(c: Covers) { c.frame.set(c.frame.get() + 1) }
+
+pub fn want_of(url: str, grade: Grade, scale: f32) -> Want {
+    Want { url: base_url(url), grade, side: std.f32.round(points_of(grade) * sharpness(grade, scale)).to_u32() }
+}
+
+pub fn Covers.want(c: Covers, url: str, grade: Grade) -> Want { want_of(url, grade, c.scale) }
+
+priv fn is_square(grade: Grade) -> bool { grade is .Small | .Big | .Wide }
+
+priv fn Covers.stand_in(c: Covers, url: str, grade: Grade) -> ui.ImageId {
+    for other in [Grade.Big, Grade.Wide, Grade.Small] {
+        if !is_square(grade) { break }
+        if c.all.get_view(c.want(url, other)) is .Some(x) { return x.image }
+    }
+    ui.ImageId.none()
+}
+
+pub fn Covers.get(c: Covers, url: str, grade: Grade) -> ui.ImageId {
+    if url.is_empty() { return ui.ImageId.none() }
+    let key = c.want(url, grade)
+    if c.all.get_view(key) is .Some(x) {
+        x.used.set(c.frame.get())
+        return x.image
+    }
+    if !c.asked.contains(key) {
+        c.wanted.with { mut w => if !w.contains(key) { w.push(key.clone()) } }
+    }
+    c.stand_in(url, grade)
+}
+
+pub fn Covers.sign(c: Covers, name: str, rgb: u32, side: u32) -> ui.ImageId {
+    let key = SignWant { name: name.clone(), rgb, side }
+    if c.signs.get_view(key) is .Some(id) { return id.to_owned() }
+    c.signs_wanted.with { mut w => if !w.contains(key) { w.push(key.clone()) } }
+    ui.ImageId.none()
+}
+
+pub fn Covers.tint(c: Covers, url: str) -> Option<u32> {
+    if url.is_empty() { return .None }
+    for grade in [Grade.Small, Grade.Big, Grade.Wide, Grade.Still, Grade.Strip, Grade.Tall] {
+        if c.all.get_view(c.want(url, grade)) is .Some(x) { return .Some(x.tint) }
+    }
+    .None
+}
+
+pub fn Covers.take_wanted(mut c: Covers) -> Vec<Want> {
+    let out = c.wanted.with { mut w => std.mem.replace(mut w, []) }
+    for w in out { c.asked.insert(w.clone(), false) }
+    out
+}
+
+pub fn Covers.send_out(mut c: Covers, most: u64) -> Vec<Want> {
+    let line = c.take_wanted()
+    for w in std.mem.replace(mut c.waiting, []) { line.push(w.clone()) }
+    let out: Vec<Want> = []
+    for w in move line {
+        if c.flying < most {
+            c.flying += 1
+            out.push(move w)
+        } else {
+            c.waiting.push(move w)
+        }
+    }
+    out
+}
+
+pub fn Covers.moving(c: Covers, url: str) -> Option<Vec<u8>> {
+    for (key, bytes) in c.reels { if key == url { return .Some(bytes.clone()) } }
+    .None
+}
+
+pub fn Covers.ask_moving(c: Covers, url: str) {
+    let want = c.want(url, .Moving)
+    if c.asked.contains(want) || c.moving(url) is .Some(_) { return }
+    c.wanted.with { mut w => if !w.contains(want) { w.push(want.clone()) } }
+}
+
+pub fn Covers.bring(mut c: Covers, move want: Want, move bytes: Vec<u8>) {
+    let _ = c.asked.remove(want)
+    if c.reels.len() >= REELS_MOST { let _ = try c.reels.remove(0) }
+    c.reels.push((want.url.clone(), move bytes))
+}
+
+pub fn Covers.forget_reels(mut c: Covers) { if !c.reels.is_empty() { c.reels = [] } }
+
+pub fn Covers.landed(mut c: Covers) { if c.flying > 0 { c.flying -= 1 } }
+
+pub fn Covers.take_signs(mut c: Covers) -> Vec<SignWant> {
+    c.signs_wanted.with { mut w => std.mem.replace(mut w, []) }
+}
+
+pub fn Covers.put_sign(mut c: Covers, move key: SignWant, image: ui.ImageId) {
+    c.signs.insert(move key, image)
+    c.rev += 1
+}
+
+pub fn Covers.rescale(mut c: Covers, next_scale: f32) -> Vec<ui.ImageId> {
+    let gone: Vec<ui.ImageId> = []
+    if next_scale <= 0.0 || c.scale == next_scale { return gone }
+    c.scale = next_scale
+    let old = std.mem.replace(mut c.signs, Map.new())
+    for k in old.keys_view() {
+        if old.get_view(k) is .Some(id) { gone.push(id.to_owned()) }
+    }
+    c.rev += 1
+    gone
+}
+
+pub fn Covers.put(mut c: Covers, move key: Want, image: ui.ImageId, tint: u32) {
+    let _ = c.asked.remove(key)
+    c.rev += 1
+    c.came = c.frame.get()
+    c.all.insert(move key, Cover { image, tint, used: std.cell.Cell.new(c.frame.get()) })
+}
+
+pub fn Covers.has(c: Covers, key: Want) -> bool { c.all.contains(key) }
+
+pub fn Covers.missing(mut c: Covers, move key: Want) { c.asked.insert(move key, true) }
+
+pub fn Covers.forget_missing(mut c: Covers) {
+    let waiting: Map<Want, bool> = Map.new()
+    for k in c.asked.keys_view() { if c.asked.lookup(k) == .Some(false) { waiting.insert(k.clone(), false) } }
+    c.asked = move waiting
+}
+
+pub fn Covers.held(c: Covers, grade: Grade) -> u64 {
+    let n: u64 = 0
+    for k in c.all.keys_view() { if k.grade == grade { n += 1 } }
+    n
+}
+
+priv fn Covers.oldest(c: Covers, grade: Grade) -> Option<Want> {
+    let least: u64 = c.came
+    let who: Option<Want> = .None
+    for k in c.all.keys_view() {
+        if k.grade != grade { continue }
+        let .Some(x) = c.all.get_view(k) else { continue }
+        if x.used.get() < least {
+            least = x.used.get()
+            who = .Some(k.clone())
+        }
+    }
+    who
+}
+
+pub fn Covers.thin(mut c: Covers, on: bool) {
+    if on && !c.lean { c.came = c.frame.get() }
+    c.lean = on
+}
+
+priv fn Covers.trim_grade(mut c: Covers, grade: Grade, mut gone: Vec<ui.ImageId>) {
+    let most = if c.lean { fewest_of(grade) } else { most_of(grade) }
+    while c.held(grade) > most {
+        let .Some(key) = c.oldest(grade) else { return }
+        if c.all.remove(key) is .Some(x) { gone.push(x.image) }
+    }
+}
+
+pub fn Covers.trim(mut c: Covers) -> Vec<ui.ImageId> {
+    let gone: Vec<ui.ImageId> = []
+    if c.came == 0 || c.frame.get() < c.came + 2 { return gone }
+    for grade in ALL_GRADES {
+        c.trim_grade(grade, mut gone)
+    }
+    c.came = 0
+    gone
+}

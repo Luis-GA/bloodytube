@@ -1,0 +1,110 @@
+/// Reading bits: single ones in the first header, and the arithmetic decoder for everything else (clause 9.2).
+namespace vp9
+
+/// Why a stream or a request was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// A place in the bits of a header. Reading behind `end` is an error.
+@derive(Copy)
+pub struct Reader { at: u64, end: u64 }
+
+/// A reader over bytes `from` to `end` of the data.
+pub fn Reader.new(from: u64, end: u64) -> Reader { Reader { at: from * 8, end: end * 8 } }
+
+/// The next `n` bits, at most 32.
+pub fn Reader.bits(mut r: Reader, d: [u8], n: u64) -> u64 fails { Bad } {
+    if n > r.end - r.at { fail Bad { why: "a header ends too early" } }
+    let x: u64 = 0
+    for _ in 0..n {
+        x = 2 * x + ((d[r.at >> 3] >> (7 - (r.at & 7)).to_u8()) & 1).to_u64()
+        r.at += 1
+    }
+    x
+}
+
+pub fn Reader.flag(mut r: Reader, d: [u8]) -> bool fails { Bad } { r.bits(d, 1)? == 1 }
+
+/// A number with `n` bits and its sign behind it.
+pub fn Reader.signed(mut r: Reader, d: [u8], n: u64) -> i64 fails { Bad } {
+    let x = r.bits(d, n)?.to_i64()
+    if r.flag(d)? { 0 - x } else { x }
+}
+
+/// The state of the arithmetic decoder. `value` has BoolValue in its upper eight bits and `valid` bits of the stream in all; below
+/// them there may be more right bits. `next` is the next byte to load. Loops work on a copy, which then stays in registers.
+///
+/// Nothing here fails: behind the end come zeros, and [[Arith.beyond]] tells afterwards whether any were used.
+@derive(Copy)
+pub struct Arith { value: u64 = 0, range: u64 = 255, valid: u64 = 0, next: u64 = 0, end: u64 = 0 }
+
+/// Starts at byte `from`; the bytes from `end` on belong to others. Reads the marker, which has to be 0.
+pub fn Arith.new(d: [u8], from: u64, end: u64) -> Arith fails { Bad } {
+    if from >= end || end > d.len() { fail Bad { why: "a part of the picture is empty" } }
+    let a = Arith { next: from, end }
+    if a.get(d, 128) { fail Bad { why: "a part of the picture begins wrongly" } }
+    a
+}
+
+/// One decision whose probability to be false is `p` in 256.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.get(mut a: Arith, d: [u8], p: u64) -> bool {
+    if a.valid < 8 { a.fill(d) }
+    // The range is from 128 to 255 and p at most 255, so the split is from 1 to the range.
+    let split = 1 + (((a.range - 1) * p) >> 8)
+    let big = split << 56
+    let bit = a.value >= big
+    let r = if bit { a.range - split } else { split }
+    if bit { a.value -= big }
+    let s = std.u64.leading_zeros(r) - 56
+    a.range = r << s
+    a.value <<= s
+    a.valid -= s
+    bit
+}
+
+@inline
+@overflow(wrap)
+pub fn Arith.fill(mut a: Arith, d: [u8]) {
+    let n = (64 - a.valid) >> 3
+    if a.next + 8 <= a.end && a.next + 8 <= d.len() {
+        a.value |= std.bytes.load_u64_be(d, a.next) >> a.valid
+    } else {
+        a.value |= last_bytes(d, a.next, a.end) >> a.valid
+    }
+    a.next += n
+    a.valid += n * 8
+}
+
+/// Eight bytes from `at` on, with zeros from `end` on.
+@cold
+@overflow(wrap)
+priv fn last_bytes(d: [u8], at: u64, end: u64) -> u64 {
+    let w: u64 = 0
+    for k in 0..8 { w = (w << 8) | (if at + k < end && at + k < d.len() { d[at + k].to_u64() } else { 0 }) }
+    w
+}
+
+/// Whether bits behind the end were used, which no valid stream needs.
+@overflow(wrap)
+pub fn Arith.beyond(a: Arith) -> bool { a.next * 8 - a.valid + 8 > a.end * 8 }
+
+/// Whether only zeros follow behind the last byte that was used, as the specification demands (9.2.3).
+@overflow(wrap)
+pub fn Arith.ends_clean(a: Arith, d: [u8]) -> bool {
+    for i in (a.next * 8 - a.valid + 15) / 8..std.num.min(a.end, d.len()) { if d[i] != 0 { return false } }
+    true
+}
+
+/// A number of `n` bits.
+@inline
+@overflow(wrap)
+pub fn Arith.literal(mut a: Arith, d: [u8], n: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..n { x = 2 * x + (if a.get(d, 128) { 1 } else { 0 }) }
+    x
+}
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }

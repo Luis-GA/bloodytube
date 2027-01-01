@@ -1,0 +1,75 @@
+namespace gui
+
+pub const PACK_ROW: f32 = 76.0
+pub const SONG_ROW: f32 = 60.0
+pub const FILM_ROW: f32 = 74.0
+priv const SAVES_HEAD: f32 = 148.0
+priv const SAVES_TITLE: f32 = 48.0
+
+@derive(Eq)
+pub enum SaveRow { Pack(u64), Title(str), Item { key: str, pack: str } }
+
+pub fn State.save_rows(s: State) -> Vec<SaveRow> {
+    let side = s.save_side()
+    let out: Vec<SaveRow> = []
+    for i in 0..s.saves.packs.len() { s.saves.pack_rows(i, side, mut out) }
+    let own = s.saves.own_rows(side)
+    if !out.is_empty() && !own.is_empty() { out.push(.Title(if side == .Songs { "Songs" } else { "Videos" })) }
+    for r in own { out.push(r.clone()) }
+    out
+}
+
+priv fn Saves.pack_rows(b: Saves, i: u64, side: SaveSide, mut out: Vec<SaveRow>) {
+    let p = b.packs[i]
+    if p.side != side { return }
+    out.push(.Pack(i))
+    if !b.open.contains(p.key()) { return }
+    for id in p.holds { out.push(.Item { key: save_key(p.side, id), pack: p.key() }) }
+}
+
+priv fn Saves.own_rows(b: Saves, side: SaveSide) -> Vec<SaveRow> {
+    let keys = [x.key() for x in b.all if x.side == side && x.own]
+    [.Item { key: keys[keys.len() - 1 - i].clone(), pack: "" } for i in 0..keys.len()]
+}
+
+priv fn State.save_row_h(s: State, r: SaveRow) -> f32 {
+    match r {
+        .Pack(_) => PACK_ROW
+        .Title(_) => SAVES_TITLE
+        .Item { .. } => if s.tube.on { FILM_ROW } else { SONG_ROW }
+    }
+}
+
+pub fn State.saves_page(s: State) -> Page {
+    let sizes = [s.save_row_h(r) for r in s.save_rows()]
+    let top: f32 = if s.tube.on { 0.0 } else { TOP_H }
+    let bare = sizes.is_empty()
+    Page { hero: SAVES_HEAD + top, racks: sizes, end: if bare { 280.0 } else { 90.0 + if s.tube.on { s.mini_room() } else { 0.0 } } }
+}
+
+pub fn size_words(bytes: u64) -> str {
+    let mb = bytes / 1_000_000
+    if mb >= 1000 { return "${mb / 1000}.${mb % 1000 / 100} GB" }
+    if mb >= 10 { return "$mb MB" }
+    "$mb.${bytes % 1_000_000 / 100_000} MB"
+}
+
+pub fn saves_facts(list: Vec<Saved>, side: SaveSide) -> str {
+    let (ms, bytes, done) = (0u64, 0u64, 0u64)
+    for x in list {
+        ms += x.ms
+        if x.step == .Done { bytes += x.size; done += 1 }
+    }
+    let n = if side == .Songs { count_songs(list.len()) } else { count_videos(list.len()) }
+    let here = if done < list.len() { "  •  $done downloaded" } else { "" }
+    "$n${if ms > 0 { "  •  ${length(ms)}" } else { "" }}${if bytes > 0 { "  •  ${size_words(bytes)}" } else { "" }}$here"
+}
+
+pub fn Saved.note(x: Saved) -> str {
+    match x.step {
+        .Waiting => "Waiting"
+        .Loading => if x.size == 0 { "Starting" } else { "${x.percent()}% of ${size_words(x.size)}" }
+        .Failed => x.trouble.clone()
+        .Done => "${size_words(x.size)}${if x.high > 0 { "  •  ${std.num.min(x.wide, x.high)}p" } else { "" }}"
+    }
+}

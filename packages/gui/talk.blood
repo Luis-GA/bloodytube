@@ -1,0 +1,72 @@
+namespace gui
+
+pub struct Branch {
+    pub open: bool = false
+    pub state: Talk = .Unasked
+    pub remarks: Vec<innertube.Remark> = []
+    pub next: str = ""
+}
+
+pub fn State.branch(s: State, id: str) -> Option<view Branch> from { s } { s.tube.player.branches.get_view(id) }
+
+pub fn State.is_open_branch(s: State, i: u64) -> bool { if s.branch(s.tube.talk.remarks[i].id) is .Some(b) { b.open } else { false } }
+
+fn State.order_talk(mut s: State, i: u64) {
+    if i >= s.tube.talk.orders.len() || s.tube.talk.orders[i].on || s.tube.talk_state == .Loading { return }
+    for j in 0..s.tube.talk.orders.len() { s.tube.talk.orders[j].on = j == i }
+    s.tube.talk.remarks = []
+    s.tube.talk.next = ""
+    s.tube.player.branches = Map.new()
+    s.tube.talk_state = .Loading
+    s.tube.asks.push(TubeAsk { slot: .Talk, turn: s.tube.watch_turn, want: .Talk(s.tube.talk.orders[i].token.clone()) })
+}
+
+priv fn State.keep_branch(mut s: State, id: str, move b: Branch) { s.tube.player.branches.insert(id.clone(), move b) }
+
+priv fn State.lift_branch(mut s: State, id: str) -> Branch { s.tube.player.branches.shift_remove(id) ?? Branch {} }
+
+fn State.turn_replies(mut s: State, i: u64) {
+    if i >= s.tube.talk.remarks.len() { return }
+    let id = s.tube.talk.remarks[i].id.clone()
+    let b = s.lift_branch(id)
+    b.open = !b.open
+    let fresh = b.open && b.state is .Unasked | .Failed
+    if fresh { b.next = s.tube.talk.remarks[i].thread.clone(); b.state = .Unasked }
+    s.keep_branch(id, move b)
+    if fresh { s.ask_replies(i) }
+}
+
+fn State.ask_replies(mut s: State, i: u64) {
+    if i >= s.tube.talk.remarks.len() { return }
+    let id = s.tube.talk.remarks[i].id.clone()
+    let b = s.lift_branch(id)
+    let token = if b.state == .Loading { "" } else { std.mem.replace(mut b.next, "") }
+    if !token.is_empty() { b.state = .Loading }
+    s.keep_branch(id, move b)
+    if token.is_empty() { return }
+    s.tube.asks.push(TubeAsk { slot: .Replies, turn: s.tube.watch_turn, want: .Replies { id, token } })
+}
+
+fn State.take_replies(mut s: State, id: str, move talk: Option<innertube.TubeTalk>) {
+    if !s.tube.player.branches.contains(id) { return }
+    let b = s.lift_branch(id)
+    match move talk {
+        .Some(more) => {
+            b.state = .Ready
+            b.next = if more.remarks.is_empty() { "" } else { more.next.clone() }
+            for x in more.remarks { b.remarks.push(x.clone()) }
+        }
+        .None => b.state = .Failed
+    }
+    s.keep_branch(id, move b)
+}
+
+pub fn reply_words(x: innertube.Remark) -> str { if x.replies == "1" { "1 reply" } else { "${x.replies} replies" } }
+
+pub fn State.talk_place(s: State) -> u64 {
+    let all: Vec<u64> = [s.tube.talk.remarks.len()]
+    for x in s.tube.talk.remarks {
+        if s.branch(x.id) is .Some(b) { all.push(b.remarks.len() * 4 + flag(b.open) + flag(b.state == .Loading) * 2) }
+    }
+    stamp(all)
+}

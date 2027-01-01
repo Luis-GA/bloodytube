@@ -1,0 +1,356 @@
+/// Modes and vectors of blocks that other pictures predict (6.4.16 to 6.4.20), and how vectors are guessed from the neighbours (6.5).
+namespace vp9
+
+/// x of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn across(v: u32) -> i32 { (v << 16).to_i32() >> 16 }
+
+/// y of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn down(v: u32) -> i32 { v.to_i32() >> 16 }
+
+@inline(always)
+@overflow(wrap)
+priv fn vector(x: i32, y: i32) -> u32 { (x.to_u32() & 0xFFFF) | (y.to_u32() << 16) }
+
+/// Up to two different vectors.
+@derive(Copy)
+priv struct Guess { n: u64 = 0, v: [u32; 2] = [0; 2] }
+
+@inline(always)
+@overflow(wrap)
+pub fn Guess.add(mut g: Guess, v: u32) {
+    if g.n == 0 {
+        g.v[0] = v
+        g.n = 1
+    } else if g.n == 1 && v != g.v[0] {
+        g.v[1] = v
+        g.n = 2
+    }
+}
+
+/// The vectors turned around if both references lie in different directions.
+@inline(always)
+@overflow(wrap)
+pub fn Tile.turned(t: Tile, v: u32, from: u64, to: u64) -> u32 {
+    if t.h.bias[from & 3] == t.h.bias[to & 3] { v } else { vector(0 - across(v), 0 - down(v)) }
+}
+
+/// Adds the vectors of a block that has other references than `r` (6.5.8).
+@inline(always)
+@overflow(wrap)
+pub fn Tile.add_other(t: Tile, mut g: Guess, r: u64, refs: u8, v0: u32, v1: u32) {
+    let (r0, r1) = ((refs & 3).to_u64(), ((refs >> 2) & 3).to_u64())
+    if r0 != 0 && r0 != r { g.add(t.turned(v0, r0, r)) }
+    if r1 != 0 && r1 != r && v0 != v1 { g.add(t.turned(v1, r1, r)) }
+}
+
+/// Adds the vector of a block for reference `r`, if it has one (6.5.7).
+@inline(always)
+@overflow(wrap)
+priv fn add_same(mut g: Guess, r: u64, refs: u8, v0: u32, v1: u32) {
+    if (refs & 3).to_u64() == r { g.add(v0) } else if ((refs >> 2) & 3).to_u64() == r { g.add(v1) }
+}
+
+/// Clause 6.5.1: the two vectors that neighbours suggest for reference `r`. `part` is the part of a small block, or 4 for the
+/// block as a whole. The search ends as soon as there are two.
+@overflow(wrap)
+pub fn Tile.guess(mut t: Tile, r: u64, part: u64) -> [u32; 2] {
+    let g = Guess {}
+    t.search(mut g, r, part)
+    let (row, col) = (t.row.to_i32() * 64, t.col.to_i32() * 64)
+    let (w, n) = (WIDE_8[t.size].to_i32(), HIGH_8[t.size].to_i32())
+    let (x0, x1) = (0 - col - 128, (t.h.cols.to_i32() - w) * 64 - col + 128)
+    let (y0, y1) = (0 - row - 128, (t.h.rows.to_i32() - n) * 64 - row + 128)
+    let out: [u32; 2] = [0; 2]
+    for i in 0..2 { out[i] = vector(keep(across(g.v[i]), x0, x1), keep(down(g.v[i]), y0, y1)) }
+    out
+}
+
+/// Clip3, also when the limits cross, which happens at blocks that lie mostly outside.
+@inline(always)
+priv fn keep(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+@overflow(wrap)
+pub fn Tile.search(mut t: Tile, mut g: Guess, r: u64, part: u64) {
+    let f: view Field = t.field
+    let x = t.col - t.first
+    let places = t.size * 16
+    // Where the neighbours are in the field; None for those that do not count.
+    let at: [u64; 8] = [NOWHERE; 8]
+    let any = false
+    for i in 0..8 {
+        let dy = NEAR_PLACES[(places + 2 * i) & 255].to_i64()
+        let dx = NEAR_PLACES[(places + 2 * i + 1) & 255].to_i64()
+        let (nr, nx) = (t.row.to_i64() + dy, x.to_i64() + dx)
+        if nr < 0 || nr >= t.h.rows.to_i64() || nx < 0 || nx >= f.cols.to_i64() { continue }
+        let k = nr.to_u64() * f.stride + nx.to_u64()
+        at[i] = k
+        any = true
+        let refs = f.refs[k]
+        if i < 2 && part < 4 {
+            // A neighbour next to a small block gives the vector of its part that lies nearest.
+            let (r0, r1) = ((refs & 3).to_u64(), ((refs >> 2) & 3).to_u64())
+            let l: u64 = if r0 == r { 0 } else if r1 == r { 1 } else { 2 }
+            if l < 2 {
+                g.add(if dx == 0 {
+                    if part & 1 == 0 { t.above_part[l][x] } else { f.vectors[l][k] }
+                } else {
+                    if part < 2 { t.left_part[l * 8 + (t.row & 7)] } else { f.vectors[l][k] }
+                })
+            }
+        } else {
+            add_same(mut g, r, refs, f.vectors[0][k], f.vectors[1][k])
+        }
+        if g.n == 2 { return }
+    }
+    let old: Option<(u8, u32, u32)> = .None
+    if !t.old_fields.is_empty() {
+        old = t.old_motion()
+        if old is .Some((refs, v0, v1)) {
+            add_same(mut g, r, refs, v0, v1)
+            if g.n == 2 { return }
+        }
+    }
+    if any {
+        for k in at {
+            if k == NOWHERE { continue }
+            t.add_other(mut g, r, f.refs[k], f.vectors[0][k], f.vectors[1][k])
+            if g.n == 2 { return }
+        }
+    }
+    if old is .Some((refs, v0, v1)) { t.add_other(mut g, r, refs, v0, v1) }
+}
+
+priv const NOWHERE: u64 = 0xFFFF_FFFF_FFFF
+
+/// What the picture before had at this place.
+@inline
+@overflow(wrap)
+pub fn Tile.old_motion(mut t: Tile) -> Option<(u8, u32, u32)> {
+    // Usually the same column of tiles as for the last block.
+    for i in 0..t.old_fields.len() + 1 {
+        let k = if i == 0 { t.old_at } else { i - 1 }
+        let found = t.old_fields[k].with { f =>
+            if t.col >= f.first && t.col < f.first + f.cols {
+                let at = t.row * f.stride + t.col - f.first
+                Option.Some((f.refs[at], f.vectors[0][at], f.vectors[1][at]))
+            } else {
+                Option<(u8, u32, u32)>.None
+            }
+        }
+        if found is .Some(_) {
+            t.old_at = k
+            return found
+        }
+    }
+    .None
+}
+
+/// Whether a vector is so short that its last bit counts (6.5.13).
+@inline(always)
+@overflow(wrap)
+priv fn is_short(v: u32) -> bool {
+    let (x, y) = (across(v), down(v))
+    x > -64 && x < 64 && y > -64 && y < 64
+}
+
+/// Clause 6.5.12 for one vector.
+@overflow(wrap)
+pub fn Tile.refined(t: Tile, v: u32) -> u32 {
+    let (x, y) = (across(v), down(v))
+    if !t.h.fine || !is_short(v) {
+        if x & 1 != 0 { x += if x > 0 { -1 } else { 1 } }
+        if y & 1 != 0 { y += if y > 0 { -1 } else { 1 } }
+    }
+    let (row, col) = (t.row.to_i32() * 64, t.col.to_i32() * 64)
+    let (w, n) = (WIDE_8[t.size].to_i32(), HIGH_8[t.size].to_i32())
+    let room = (160 - 4) * 8
+    vector(keep(x, 0 - col - room, (t.h.cols.to_i32() - w) * 64 - col + room), keep(y, 0 - row - room, (t.h.rows.to_i32() - n) * 64 - row + room))
+}
+
+/// Clause 6.4.16.
+@overflow(wrap)
+pub fn Tile.inter_modes(mut t: Tile, d: [u8]) {
+    t.read_refs(d)
+    // A picture of another size may be too large or too small to predict from; the header made sure only that one fits.
+    for r in t.refs { if r > 0 && (t.usable >> r) & 1 == 0 { t.fault = true } }
+    let lists: u64 = if t.refs[1] > 0 { 2 } else { 1 }
+    let ctx = t.mode_context()
+    let small = t.size < BLOCK_8X8
+    t.mode = ZERO
+    if t.h.segments.active(t.segment, SEGMENT_SKIP) {
+        if small { t.fault = true }
+    } else if !small {
+        t.mode = t.read_inter_mode(d, ctx)
+    }
+    t.taps = t.h.filter
+    if t.h.filter == SWITCHABLE {
+        let k = filter_context(t.up, t.side)
+        let x = bit(t.a.get(d, t.probs.interp_filter[k * 2].to_u64()))
+        if x == 1 { x += bit(t.a.get(d, t.probs.interp_filter[k * 2 + 1].to_u64())) }
+        if t.counting { t.counts.interp_filter[k * 3 + x] += 1 }
+        t.taps = x
+    }
+    t.vectors = [0; 8]
+    let best: [u32; 2] = [0; 2]
+    if !small {
+        if t.mode == ZERO { return }
+        let near: [u32; 2] = [0; 2]
+        for l in 0..lists {
+            let g = t.guess(t.refs[l], 4)
+            best[l] = t.refined(g[0])
+            near[l] = if t.mode == NEAR { t.refined(g[1]) } else { best[l] }
+        }
+        for l in 0..lists {
+            let v = if t.mode == NEW { t.read_vector(d, best[l]) } else { near[l] }
+            for i in 0..4 { t.vectors[l * 4 + i] = v }
+        }
+        return
+    }
+    for l in 0..lists { best[l] = t.refined(t.guess(t.refs[l], 4)[0]) }
+    let (w, n) = (1u64 << WIDE_LOG[t.size], 1u64 << HIGH_LOG[t.size])
+    let j: u64 = 0
+    while j < 2 {
+        let i: u64 = 0
+        while i < 2 {
+            t.mode = t.read_inter_mode(d, ctx)
+            let part = j * 2 + i
+            let v: [u32; 2] = [0; 2]
+            if t.mode == NEAREST || t.mode == NEAR {
+                for l in 0..lists { v[l] = t.part_vector(l, part, t.mode == NEAR) }
+            } else if t.mode == NEW {
+                for l in 0..lists { v[l] = t.read_vector(d, best[l]) }
+            }
+            for l in 0..lists { for b in 0..n { for a in 0..w { t.vectors[(l * 4 + part + b * 2 + a) & 7] = v[l] } } }
+            i += w
+        }
+        j += n
+    }
+}
+
+/// The context for inter_mode: from the first two neighbours of clause 6.5.1, of which one lies above and one on the left.
+@inline
+@overflow(wrap)
+pub fn Tile.mode_context(t: Tile) -> u64 {
+    let sum: u32 = 0
+    for i in 0..2 {
+        let at = t.size * 16 + 2 * i
+        let (dy, dx) = (NEAR_PLACES[at & 255].to_i64(), NEAR_PLACES[(at + 1) & 255].to_i64())
+        if dy < 0 {
+            let x = t.col - t.first + dx.to_u64()
+            if t.row > 0 && x < t.last - t.first { sum += (t.above[x] >> TELLS_COUNTER) & 15 }
+        } else if t.col > t.first && t.row + dy.to_u64() < t.h.rows {
+            sum += (t.left[(t.row + dy.to_u64()) & 7] >> TELLS_COUNTER) & 15
+        }
+    }
+    std.num.min(MODE_CONTEXT[std.num.min(sum.to_u64(), 18)].to_u64(), 6)
+}
+
+@inline
+@overflow(wrap)
+pub fn Tile.read_inter_mode(mut t: Tile, d: [u8], ctx: u64) -> u64 {
+    let p = ctx * 3
+    let m = if !t.a.get(d, t.probs.inter_mode[p].to_u64()) {
+        ZERO
+    } else if !t.a.get(d, t.probs.inter_mode[p + 1].to_u64()) {
+        NEAREST
+    } else if !t.a.get(d, t.probs.inter_mode[p + 2].to_u64()) {
+        NEAR
+    } else {
+        NEW
+    }
+    if t.counting { t.counts.inter_mode[ctx * 4 + m - NEAREST] += 1 }
+    m
+}
+
+/// The nearest vector for a part of a small block, or the next one (6.5.14).
+@overflow(wrap)
+pub fn Tile.part_vector(mut t: Tile, l: u64, part: u64, next: bool) -> u32 {
+    let g = t.guess(t.refs[l], part)
+    if part == 0 { return if next { g[1] } else { g[0] } }
+    let own = l * 4
+    let first = t.vectors[(own + (if part == 3 { 2 } else { 0 })) & 7]
+    if !next { return first }
+    if part == 3 {
+        for k in [1u64, 0] { if t.vectors[(own + k) & 7] != first { return t.vectors[(own + k) & 7] } }
+    }
+    for v in g { if v != first { return v } }
+    0
+}
+
+/// Clause 6.4.19: a vector as its difference from `best`.
+@overflow(wrap)
+pub fn Tile.read_vector(mut t: Tile, d: [u8], best: u32) -> u32 {
+    let fine = t.h.fine && is_short(best)
+    let p = t.probs.mv_joint
+    let joint: u64 = if !t.a.get(d, p[0].to_u64()) { 0 } else if !t.a.get(d, p[1].to_u64()) { 1 } else if !t.a.get(d, p[2].to_u64()) { 2 } else { 3 }
+    if t.counting { t.counts.mv_joint[joint] += 1 }
+    let dy = if joint & 2 != 0 { t.read_part(d, 0, fine) } else { 0 }
+    let dx = if joint & 1 != 0 { t.read_part(d, 1, fine) } else { 0 }
+    let (x, y) = (across(best) + dx, down(best) + dy)
+    if x <= -16384 || x >= 16384 || y <= -16384 || y >= 16384 {
+        t.fault = true
+        return best
+    }
+    vector(x, y)
+}
+
+/// Clause 6.4.20; `c` is 0 for y and 1 for x.
+@overflow(wrap)
+pub fn Tile.read_part(mut t: Tile, d: [u8], c: u64, fine: bool) -> i32 {
+    let c = c & 1
+    let a = t.a
+    let minus = a.get(d, t.probs.mv_sign[c].to_u64())
+    let class: u64 = 0
+    let p = c * 10
+    if a.get(d, t.probs.mv_class[p].to_u64()) {
+        class = if !a.get(d, t.probs.mv_class[p + 1].to_u64()) {
+            1
+        } else if !a.get(d, t.probs.mv_class[p + 2].to_u64()) {
+            2 + bit(a.get(d, t.probs.mv_class[p + 3].to_u64()))
+        } else if !a.get(d, t.probs.mv_class[p + 4].to_u64()) {
+            4 + bit(a.get(d, t.probs.mv_class[p + 5].to_u64()))
+        } else if !a.get(d, t.probs.mv_class[p + 6].to_u64()) {
+            6
+        } else if !a.get(d, t.probs.mv_class[p + 7].to_u64()) {
+            7 + bit(a.get(d, t.probs.mv_class[p + 8].to_u64()))
+        } else {
+            9 + bit(a.get(d, t.probs.mv_class[p + 9].to_u64()))
+        }
+    }
+    let whole: u64 = 0
+    if class == 0 {
+        whole = bit(a.get(d, t.probs.mv_class0_bit[c].to_u64()))
+        if t.counting { t.counts.mv_class0_bit[c * 2 + whole] += 1 }
+    } else {
+        for i in 0..class {
+            let x = bit(a.get(d, t.probs.mv_bits[p + i].to_u64()))
+            if t.counting { t.counts.mv_bits[(p + i) * 2 + x] += 1 }
+            whole |= x << i
+        }
+    }
+    let q = if class == 0 { c * 6 + whole * 3 } else { c * 3 }
+    let f: [u64; 3] = [0; 3]
+    for i in 0..3 { f[i] = (if class == 0 { t.probs.mv_class0_fr[q + i] } else { t.probs.mv_fr[q + i] }).to_u64() }
+    let quarter: u64 = if !a.get(d, f[0]) { 0 } else if !a.get(d, f[1]) { 1 } else if !a.get(d, f[2]) { 2 } else { 3 }
+    let last: u64 = 1
+    if fine { last = bit(a.get(d, (if class == 0 { t.probs.mv_class0_hp[c] } else { t.probs.mv_hp[c] }).to_u64())) }
+    if t.counting {
+        t.counts.mv_sign[c * 2 + bit(minus)] += 1
+        t.counts.mv_class[c * 11 + class] += 1
+        if class == 0 {
+            t.counts.mv_class0_fr[c * 8 + whole * 4 + quarter] += 1
+            t.counts.mv_class0_hp[c * 2 + last] += 1
+        } else {
+            t.counts.mv_fr[c * 4 + quarter] += 1
+            t.counts.mv_hp[c * 2 + last] += 1
+        }
+    }
+    t.a = a
+    let base = if class == 0 { 0 } else { 2u64 << (class + 2) }
+    let size = (base + ((whole << 3) | (quarter << 1) | last) + 1).to_i32()
+    if minus { 0 - size } else { size }
+}

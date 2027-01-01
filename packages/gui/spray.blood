@@ -1,0 +1,77 @@
+namespace gui
+
+priv const SPRAY_MOST: u64 = 300
+priv const SPRAY_EDGE: f32 = 0.01
+
+@derive(Copy)
+priv struct Mote { x: f32, life: f32, pace: f32, sway: f32, high: f32, big: bool }
+
+@derive(Copy)
+pub struct Speck { pub x: f32, pub y: f32, pub tone: u64, pub big: bool }
+
+pub struct Spray {
+    priv motes: Vec<Mote> = []
+    priv bands: Vec<f32> = []
+    priv dice: u64 = 0x7a11_90c3
+    priv time: f32 = 0.0
+    priv beat: f32 = 0.0
+    priv usual: f32 = 0.0
+    priv alive: f32 = 0.0
+}
+
+priv fn mote(mut dice: u64) -> Mote {
+    Mote { x: roll_dice(mut dice), life: roll_dice(mut dice), pace: 0.35 + roll_dice(mut dice) * 0.75, sway: roll_dice(mut dice) * TAU, high: 0.35 + roll_dice(mut dice) * 0.65, big: roll_dice(mut dice) >= 0.7 }
+}
+
+priv fn Spray.wake(mut p: Spray) {
+    if !p.motes.is_empty() { return }
+    p.motes = [mote(mut p.dice) for _ in 0..SPRAY_MOST]
+    p.bands = [0.0f32 for _ in 0..audio.BANDS]
+}
+
+priv fn Spray.age(mut p: Spray, dt: f32) {
+    for i in 0..p.motes.len() {
+        p.motes[i].life += dt * p.motes[i].pace * (0.7 + p.beat * 0.9)
+        if p.motes[i].life < 1.0 { continue }
+        p.motes[i].life -= 1.0
+        p.motes[i].x = roll_dice(mut p.dice)
+    }
+}
+
+pub fn Spray.step(mut p: Spray, seconds: f32, beat: audio.Beat, playing: bool) -> bool {
+    p.wake()
+    let dt = std.f32.clamp(seconds, 0.001, 0.05)
+    p.time += dt
+    p.alive += ((if playing { 1.0 } else { 0.0 }) - p.alive) * ease(dt, if playing { 3.0 } else { 2.2 })
+    follow_bands(mut p.bands, beat.bands, ease(dt, 24.0), ease(dt, 5.0))
+    let jump = beat.kick - p.usual
+    p.usual += jump * ease(dt, 4.0)
+    p.beat = std.f32.max(p.beat * std.f32.exp(0.0 - dt * 5.0), std.f32.clamp(jump * 1.7, 0.0, 1.0))
+    p.age(dt)
+    if playing || p.alive > 0.01 { return true }
+    p.alive = 0.0
+    false
+}
+
+pub fn Spray.shows(p: Spray) -> bool { p.alive >= 0.01 }
+
+priv fn Spray.loud_at(p: Spray, x: f32) -> f32 {
+    let at = x * (audio.BANDS - 1).to_f32()
+    let b = std.num.min(at.to_u64(), audio.BANDS - 2)
+    p.bands[b] + (p.bands[b + 1] - p.bands[b]) * (at - b.to_f32())
+}
+
+priv fn Spray.speck(p: Spray, m: Mote, wide: f32, tall: f32) -> Speck {
+    let loud = p.loud_at(m.x)
+    let top = std.f32.min(0.10 + loud * loud * 1.5 + p.beat * 0.30, 1.0) * m.high * p.alive * tall
+    let rise = 1.0 - (1.0 - m.life) * (1.0 - m.life)
+    let lit = (1.0 - m.life) * p.alive * (0.55 + loud)
+    Speck {
+        x: (SPRAY_EDGE + m.x * (1.0 - 2.0 * SPRAY_EDGE)) * wide + std.f32.sin(p.time * 1.6 + m.sway + m.life * 4.0) * 5.0
+        y: tall - rise * top
+        tone: if lit > 0.62 { 2 } else if lit > 0.28 { 1 } else { 0 }
+        big: m.big
+    }
+}
+
+pub fn Spray.specks(p: Spray, wide: f32, tall: f32) -> Vec<Speck> { if p.shows() { [p.speck(m, wide, tall) for m in p.motes] } else { [] } }

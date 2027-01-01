@@ -1,0 +1,196 @@
+namespace lanes
+
+priv layer Unseen: Front {
+    fn ring() {}
+    fn seen() -> bool { false }
+}
+
+test "lyrics reuse what the radio answer already said about them" {
+    provide { std.sys.Host, Unseen } {
+        let next = std.sys.Fs.read_text("fixtures/next.json")?
+        let words = std.sys.Fs.read_text("fixtures/lyrics.json")?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/youtubei/v1/next", 200, next)
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200, words)
+            let l = Lanes.open()
+            defer l.release()
+            l.take(.Core(.FetchNext { video_id: "v1" }))
+            l.take(.Core(.FetchLyrics { video_id: "v1" }))
+            l.close()
+            library_worker("", l)
+            words_worker(l)
+            let asked = 0u64
+            for r in http.ClientStubCtrl.requests() { if r.url.contains("/next") { asked += 1 } }
+            assert asked == 1
+            assert l.inbox.len() == 2
+        }
+    }
+}
+
+test "a playlist asked for is still fetched when searches follow it" {
+    let old = Call.Mix { id: "OLD" }
+    let wanted = Call.Mix { id: "PL1" }
+    let half = Call.Core(.Search { query: "mo" })
+    let whole = Call.Core(.Search { query: "moon" })
+    let jobs = pick_fast(mut MixDesk {}, [old.clone(), wanted.clone(), move half, whole.clone(), wanted.clone()])
+    assert jobs == [move old, move whole, move wanted]
+}
+
+priv fn answer(file: str, name: str) needs { std.sys.Fs, http.ClientStubCtrl } {
+    let raw = (try std.sys.Fs.read("fixtures/synthetic/$file.json")).ok() ?? []
+    let shapes = std.json.Cursor.new(raw.view_of())
+    let body: Vec<u8> = []
+    if ((try shapes.opt_field(name)).ok() ?? .None) is .Some(at) { body = ((try at.raw()).ok() ?? []).to_vec() }
+    assert !body.is_empty()
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body }))
+}
+
+priv fn warns_of(msg: core.Msg, part: str) -> bool { msg is .NetworkError { detail } && detail.contains(part) }
+
+test "broken lyrics are told and leave the songs up next, a broken queue leaves the lyrics" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let l = Lanes.open()
+        defer l.release()
+        answer("next", "broken_lyrics")
+        assert run_next("n1", l.lyric_ids)[0] is .NextLoaded { tracks, .. } && tracks.len() == 2
+        let words = run_lyrics("n1", l.lyric_ids)
+        assert words[0] is .LyricsLoaded { result } && result.source == "none"
+        assert words.len() == 2 && warns_of(words[1], "lyrics")
+        answer("next", "broken_queue")
+        let news = run_next("n1", l.lyric_ids)
+        assert news.len() == 1 && warns_of(news[0], "up next")
+        answer("lyrics", "plain")
+        assert run_lyrics("n1", l.lyric_ids)[0] is .LyricsLoaded { result } && result.text == "Sample words"
+    }
+}
+
+test "a changed search and home are named, a playlist cut short is told and asked for anew" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        answer("search", "renamed_rows")
+        let found = run_search("sample")
+        assert found[0] is .SearchFailed(_) && warns_of(found[1], "search")
+        answer("home", "renamed_sections")
+        let home = HomeDesk {}
+        assert warns_of(home.open("")[0], "home")
+        let desk = MixDesk {}
+        let first = std.sys.Fs.read("fixtures/likes.json")?
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: first }))
+        assert desk.open("PL1").len() == 1 && !desk.resting()
+        answer("playlist", "more_renamed")
+        assert warns_of(desk.turn_page()[0], "playlist") && desk.resting()
+        answer("playlist", "broken_next_page")
+        let part = desk.open("PL1")
+        assert part[0] is .MixLoaded { tracks, .. } && !tracks.is_empty()
+        assert warns_of(part[1], "only in part")
+        answer("playlist", "none")
+        assert desk.open("PL1") == [core.Msg.MixLoaded { id: "PL1", tracks: [] }]
+    }
+}
+
+priv layer PathOfFilter: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let sorted = req.clone()
+        if req.body is .Json { data } {
+            for (code, path) in [("EgWKAQIgA", "artists"), ("EgWKAQIYA", "albums"), ("EgeKAQQoA", "playlists")] {
+                if data.contains(code) { sorted.url = "https://music.example.invalid/$path" }
+            }
+        }
+        http.Client.open(sorted)?
+    }
+    ..
+}
+
+priv fn row_of(id: str) -> str {
+    let row = "{\"musicResponsiveListItemRenderer\":{\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"$id\"}},\"flexColumns\":[{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"simpleText\":\"$id\"}}}]}}"
+    "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{\"musicShelfRenderer\":{\"contents\":[$row]}}]}}}}]}}}"
+}
+
+priv fn card_ids(feed: core.Feed) -> Vec<str> {
+    let out: Vec<str> = []
+    for pick in feed.picks { if pick is .Card(card) { out.push(card.id.clone()) } }
+    out
+}
+
+test "artists come before albums on one shelf and playlists fill the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        for (path, id) in [("artists", "UC1"), ("albums", "MPREb1"), ("playlists", "VLPL1")] { http.ClientStubCtrl.on_post("/$path", 200, row_of(id)) }
+        provide { PathOfFilter } {
+            let news = run_catalog("moon")
+            assert news is .SearchFound { query, shelves, fault } && query == "moon" && shelves.len() == 2 && fault.is_empty()
+            if news is .SearchFound { shelves, .. } {
+                assert shelves[0].title == "Artists and albums" && card_ids(shelves[0]) == ["UC1", "MPREb1"]
+                assert shelves[1].title == "Playlists" && card_ids(shelves[1]) == ["PL1"]
+            }
+        }
+    }
+}
+
+test "only the newest query is looked up, and a broken answer still ends the wait and is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Unseen, http.Client.Stub(.empty()) } {
+        answer("search", "renamed_sections")
+        let queries = std.sync.Channel.unbounded<str>()
+        let inbox = std.sync.Channel.unbounded<core.Msg>()
+        let _ = queries.try_send("mo")
+        let _ = queries.try_send("moon")
+        std.sync.Channel.close(queries)
+        catalog_worker(queries, inbox)
+        let news: Vec<core.Msg> = []
+        let _ = inbox.drain(mut news)
+        assert news.len() == 1
+        assert news[0] is .SearchFound { query, shelves, fault } && query == "moon" && shelves.is_empty() && fault.contains("could not read")
+        std.sync.Channel.release(move queries)
+        std.sync.Channel.release(move inbox)
+    }
+}
+
+priv fn settle(mut man: Shelfman, account: innertube.Account) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let _ = man.seat(account)
+    while !man.resting() { let _ = man.turn_page() }
+}
+
+priv fn channel_asks() -> u64 needs { http.ClientStubCtrl } {
+    [r.url.clone() for r in http.ClientStubCtrl.requests() if r.url.contains("accounts_list")].len()
+}
+
+test "the channel list is asked for once per sign-in, not once per channel" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let man = Shelfman {}
+        let member = innertube.Account.from_cookie("SAPISID=k")
+        settle(mut man, member)
+        member.page_id = "77"
+        settle(mut man, member)
+        assert channel_asks() == 1
+        settle(mut man, innertube.Account {})
+        assert channel_asks() == 1
+        settle(mut man, member)
+        assert channel_asks() == 2
+    }
+}
+
+test "ticks keep up with the speed of the sound, which stays for the next video" {
+    let h = Heard {}
+    h.follow(.PlayUrl { take: 4, url: "u", user_agent: "" })
+    h.follow(.SetSpeed(200))
+    h.state = .Playing
+    let snap = audio.Snapshot { state: .Playing, pos_ms: 5_200 }
+    assert audio_patience(h, snap, true) == 250_000_000
+    h.turned = 0
+    assert audio_patience(h, snap, true) == 410_000_000
+    assert audio_patience(h, snap, false) == 10_000_000_000
+    h.follow(.PlayUrl { take: 5, url: "u", user_agent: "" })
+    assert h.speed == 200 && h.take == 5
+}
+
+test "a new speed is told at once and once more when it is heard" {
+    provide { Unseen } {
+        let inbox = std.sync.Channel.unbounded<core.Msg>()
+        defer std.sync.Channel.release(move inbox)
+        let h = Heard { state: .Playing, second: 5 }
+        let snap = audio.Snapshot { state: .Playing, pos_ms: 5_200 }
+        h.report(snap, true, inbox)
+        assert inbox.len() == 0
+        h.follow(.SetSpeed(50))
+        for _ in 0..4 { h.report(snap, true, inbox) }
+        assert inbox.len() == 2
+    }
+}

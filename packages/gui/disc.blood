@@ -1,0 +1,146 @@
+namespace gui
+
+const DISC_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 3u32 }
+pub const LABEL: f32 = 0.62
+priv const PIVOT_X: f32 = 1.12
+priv const PIVOT_Y: f32 = -0.92
+pub const ARM_LONG: f32 = 1.30
+priv const LATE_S: f32 = 0.023
+priv const TIMELY_S: f32 = 0.0195
+
+pub struct Record {
+    pub sand: Sand = Sand {}
+    pub spray: Spray = Spray {}
+    pub beat: audio.Beat = audio.Beat {}
+    pub angle: f32 = 0.0
+    pub arm: f32 = 0.0
+    pub along: f32 = 0.0
+    pub cover: str = ""
+    pub face: Vec<u8> = []
+    pub side: u64 = 0
+    pub hung: bool = false
+    priv shown: Vec<u8> = []
+    priv shown_angle: f32 = -1.0
+    priv speed: f32 = 0.0
+    priv usual: f32 = 0.0167
+    priv seen: u64 = 0
+    pub moving: bool = false
+    pub sprays: bool = false
+}
+
+pub fn State.shows_disc(s: State) -> bool { s.staged() && !s.tube.on && (!s.films() || s.core.has_no_clip()) }
+
+priv fn State.may_move(s: State) -> bool { !s.calm && s.wet.seen && !s.tube.on }
+
+pub fn State.shows_sand(s: State) -> bool { s.shows_disc() && s.may_move() && s.prefs.blood_effects && !s.prefs.low_memory }
+
+pub fn State.shows_spray(s: State) -> bool { !s.staged() && s.may_move() && s.prefs.blood_effects && !s.prefs.low_memory && s.core.play.track is .Some(_) }
+
+pub fn State.listens(s: State) -> bool { s.sounding() && (s.shows_sand() || s.shows_spray()) }
+
+fn State.record_moves(s: State) -> bool { s.shows_disc() && s.may_move() && (s.sounding() || s.record.moving) }
+
+fn State.spray_moves(s: State) -> bool { s.shows_spray() && (s.sounding() || s.record.sprays) }
+
+priv fn Record.spin(mut r: Record, dt: f32, on: bool) -> bool {
+    let (to, haste): (f32, f32) = if on { (200.0, 2.6) } else { (0.0, 1.7) }
+    r.speed += (to - r.speed) * ease(dt, haste)
+    if !on && r.speed < 0.5 { r.speed = 0.0 }
+    r.angle += r.speed * dt
+    if r.angle >= 360.0 { r.angle -= 360.0 }
+    on || r.speed > 0.0
+}
+
+priv fn Record.swing(mut r: Record, dt: f32, on: bool) -> bool {
+    let to: f32 = if on { 1.0 } else { 0.0 }
+    if r.arm == to { return false }
+    r.arm += (to - r.arm) * ease(dt, 4.5)
+    if (r.arm - to).abs() < 0.002 { r.arm = to }
+    true
+}
+
+priv fn Record.keep_pace(mut r: Record, seconds: f32) {
+    r.usual += (std.f32.min(seconds, 0.1) - r.usual) * 0.05
+    r.seen += 1
+    if r.seen > 90 && r.usual > LATE_S { r.sand.lighten(); r.seen = 0 }
+    if r.seen > 600 && r.usual < TIMELY_S { r.sand.thicken(); r.seen = 0 }
+}
+
+priv fn State.step_disc(mut s: State, dt: f32) {
+    let on = s.sounding()
+    let turns = s.record.spin(dt, on)
+    let swings = s.record.swing(dt, on)
+    s.record.along += (s.done() - s.record.along) * ease(dt, 5.0)
+    s.record.moving = turns || swings
+    if !s.shows_sand() { return }
+    let beat = std.mem.replace(mut s.record.beat, audio.Beat {})
+    if s.record.sand.step(dt, beat, on) { s.record.moving = true }
+    s.record.keep_pace(dt)
+}
+
+fn State.step_record(mut s: State, dt: f32) {
+    if s.record_moves() { return s.step_disc(dt) }
+    if !s.spray_moves() { return }
+    let beat = std.mem.replace(mut s.record.beat, audio.Beat {})
+    s.record.sprays = s.record.spray.step(dt, beat, s.sounding())
+}
+
+fn State.keep_face(mut s: State, p: Painted) {
+    s.record.cover = p.want.url.clone()
+    s.record.side = p.want.side.to_u64()
+    s.record.face = p.pixels.clone()
+    s.record.shown_angle = -1.0
+    s.record.hung = false
+}
+
+pub fn State.has_face(s: State) -> bool { s.record.hung && !s.record.cover.is_empty() && s.record.cover == base_url(s.now_cover()) }
+
+priv fn is_inside(at: i64, n: i64) -> bool { at >= 0 && at < n }
+
+pub fn turned(face: Vec<u8>, side: u64, degrees: f32, mut out: Vec<u8>) {
+    let a = degrees * 3.14159265 / 180.0
+    let (cos, sin) = ((std.f32.cos(a) * 65_536.0).to_i64(), (std.f32.sin(a) * 65_536.0).to_i64())
+    let half = side.to_i64() * 32_768
+    let (n, r) = (side.to_i64(), side.to_i64() / 2)
+    for y in 0..side {
+        let dy = y.to_i64() - r
+        for x in 0..side {
+            let dx = x.to_i64() - r
+            if dx * dx + dy * dy > r * r { continue }
+            let from_x = (dx * cos + dy * sin + half) >> 16
+            let from_y = (dy * cos - dx * sin + half) >> 16
+            if !is_inside(from_x, n) || !is_inside(from_y, n) { continue }
+            copy_dot(face, (from_y * n + from_x).to_u64() * 4, mut out, (y * side + x) * 4)
+        }
+    }
+}
+
+priv fn copy_dot(from: Vec<u8>, a: u64, mut into: Vec<u8>, b: u64) {
+    into[b] = from[a]
+    into[b + 1] = from[a + 1]
+    into[b + 2] = from[a + 2]
+    into[b + 3] = from[a + 3]
+}
+
+fn State.hang_face(mut s: State, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    if !s.shows_disc() || s.record.face.is_empty() || s.record.shown_angle == s.record.angle { return false }
+    if s.record.shown.len() != s.record.face.len() { s.record.shown = s.record.face.clone() }
+    turned(s.record.face, s.record.side, s.record.angle, mut s.record.shown)
+    let first = !s.record.hung
+    s.record.hung = w.upload_external(DISC_SLOT, s.record.shown.view_of(), s.record.side, s.record.side, .Rgba8)
+    s.record.shown_angle = s.record.angle
+    first
+}
+
+priv fn arm_angle(r: f32) -> f32 {
+    let far = std.f32.sqrt(PIVOT_X * PIVOT_X + PIVOT_Y * PIVOT_Y)
+    let open = std.f32.acos(std.f32.clamp((far * far + ARM_LONG * ARM_LONG - r * r) / (2.0 * far * ARM_LONG), -1.0, 1.0))
+    std.f32.atan2(0.0 - PIVOT_Y, 0.0 - PIVOT_X) - open
+}
+
+pub fn arm_pivot() -> (f32, f32) { (PIVOT_X, PIVOT_Y) }
+
+pub fn Record.arm_turn(r: Record) -> f32 {
+    let (aside, first, last) = (arm_angle(1.27), arm_angle(0.955), arm_angle(0.69))
+    aside + (first + (last - first) * r.along - aside) * r.arm
+}

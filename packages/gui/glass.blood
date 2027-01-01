@@ -1,0 +1,14 @@
+namespace gui
+
+pub shareable extern service Glass {
+    fn settle() = "bym_glass_settle"
+    fn keep_title_bar() = "bym_glass_keep_title_bar"
+    fn seen() -> i32 = "bym_glass_seen"
+    fn calm() -> i32 = "bym_glass_calm"
+    fn main_seen() -> i32 = "bym_glass_main_seen"
+    fn look_again() = "bym_glass_look_again"
+    fn float_dress() = "bym_glass_float_dress"
+    fn float_look(mut out: FloatFacts) -> i32 = "bym_glass_float_look"
+    fn float_place(x: f32, y: f32, w: f32, h: f32) = "bym_glass_float_place"
+    fn float_home() = "bym_glass_float_home"
+}

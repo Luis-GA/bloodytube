@@ -1,0 +1,104 @@
+namespace gui
+
+priv const QUIET_WORDS: u32 = 0x6b5f62
+
+priv fn break_words(mut v: ui.View<Msg>, text: str, size: f32, w: f32) -> Vec<str> {
+    let font = ui.Font.sized(size, BOLD)
+    if v.measure_text(text, font) <= w { return [text.clone()] }
+    let gap = v.measure_text("a a", font) - v.measure_text("aa", font)
+    let rows: Vec<str> = []
+    let (row, wide): (str, f32) = ("", 0.0)
+    for part in text.split(" ") {
+        let more = v.measure_text(part, font)
+        if row.is_empty() {
+            row = part.clone()
+            wide = more
+        } else if wide + gap + more > w {
+            rows.push(row)
+            row = part.clone()
+            wide = more
+        } else {
+            row = "$row $part"
+            wide += gap + more
+        }
+    }
+    rows.push(row)
+    rows
+}
+
+priv fn verse_text(s: State, i: u64) -> str {
+    let text = s.core.lyrics.lines[i].text.trim()
+    if text.is_empty() { "♪" } else { text }
+}
+
+priv fn verse_height(mut v: ui.View<Msg>, s: State, i: u64) -> f32 {
+    if i >= s.core.lyrics.lines.len() { return 60.0 }
+    break_words(mut v, verse_text(s, i), s.verse_size(), s.words_w()).len().to_f32() * s.verse_line() + s.verse_gap()
+}
+
+priv fn State.words_h(s: State) -> f32 { s.main_h() - if s.staged() { STAGE_TOP } else { TOP_H + 56.0 } }
+
+priv fn first_verse(mut v: ui.View<Msg>, s: State) -> (u64, f32) {
+    let i = std.num.min(s.words.at.to_u64(), s.core.lyrics.lines.len() - 1)
+    let y = s.words_h() * 0.3 - (s.words.at - i.to_f32()) * verse_height(mut v, s, i) - s.words.off
+    while i > 0 && y > 0.0 {
+        i -= 1
+        y -= verse_height(mut v, s, i)
+    }
+    (i, y)
+}
+
+priv fn find_verses(mut v: ui.View<Msg>, s: State) -> Span {
+    let count = s.core.lyrics.lines.len() + 1
+    let (first, top) = first_verse(mut v, s)
+    while first + 1 < count && top + verse_height(mut v, s, first) <= 0.0 {
+        top += verse_height(mut v, s, first)
+        first += 1
+    }
+    let (end, y) = (first, top)
+    while end < count && y < s.words_h() {
+        y += verse_height(mut v, s, end)
+        end += 1
+    }
+    Span { first, end, top }
+}
+
+priv fn State.lit(s: State, i: u64) -> f32 {
+    if s.words.verse == 0 { 0.0 } else { std.f32.clamp(1.0 - (i.to_f32() - s.words.at).abs(), 0.0, 1.0) }
+}
+
+priv fn draw_sung(mut v: ui.View<Msg>, s: State, i: u64) {
+    if i >= s.core.lyrics.lines.len() {
+        return v.col_ix(i, ui.Box { h: px(60.0), justify: .End }) { v => line(mut v, "src", s.core.lyrics.source, .Fill, type_of(13.0, REGULAR, FAINT)) }
+    }
+    let rest = if v.hover_within(v.scope_id().index(i)) { 0xd0c6c8 } else if s.staged() { 0x9a8d90 } else { QUIET_WORDS }
+    let st = ui.Style { color: .Some(mix(ink(rest), ink(0xffffff), s.lit(i))), font: ui.Font.sized(s.verse_size(), BOLD) }
+    let text = verse_text(s, i)
+    let rows = break_words(mut v, text, s.verse_size(), s.words_w())
+    v.col_ix(i, ui.Box { h: px(rows.len().to_f32() * s.verse_line() + s.verse_gap()), gap: 0.0, pad: ui.Insets.xy(0.0, s.verse_gap() * 0.5) }) { v =>
+        v.on_click(.Sing(i))
+        v.describe(0, text)
+        for k in 0..rows.len() { v.text_box("$k", rows[k], .Fill, px(s.verse_line()), v.style(st)) }
+    }
+}
+
+fn draw_dusk(mut v: ui.View<Msg>, key: str, h: f32, below: bool, shade: ui.Color) {
+    let (from, to) = if below { (shade.with_alpha(0.0), shade) } else { (shade, shade.with_alpha(0.0)) }
+    v.col(key, ui.Box { h: .Fill, justify: if below { .End } else { .Start } }) { v =>
+        v.decorative()
+        v.rect("f", ui.Box { h: px(h), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from, to, vertical: true }) }) })
+    }
+}
+
+fn draw_song_words(mut v: ui.View<Msg>, s: State, dawn: ui.Color, dusk: ui.Color) {
+    let span = find_verses(mut v, s)
+    let at = ui.ListAt { first: span.first, end: span.end, anchor: span.first, top: span.top, sticky: .None, count: s.core.lyrics.lines.len() + 1 }
+    v.stack("sung", ui.Box { h: .Fill }) { v =>
+        v.list("verses", ui.Box { h: .Fill, pad: ui.Insets.xy(22.0, 0.0) }, at) { v =>
+            for i in span.first..span.end { draw_sung(mut v, s, i) }
+        }
+        rolls(mut v) { dy => .RightScroll(dy) }
+        draw_dusk(mut v, "dawn", 48.0, false, dawn)
+        draw_dusk(mut v, "dusk", 96.0, true, dusk)
+    }
+}

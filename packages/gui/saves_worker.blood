@@ -1,0 +1,148 @@
+namespace gui
+
+priv enum SaveSnag { Stopped, Lost, Refused, NoRoom, Other(str) }
+
+pub struct SaveLine {
+    pub orders: std.sync.Channel<SaveOrder>
+    pub news: std.sync.Channel<SaveNews>
+    pub turn: std.sync.Atomic<u64>
+}
+
+pub fn SaveLine.open() -> SaveLine {
+    SaveLine { orders: std.sync.Channel.unbounded(), news: std.sync.Channel.unbounded(), turn: std.sync.Atomic.new(0u64) }
+}
+
+pub fn SaveLine.release(move l: SaveLine) {
+    let SaveLine { orders, news, .. } = move l
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move news)
+}
+
+priv struct SaveJob { turn: u64, item: Saved, dir: str, got: u64 = 0, size: u64 = 0 }
+
+priv fn snag_words(x: SaveSnag) -> str {
+    match x {
+        .Stopped => ""
+        .Lost => "The connection was lost"
+        .Refused => "YouTube refused the download"
+        .NoRoom => "The file could not be written. The disk may be full"
+        .Other(why) => why.clone()
+    }
+}
+
+priv fn snag_of(e: innertube.Error) -> SaveSnag {
+    match e {
+        .Offline { .. } | .TimedOut => .Lost
+        .Unplayable { detail } => .Other(if detail.is_empty() { "This cannot be played" } else { detail.clone() })
+        _ => .Refused
+    }
+}
+
+priv fn snag_of_line(x: video.Snag) -> SaveSnag { if x is .Refused { .Refused } else if x is .Cancelled { .Stopped } else { .Lost } }
+
+priv fn url_word(url: str, name: str) -> str {
+    for part in url.replace("?", "&").split("&") { if part.starts_with("$name=") { return part[name.len() + 1..part.len()].clone() } }
+    ""
+}
+
+priv fn find_film(mut guest: str, x: Saved) -> innertube.Film needs { http.Client, innertube.SixLine, std.tasks.Tasks, std.sys.Process } fails { innertube.Error } {
+    if x.side == .Videos { return innertube.resolve_film(mut guest, x.id, x.tallest)? }
+    innertube.Film { sound: innertube.resolve_stream(mut guest, x.id)? }
+}
+
+priv fn find_streams(mut guest: str, x: Saved) -> innertube.Film needs { http.Client, innertube.SixLine, std.tasks.Tasks, std.sys.Process } fails { SaveSnag } {
+    match try find_film(mut guest, x) {
+        .Ok(film) => {
+            if film.is_live() { fail SaveSnag.Other("Live streams cannot be downloaded") }
+            if film.ended || film.sound.air.over { fail SaveSnag.Other("This stream has only just ended. Try again later") }
+            film.clone()
+        }
+        .Err(e) => fail snag_of(e)
+    }
+}
+
+priv fn SaveJob.tell(j: SaveJob, l: SaveLine, wake: Wake) needs { std.os.Libc } {
+    let _ = l.news.try_send(SaveNews { turn: j.turn, got: j.got, size: j.size })
+    wake.ring()
+}
+
+priv fn SaveJob.pour(mut j: SaveJob, l: SaveLine, wake: Wake, info: core.StreamInfo, half: str, size: u64) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { SaveSnag } {
+    let fd = std.sys.Fs.open(half, .Append) catch { _ => fail SaveSnag.NoRoom }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = std.sys.Fs.size(fd) catch { _ => fail SaveSnag.NoRoom }
+    let line = video.Line.to(info.url, info.user_agent)
+    j.got += at
+    while at < size {
+        if l.turn.load(.Acquire) != j.turn { fail SaveSnag.Stopped }
+        let bytes = line.next(at, size) catch { x => fail snag_of_line(x) }
+        std.sys.Fs.write_all(fd, bytes.view_of()) catch { _ => fail SaveSnag.NoRoom }
+        at += bytes.len()
+        j.got += bytes.len()
+        j.tell(l, wake)
+    }
+}
+
+priv fn SaveJob.pull(mut j: SaveJob, l: SaveLine, wake: Wake, info: core.StreamInfo, part: str) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { SaveSnag } {
+    let size = innertube.stream_size(info.url)
+    if size == 0 { fail SaveSnag.Other("This cannot be downloaded") }
+    let path = "${j.dir}/${j.item.key()}.$part"
+    let half = "$path-${url_word(info.url, "itag")}-$size.half"
+    if (try std.sys.Fs.stat(path)).ok() is .Some(known) && known.len == size { j.got += size; return }
+    j.pour(l, wake, info, half, size)?
+    std.sys.Fs.rename(half, path) catch { _ => fail SaveSnag.NoRoom }
+}
+
+priv fn SaveJob.pull_art(j: SaveJob) needs { http.Client, std.sys.Fs } {
+    let want = want_of(j.item.art, if j.item.side == .Songs { .Big } else { .Still }, 1.0)
+    let .Some(bytes) = (try fetch_want(want)).ok() else { return }
+    let _ = try std.sys.Fs.write("${j.dir}/${j.item.key()}.art", bytes)
+}
+
+priv fn SaveJob.run(mut j: SaveJob, mut guest: str, l: SaveLine, wake: Wake) -> innertube.Film needs { http.Client, innertube.SixLine, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc } fails { SaveSnag } {
+    let film = find_streams(mut guest, j.item)?
+    j.got = 0
+    j.size = innertube.stream_size(film.sound.url) + innertube.stream_size(film.picture.url)
+    if film.height > 0 { j.pull(l, wake, film.picture, "picture")? }
+    j.pull(l, wake, film.sound, "sound")?
+    j.pull_art()
+    film
+}
+
+priv fn drop_files(dir: str, key: str, only_halves: bool) needs { std.sys.Fs } {
+    let all = (try std.sys.Fs.list(dir)).ok() ?? []
+    for x in all {
+        if x.name.starts_with("$key.") && (!only_halves || x.name.ends_with(".half")) { let _ = try std.sys.Fs.remove("$dir/${x.name}") }
+    }
+}
+
+priv fn SaveJob.finish(mut j: SaveJob, mut guest: str, l: SaveLine, wake: Wake) -> SaveNews needs { http.Client, innertube.SixLine, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let trouble = ""
+    for _ in 0u64..2 {
+        match try j.run(mut guest, l, wake) {
+            .Ok(film) => {
+                drop_files(j.dir, j.item.key(), true)
+                return SaveNews { turn: j.turn, step: .Done, got: j.got, size: j.size, wide: film.width, high: film.height }
+            }
+            .Err(x) => trouble = snag_words(x)
+        }
+        if trouble.is_empty() { break }
+        guest = ""
+    }
+    SaveNews { turn: j.turn, step: .Failed, got: j.got, size: j.size, trouble }
+}
+
+pub fn save_worker(dir: str, l: SaveLine, wake: Wake) needs { http.Client, innertube.SixLine, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.os.Libc } {
+    let guest = ""
+    if dir.is_empty() { return }
+    while (try l.orders.recv()).ok() is .Some(order) {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        match order {
+            .Drop(keys) => for key in keys { drop_files(dir, key, false) }
+            .Load { turn, item } => {
+                let j = SaveJob { turn, item: item.clone(), dir: dir.clone() }
+                let _ = l.news.try_send(j.finish(mut guest, l, wake))
+                wake.ring()
+            }
+        }
+    }
+}

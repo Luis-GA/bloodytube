@@ -1,0 +1,64 @@
+/// Inter prediction of 10- and 12-bit samples at the reference's own size (8.5.2.4).
+/// Eight taps can sum to 184 * 4095. Accumulate pairs in 32 bits and clip after each pass.
+namespace vp9
+
+@inline(always)
+@overflow(wrap)
+priv fn deep_taps(taps: u64, f: u64) -> [simd<i16, 16>; 4] {
+    let p = ((taps & 3) * 16 + (f & 15)) * 8
+    let c: [simd<i16, 16>; 4] = [all(0); 4]
+    for k in 0..4 { c[k] = factors(TAPS[p + 2 * k].to_i32(), TAPS[p + 2 * k + 1].to_i32()) }
+    c
+}
+
+/// For a horizontal pass, the samples to multiply in pairs are neighbours already.
+/// For a vertical one take even columns from two rows, then odd columns from the same rows.
+@inline(always)
+@overflow(wrap)
+priv fn deep_sum(s: [u8], at: u64, step: u64, c: [simd<i16, 16>; 4], top: simd<i16, 16>) -> simd<i16, 16> {
+    let (even, odd) = (std.simd.i32x8.splat(64), std.simd.i32x8.splat(64))
+    for k in 0..4 {
+        let a = std.simd.i16x16.load(s, 2 * (at + 2 * k * step))
+        let b = std.simd.i16x16.load(s, 2 * (at + (2 * k + 1) * step))
+        if step == 1 {
+            even += a.madd(c[k])
+            odd += b.madd(c[k])
+        } else {
+            let (x, y) = (wide(a), wide(b))
+            let half = std.simd.i32x8.splat(16)
+            even += blend(x, y << half).madd(c[k])
+            odd += blend(x >> half, y).madd(c[k])
+        }
+    }
+    blend(even >> std.simd.i32x8.splat(7), odd << std.simd.i32x8.splat(9)).max(all(0)).min(top)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_deep(mut d: [u8], at: u64, w: u64, v: simd<i16, 16>) {
+    if w >= 16 {
+        v.store(mut d, 2 * at)
+    } else {
+        let t: [u8; 32] = [0; 32]
+        v.store(mut t, 0)
+        if w == 8 { std.simd.u8x16.load(t, 0).store(mut d, 2 * at) } else { std.bytes.store_u64_le_slice(mut d, 2 * at, std.bytes.load_u64_le(t, 0)) }
+    }
+}
+
+/// With a zero step the two references are averaged without interpolation.
+@inline(always)
+@overflow(wrap)
+priv fn deep_block(s: [u8], at: u64, line: u64, step: u64, taps: u64, f: u64, mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool, depth: u64) {
+    let c = deep_taps(taps, f)
+    let top = all(((1u64 << depth) - 1).to_i16())
+    for y in 0..n {
+        let x: u64 = 0
+        while x < w {
+            let (from, out) = (at + y * line + x, to + y * stride + x)
+            let v = if step == 0 { std.simd.i16x16.load(s, 2 * from) } else { deep_sum(s, from, step, c, top) }
+            if mix { v = (v + std.simd.i16x16.load(d, 2 * out) + all(1)) >> all(1) }
+            put_deep(mut d, out, w, v)
+            x += 16
+        }
+    }
+}

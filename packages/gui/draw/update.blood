@@ -1,0 +1,59 @@
+namespace gui
+
+priv const UPDATE_PILL: f32 = 34.0
+
+fn update_id() -> ui.Id { side_id().child("update") }
+
+priv fn update_style(s: State) -> ui.Style {
+    if s.update_calls() { return strong() }
+    if s.update_waits() { return ui.Style { corners: .Capsule, bg: .Some(white(0.06)), clip_children: true } }
+    if s.update == .Manual { return quiet() }
+    ui.Style { corners: .Capsule, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.06)), pressed_bg: .Some(white(0.1)) }
+}
+
+priv fn update_ink(s: State) -> u32 { if s.update_calls() || s.update == .Manual { 0xffffff } else { DIM } }
+
+priv fn draw_update_words(mut v: ui.View<Msg>, look: Covers, s: State) {
+    let rgb = update_ink(s)
+    v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { v =>
+        if s.update == .Checking { spinner(mut v, "i", 18.0, DIM) } else { sign(mut v, look, "i", "update", 18.0, 16.0, rgb) }
+        line(mut v, "t", update_label(s), .Fill, type_of(13.5, HALF, rgb))
+    }
+}
+
+priv fn draw_update_pill(mut v: ui.View<Msg>, look: Covers, s: State) {
+    v.stack("pill", ui.Box { h: .Fill, style: v.style(update_style(s)) }) { v =>
+        if s.update is .Fetching(percent) {
+            let w = (s.side_list_w() - 20.0) * std.num.min(percent, 100).to_f32() / 100.0
+            v.rect("done", ui.Box { w: px(w), h: .Fill, style: v.style(ui.Style { bg: .Some(ink_a(BLOOD, 0.45)) }) })
+        }
+        if !s.update_waits() {
+            v.on_click(.Update)
+            v.describe(0, update_label(s))
+        }
+        draw_update_words(mut v, look, s)
+    }
+}
+
+priv fn draw_update_ask(mut v: ui.View<Msg>) {
+    draw_press(mut v, "later", "Later", quiet(), .UpdateKept)
+    draw_press(mut v, "restart", "Restart", strong(), .Update)
+}
+
+priv fn draw_update_folded(mut v: ui.View<Msg>, look: Covers, s: State) {
+    if s.update_waits() { return spinner(mut v, "me", 40.0, DIM) }
+    let g = Glyph { box: 40.0, size: 20.0, rgb: if s.update_calls() || s.restarting { BLOOD } else { DIM } }
+    icon(mut v, look, "me", "update", update_tip(s), g, .Update)
+}
+
+fn draw_update(mut v: ui.View<Msg>, look: Covers, s: State, open: f32) {
+    if s.update == .Off { return }
+    if open <= 0.0 {
+        v.row("update", ui.Box { h: px(UPDATE_H), align: .Center, justify: .Center }) { v => draw_update_folded(mut v, look, s) }
+        return
+    }
+    let gap = (UPDATE_H - UPDATE_PILL) * 0.5
+    v.row("update", ui.Box { h: px(UPDATE_H), gap: 8.0, pad: ui.Insets.xy(10.0, gap), style: v.style(ui.Style { opacity: open }) }) { v =>
+        if s.restarting { draw_update_ask(mut v) } else { draw_update_pill(mut v, look, s) }
+    }
+}

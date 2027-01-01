@@ -1,0 +1,59 @@
+namespace gui
+
+priv const LIST_MOST: u64 = 2_000
+
+pub fn Shown.gathers(x: Shown) -> bool { x.spot.kind == .List && x.items.len() < LIST_MOST }
+
+pub fn Shown.plays_whole(x: Shown) -> bool { x.spot.kind is .List | .Likes && !x.items.is_empty() }
+
+pub fn Shown.total_ms(x: Shown) -> u64 {
+    let sum: u64 = 0
+    for v in x.items { sum += core.parse_duration_ms(v.length) }
+    sum
+}
+
+pub fn count_videos(n: u64) -> str { if n == 1 { "1 video" } else { "$n videos" } }
+
+pub fn Shown.list_facts(x: Shown) -> str {
+    let more = if x.gathers() && (x.loading || !x.next.is_empty()) { "  •  adding up the rest" } else { "" }
+    let ms = x.total_ms()
+    if ms == 0 { "${count_videos(x.items.len())}$more" } else { "${count_videos(x.items.len())}  •  ${length(ms)}$more" }
+}
+
+priv fn next_dice(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+pub fn mixed_order(n: u64, seed: u64) -> Vec<u64> {
+    let dice = seed | 1
+    let order: Vec<u64> = [i for i in 0..n]
+    for i in 1..order.len() {
+        let j = next_dice(mut dice) % (i + 1)
+        let was = order[i]
+        order[i] = order[j]
+        order[j] = was
+    }
+    order
+}
+
+pub fn mixed_up(list: Vec<core.Video>, seed: u64) -> Vec<core.Video> { [list[i].clone() for i in mixed_order(list.len(), seed)] }
+
+priv fn TubeSide.here_list(t: TubeSide) -> str { if t.here.spot.kind == .List { t.here.spot.id.clone() } else { "" } }
+
+fn play_whole(mut s: State, mixed: bool) {
+    let all = playable(s.tube.here.items)
+    if all.is_empty() { s.core.toast = "There is nothing to play in here"; return }
+    let line = if mixed { mixed_up(all, s.now_ns) } else { all }
+    let list = if mixed { "" } else { s.tube.here_list() }
+    start_video(mut s, line[0].clone(), line)
+    s.tube.line_of = list
+}
+
+fn State.lengthen_line(mut s: State) {
+    if s.tube.line_of.is_empty() || s.tube.line_of != s.tube.here.spot.id { return }
+    s.tube.line = playable(s.tube.here.items)
+    s.line_up_videos()
+}

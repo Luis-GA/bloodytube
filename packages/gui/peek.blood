@@ -1,0 +1,222 @@
+namespace gui
+
+const PEEK_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 2u32 }
+const PEEK_REST_NS: u64 = 500_000_000
+const PEEK_ROUNDS: u64 = 8
+const NOWHERE: (f32, f32) = (-1.0, -1.0)
+priv const PEEK_GROW: f32 = 8.0
+priv const IDLE_MS: u64 = 60_000
+priv const AWAIT_MS: u64 = 100
+
+pub struct Peek {
+    pub pointer: std.cell.Cell<(f32, f32)> = std.cell.Cell.new(NOWHERE)
+    pub on: bool = false
+    pub id: str = ""
+    pub done: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Plot {
+    pub rec: bool = false
+    pub i: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub pic_w: f32 = 0.0
+    pub pic_h: f32 = 0.0
+    pub grow: f32 = PEEK_GROW
+}
+
+fn Plot.holds(p: Plot, at: (f32, f32)) -> bool {
+    let (x, y) = at
+    x >= p.x - PEEK_GROW && x < p.x + p.w + PEEK_GROW && y >= p.y - p.grow && y < p.y + p.h + p.grow
+}
+
+priv fn State.found_plot(s: State, i: u64, y: f32) -> Plot {
+    let w = s.found_thumb()
+    let h = std.f32.round(w * 9.0 / 16.0)
+    Plot { i, x: GAP, y, w: s.tube_inner(), h, pic_w: w, pic_h: h }
+}
+
+priv fn State.card_plots(s: State, row: u64, y: f32, mut out: Vec<Plot>) {
+    let count = s.tube.here.items.len()
+    if s.tube.here.listed() { return out.push(s.found_plot(row, y)) }
+    let (n, w) = s.tube_cards()
+    let pic_h = std.f32.round(w * if s.tube_shorts() { 16.0 / 9.0 } else { 9.0 / 16.0 })
+    for i in row * n..std.num.min((row + 1) * n, count) {
+        out.push(Plot { i, x: GAP + (i - row * n).to_f32() * (w + 16.0), y, w, h: s.tube_row_h() - 16.0, pic_w: w, pic_h })
+    }
+}
+
+priv fn rec_plot(i: u64, x: f32, y: f32, w: f32) -> Plot { Plot { rec: true, i, x, y, w, h: 94.0, pic_w: 168.0, pic_h: 94.0, grow: (REC_H - 94.0) * 0.5 } }
+
+priv fn State.feed_plots(s: State) -> Vec<Plot> {
+    let page = s.tube_page()
+    let sp = page.span(s.tube.here.off, s.tube_h())
+    let y = sp.top
+    let out: Vec<Plot> = []
+    for b in sp.first..sp.end {
+        if b >= 2 && b - 2 < page.racks.len() { s.card_plots(b - 2, y, mut out) }
+        y += page.size(b)
+    }
+    out
+}
+
+priv fn State.side_plots(s: State) -> Vec<Plot> {
+    let page = s.right_page()
+    let sp = page.span(own_off(page, s.tube.here.off, s.tube_h()), s.tube_h())
+    let y = sp.top
+    let out: Vec<Plot> = []
+    for b in sp.first..sp.end {
+        if b >= 2 && b - 2 < page.racks.len() { out.push(rec_plot(b - 2, GAP * 2.0 + s.watch_w(), y, s.recs_w())) }
+        y += page.size(b)
+    }
+    out
+}
+
+priv fn State.low_plots(s: State) -> Vec<Plot> {
+    let y = 0.0 - own_off(s.left_page(), s.tube.here.off, s.tube_h())
+    let out: Vec<Plot> = []
+    for (part, h) in s.watch_parts() {
+        if part is .Rec(i) && y + h > 0.0 && y < s.tube_h() { out.push(rec_plot(i, GAP, y, s.watch_w())) }
+        y += h
+    }
+    out
+}
+
+pub fn State.plots(s: State) -> Vec<Plot> {
+    if s.on_shorts() { return [] }
+    if s.tube.here.spot.kind != .Watch { return s.feed_plots() }
+    if s.tube_two() { s.side_plots() } else { s.low_plots() }
+}
+
+fn plot_at(all: Vec<Plot>, at: (f32, f32)) -> Option<Plot> {
+    for p in all { if p.holds(at) { return .Some(p) } }
+    .None
+}
+
+pub fn State.pointed(s: State) -> Option<Plot> {
+    let at = s.peek.pointer.get()
+    if !s.tube.on || s.film.broad || s.laid_out() || at == NOWHERE { return .None }
+    plot_at(s.plots(), at)
+}
+
+pub fn State.video_of(s: State, p: Plot) -> core.Video { if p.rec { s.tube.watch.ahead.items[p.i].clone() } else { s.tube.here.items[p.i].clone() } }
+
+fn State.page_spot(s: State, x: f32, y: f32) -> (f32, f32) {
+    let (w, _) = s.mini_size()
+    let room = s.mini_room()
+    let under_mini = room > 0.0 && x >= s.tube_w() - w - MINI_GAP && y >= s.tube_h() - room
+    if y < 0.0 || under_mini { NOWHERE } else { (x, y) }
+}
+
+fn follow_pointer(s: State, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let to = match e.kind { .Move => s.page_spot(e.x, e.y - TUBE_TOP), .Leave => NOWHERE, _ => return .Pass }
+    let was = s.peek.pointer.get()
+    s.peek.pointer.set(to)
+    if was == to { return .Pass }
+    let all = s.plots()
+    if plot_at(all, was) == plot_at(all, to) { .Pass } else { .Send(.Nothing) }
+}
+
+fn can_preview(x: core.Video) -> bool { x.kind == .Video && !x.live && !x.moving.is_empty() }
+
+pub fn State.peek_wish(s: State) -> (str, str) {
+    if !s.prefs.hover_previews || s.prefs.low_memory { return ("", "") }
+    let .Some(p) = s.pointed() else { return ("", "") }
+    let x = s.video_of(p)
+    if can_preview(x) { (x.id.clone(), x.moving.clone()) } else { ("", "") }
+}
+
+pub fn State.peek_place(s: State) -> u64 {
+    let t = s.tube
+    stamp([t.page_turn, t.watch_turn, bits(t.here.off), t.back.len(), t.ahead.len(), flag(t.here.spot.kind == .Watch), bits(s.w), bits(s.h), t.here.at, t.here.items.len(), t.watch.ahead.items.len(), s.talk_place(), flag(t.watch_loading) + flag(t.open_about) * 2 + flag(s.guide_w() > GUIDE_SMALL) * 4 + flag(s.guide_w() > 0.0) * 8 + flag(s.film.broad) * 16 + flag(t.on) * 32 + flag(s.aside) * 64])
+}
+
+pub struct Peeker {
+    id: str = ""
+    url: str = ""
+    place: u64 = 0
+    at: (f32, f32) = NOWHERE
+    seen: bool = false
+    since_ns: u64 = 0
+    due_ns: u64 = 0
+    asked: bool = false
+    over: bool = false
+    bound: bool = false
+    reel: Option<Moving> = .None
+    easel: Easel = Easel {}
+}
+
+pub fn Peeker.nap_ms(p: Peeker, now_ns: u64) -> u64 {
+    if p.id.is_empty() || p.over { return IDLE_MS }
+    if p.asked && p.reel is .None { return AWAIT_MS }
+    let due = if p.asked { p.due_ns } else { p.since_ns + PEEK_REST_NS }
+    (due - std.num.min(now_ns, due)) / 1_000_000 + 1
+}
+
+priv fn Peeker.thread_reel(mut p: Peeker, mut look: Covers, now_ns: u64) {
+    if p.id.is_empty() || p.over || p.reel is .Some(_) || now_ns < p.since_ns + PEEK_REST_NS { return }
+    if !p.asked { look.ask_moving(p.url) }
+    p.asked = true
+    let .Some(bytes) = look.moving(p.url) else { return }
+    p.reel = read_moving(move bytes)
+    p.over = p.reel is .None
+    p.due_ns = now_ns
+}
+
+priv fn Peeker.stands(p: Peeker, place: u64, at: (f32, f32), seen: bool) -> bool { place == p.place && at == p.at && seen == p.seen }
+
+pub fn Peeker.turn(mut p: Peeker, mut look: Covers, mut s: State, seen: bool, now_ns: u64) {
+    let (place, at) = (s.peek_place(), s.peek.pointer.get())
+    if p.stands(place, at, seen) { return p.thread_reel(mut look, now_ns) }
+    p.at = at
+    p.seen = seen
+    let (id, url) = if seen { s.peek_wish() } else { ("", "") }
+    if id == p.id && place == p.place { return p.thread_reel(mut look, now_ns) }
+    s.peek.on = false
+    if id.is_empty() { look.forget_reels() }
+    p = Peeker { id, url, place, at, seen, since_ns: now_ns, bound: p.bound }
+}
+
+priv fn Peeker.finish(mut p: Peeker, mut s: State) {
+    p.over = true
+    p.reel = .None
+    p.easel = Easel {}
+    s.peek.on = false
+}
+
+fn Peeker.step(mut p: Peeker, mut s: State, now_ns: u64) -> bool {
+    let .Some(m) = p.reel else { return false }
+    if now_ns < p.due_ns { return false }
+    let at = p.easel.next % m.cuts.len()
+    if p.easel.next >= m.cuts.len() * PEEK_ROUNDS || !p.easel.develop(m) { p.finish(mut s); return false }
+    p.due_ns = std.num.max(p.due_ns + m.cuts[at].ms * 1_000_000, now_ns)
+    s.peek.id = p.id.clone()
+    s.peek.done = (at + 1).to_f32() / m.cuts.len().to_f32()
+    true
+}
+
+priv fn Peeker.take_down(mut p: Peeker, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    w.clear_external(PEEK_SLOT)
+    p.bound = false
+    true
+}
+
+pub fn Peeker.show(mut p: Peeker, mut w: ui.Window, mut s: State, now_ns: u64) -> bool needs { ui.WindowHost } {
+    if p.bound && p.reel is .None { return p.take_down(mut w) }
+    if !p.step(mut s, now_ns) { return false }
+    let .Some(m) = p.reel else { return false }
+    p.bound = w.upload_external(PEEK_SLOT, p.easel.pixels.view_of(), m.wide, m.high, .Rgba8)
+    s.peek.on = p.bound
+    p.bound
+}
+
+fn show_peek(mut r: ui.app.Runner<Pane, Msg>, mut look: Covers, mut p: Peeker, mut s: State, seen: bool) needs { ui.WindowHost, std.sys.Clock } {
+    let was = s.peek.on
+    p.turn(mut look, mut s, seen, std.sys.Clock.now())
+    let changed = false
+    let _ = r.with_window(Pane.Main) { mut w => changed = p.show(mut w, mut s, std.sys.Clock.now()) }
+    if changed || s.peek.on != was { r.invalidate(Pane.Main) }
+}
