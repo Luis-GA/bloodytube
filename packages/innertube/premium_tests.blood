@@ -58,6 +58,8 @@ test "the player version and its stamp are read from the pages" {
     assert player_stamp(SCRIPT) == 20802 && player_stamp("none") == 0
 }
 
+priv fn stand_in() -> str { if std.os.target() == .Windows { "fixtures/unlock.cmd" } else { "fixtures/unlock.sh" } }
+
 test "a premium desk opens the best stream and keeps one player script" {
     provide { std.sys.Host, std.tasks.PoolTasks, JscUnlock, SixLine.Canned("") } {
         let dir = fresh_dir("premium")
@@ -67,7 +69,7 @@ test "a premium desk opens the best stream and keeps one player script" {
             answer_player_pages()
             http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, full_answer("locked"))
             http.ClientStubCtrl.on_get("/play", 206, "ab")
-            let desk = Desk { lock: Lock { helper: "fixtures/unlock.sh", dir: dir.clone(), patient: true } }
+            let desk = Desk { lock: Lock { helper: stand_in(), dir: dir.clone(), patient: true } }
             desk.seat(Account.from_cookie("SAPISID=k"))
             assert desk.plan == .Premium
             let info = desk.resolve("v1")?
@@ -92,11 +94,11 @@ test "a desk in a hurry plays as a guest until the player script is there" {
             http.ClientStubCtrl.on_post("/youtubei/v1/visitor_id", 200, "{\"responseContext\":{\"visitorData\":\"g1\"}}")
             http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, answer_of(1, "$plain,${format_of(774, "webm; codecs=opus", 268_000, "locked")}"))
             http.ClientStubCtrl.on_get("/play", 206, "ab")
-            let quick = Desk { lock: Lock { helper: "fixtures/unlock.sh", dir: dir.clone() } }
+            let quick = Desk { lock: Lock { helper: stand_in(), dir: dir.clone() } }
             quick.seat(Account.from_cookie("SAPISID=k"))
             assert http.ClientStubCtrl.requests().is_empty()
             assert quick.resolve("v1")?.bitrate == 134_000
-            let patient = Desk { lock: Lock { helper: "fixtures/unlock.sh", dir: dir.clone(), patient: true } }
+            let patient = Desk { lock: Lock { helper: stand_in(), dir: dir.clone(), patient: true } }
             patient.seat(Account.from_cookie("SAPISID=k"))
             assert patient.plan == .Premium && quick.plan == .Unknown
             assert quick.resolve("v1")?.bitrate == 268_000
@@ -116,7 +118,7 @@ test "a stream that will not open falls back to the guest one" {
             http.ClientStubCtrl.on_post("/youtubei/v1/visitor_id", 200, "{\"responseContext\":{\"visitorData\":\"g1\"}}")
             http.ClientStubCtrl.on_post("/youtubei/v1/player", 200, both)
             http.ClientStubCtrl.on_get("/play", 206, "ab")
-            let desk = Desk { lock: Lock { helper: "fixtures/unlock.sh", dir: dir.clone(), patient: true } }
+            let desk = Desk { lock: Lock { helper: stand_in(), dir: dir.clone(), patient: true } }
             desk.seat(Account.from_cookie("SAPISID=k"))
             for _ in 0..4 { assert desk.resolve("v1")?.bitrate == 134_000 }
             assert !desk.lock.usable()
