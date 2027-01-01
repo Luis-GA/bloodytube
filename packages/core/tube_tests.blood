@@ -101,3 +101,8 @@ test "videos stay out of the music palette" {
     on(mut s, .PlayVideo(video("v1")))
     for h in build_palette(s, "video").found { assert !h.label.starts_with("Video ") }
 }
+
+test "a picture kept on this computer is told from a video id, also on Windows" {
+    for place in ["/home/a/x.art", "C:\\Users\\a/x.art", "D:/a/x.art"] { assert is_own_file(place) && still_of(place) == place }
+    for other in ["", "a", "dQw4w9WgXcQ", "https://i.ytimg.com/vi/a/b.jpg"] { assert !is_own_file(other) }
+}

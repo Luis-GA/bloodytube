@@ -5,6 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Namespace Hand -Name Mouse -MemberDefinition @"
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, uint data, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr window, uint what, System.IntPtr a, System.IntPtr b);
 "@
 
 function Save-Screen([string]$Name) {
@@ -44,7 +45,8 @@ Copy-Item fixtures/offline/* $home_dir -Recurse -Force
 
 $running = Start-Process (Join-Path $App "bin\BloodyTube.exe") -PassThru
 Look "1-home" 10
-if (-not $running.MainWindowHandle) { throw "BloodyTube shows no window" }
+$window = $running.MainWindowHandle
+if (-not $window) { throw "BloodyTube shows no window" }
 Press-At 110 325
 Look "2-downloads" 2
 Press-At 480 290
@@ -54,7 +56,7 @@ Press-At 872 560
 Look "5-floating" 3
 Look "6-floating-later" 2
 $moves = (Get-Patch "3-video") -ne (Get-Patch "4-video-later")
-$running.CloseMainWindow() | Out-Null
+[Hand.Mouse]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
 if (-not $running.WaitForExit(10000)) { $running.Kill(); throw "BloodyTube did not close" }
 "closed with code $($running.ExitCode)"
 if (-not $moves) { throw "the picture does not move" }

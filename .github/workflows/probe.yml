@@ -1,0 +1,48 @@
+name: Probe
+
+on:
+  push:
+    branches: [windows]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.29
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ffmpeg
+          key: ffmpeg-windows-${{ hashFiles('scripts/ffmpeg') }}
+          fail-on-cache-miss: true
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
+      - name: Probe
+        shell: bash
+        run: |
+          set +e
+          mkdir -p packages/audio/vendor/lib
+          cp -R out/ffmpeg/include packages/audio/vendor/include
+          cp out/ffmpeg/bin/*.lib packages/audio/vendor/lib/
+          export PATH="$PWD/out/ffmpeg/bin:$PATH"
+          cp out/ffmpeg/bin/*.dll /c/Windows/System32/; echo "copied $?"; ls -la /c/Windows/System32/{av,sw}*.dll
+          touch "$RUNNER_TEMP/mark"
+          t="gui.the picture keeps its shape in any room"
+          echo "== plain"; blood test "$t" 2>&1 | tail -4
+          echo "== cohort 0"; BLOOD_TEST_COHORT=0 blood test "$t" 2>&1 | tail -4
+          echo "== vm"; BLOOD_TEST_VM=1 blood test "$t" 2>&1 | tail -4
+          echo "== release"; blood test "$t" --release 2>&1 | tail -4
+          echo "== programs"
+          find . "$LOCALAPPDATA" "$USERPROFILE/.blood" "$USERPROFILE/.cache" "$RUNNER_TEMP" "$TEMP" -newer "$RUNNER_TEMP/mark" \( -name '*.exe' -o -name '*.dll' \) 2>/dev/null | sort -u | head -20 | tee list
+          while read -r f; do echo "-- $f"; ls -la "$(dirname "$f")" | head -12; llvm-objdump -p "$f" | grep 'DLL Name'; "$f" < /dev/null 2>&1 | head -5; echo "exit ${PIPESTATUS[0]}"; env -i "$f" < /dev/null 2>&1 | head -5; echo "bare exit ${PIPESTATUS[0]}"; done < list
+          true
