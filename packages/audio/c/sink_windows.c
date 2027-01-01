@@ -18,6 +18,7 @@
 #define BYM_STALL_MS 4000u
 #define BYM_DRAIN_MS 2000u
 #define BYM_LOOK_MS 1000u
+#define BYM_QUIET_PARTS 5
 
 static const GUID enumerator_class = { 0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e } };
 static const GUID enumerator_id = { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
@@ -34,11 +35,14 @@ struct BymSink {
     LPWSTR device_id;
     BymStop stop;
     ULONGLONG looked_at;
+    ULONGLONG quiet_at;
+    int64_t quiet_frames;
     UINT32 room;
     int64_t device_ms;
     int32_t rate;
     int32_t started;
     int32_t held;
+    int32_t deaf;
 };
 
 static int32_t is_stopped(BymSink *s) {
@@ -48,7 +52,6 @@ static int32_t is_stopped(BymSink *s) {
 static void put_err(char *buf, int32_t cap, HRESULT hr) {
     if (!buf || cap <= 0) return;
     if (hr == S_OK) snprintf(buf, (size_t)cap, "audio output stalled");
-    else if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) snprintf(buf, (size_t)cap, "no speakers or headphones found");
     else snprintf(buf, (size_t)cap, "Windows audio error 0x%08lx", (unsigned long)hr);
 }
 
@@ -93,14 +96,30 @@ static HRESULT start_client(BymSink *s, IMMDevice *device) {
 
 static HRESULT open_device(BymSink *s) {
     IMMDevice *device = NULL;
-    HRESULT hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(s->devices, eRender, eMultimedia, &device);
-    if (FAILED(hr)) return hr;
-    hr = IMMDevice_GetId(device, &s->device_id);
+    s->looked_at = GetTickCount64();
+    s->deaf = FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(s->devices, eRender, eMultimedia, &device));
+    if (s->deaf) return S_OK;
+    HRESULT hr = IMMDevice_GetId(device, &s->device_id);
     if (SUCCEEDED(hr)) hr = start_client(s, device);
     IMMDevice_Release(device);
     if (FAILED(hr)) drop_device(s);
-    s->looked_at = GetTickCount64();
     return hr;
+}
+
+static int64_t quiet_waiting(BymSink *s) {
+    ULONGLONG now = GetTickCount64();
+    int64_t gone = s->started ? (int64_t)(now - s->quiet_at) * s->rate / 1000 : 0;
+    s->quiet_at = now;
+    s->quiet_frames = s->quiet_frames > gone ? s->quiet_frames - gone : 0;
+    return s->quiet_frames;
+}
+
+static UINT32 put_quietly(BymSink *s, UINT32 frames) {
+    int64_t room = s->rate / BYM_QUIET_PARTS - quiet_waiting(s);
+    UINT32 n = room <= 0 ? 0 : (int64_t)frames < room ? frames : (UINT32)room;
+    s->quiet_frames += n;
+    s->started = 1;
+    return n;
 }
 
 static int32_t device_changed(BymSink *s) {
@@ -114,11 +133,12 @@ static int32_t device_changed(BymSink *s) {
 }
 
 static HRESULT follow_device(BymSink *s) {
-    if (!s->client) return open_device(s);
+    if (!s->client && !s->deaf) return open_device(s);
     if (GetTickCount64() - s->looked_at < BYM_LOOK_MS) return S_OK;
     s->looked_at = GetTickCount64();
-    if (!device_changed(s)) return S_OK;
+    if (!s->deaf && !device_changed(s)) return S_OK;
     drop_device(s);
+    s->quiet_frames = 0;
     return open_device(s);
 }
 
@@ -157,6 +177,10 @@ static HRESULT copy_in(BymSink *s, const float *pcm, UINT32 frames) {
 static HRESULT put_some(BymSink *s, const float *pcm, UINT32 frames, UINT32 *put) {
     UINT32 waiting = 0;
     HRESULT hr = follow_device(s);
+    if (SUCCEEDED(hr) && s->deaf) {
+        *put = put_quietly(s, frames);
+        return S_OK;
+    }
     if (SUCCEEDED(hr)) hr = IAudioClient_GetCurrentPadding(s->client, &waiting);
     if (FAILED(hr)) return hr;
     UINT32 free_frames = s->room > waiting ? s->room - waiting : 0;
@@ -200,6 +224,7 @@ int32_t bym_sink_write(BymSink *s, const float *pcm, int32_t frames, char *err_b
 
 static UINT32 frames_waiting(BymSink *s) {
     UINT32 waiting = 0;
+    if (s->deaf) return (UINT32)quiet_waiting(s);
     if (!s->client || FAILED(IAudioClient_GetCurrentPadding(s->client, &waiting))) return 0;
     return waiting;
 }
@@ -207,7 +232,7 @@ static UINT32 frames_waiting(BymSink *s) {
 int64_t bym_sink_latency_ms(BymSink *s) {
     if (!s) return 0;
     pthread_mutex_lock(&s->mu);
-    int64_t ms = s->client ? (int64_t)frames_waiting(s) * 1000 / s->rate + s->device_ms : 0;
+    int64_t ms = s->client || s->deaf ? (int64_t)frames_waiting(s) * 1000 / s->rate + s->device_ms : 0;
     pthread_mutex_unlock(&s->mu);
     return ms;
 }
@@ -222,7 +247,10 @@ void bym_sink_hold(BymSink *s, int32_t on) {
     if (!s) return;
     pthread_mutex_lock(&s->mu);
     s->held = on != 0;
-    if (s->held && s->started) {
+    if (s->deaf) {
+        quiet_waiting(s);
+        s->started = !s->held;
+    } else if (s->held && s->started) {
         IAudioClient_Stop(s->client);
         s->started = 0;
     } else if (!s->held && s->client && frames_waiting(s) > 0) {
@@ -251,6 +279,7 @@ void bym_sink_flush(BymSink *s) {
         IAudioClient_Stop(s->client);
         IAudioClient_Reset(s->client);
     }
+    s->quiet_frames = 0;
     s->started = 0;
     s->held = 0;
     pthread_mutex_unlock(&s->mu);

@@ -58,7 +58,7 @@ test "the player version and its stamp are read from the pages" {
     assert player_stamp(SCRIPT) == 20802 && player_stamp("none") == 0
 }
 
-priv fn stand_in() -> str { if std.os.target() == .Windows { "fixtures/unlock.cmd" } else { "fixtures/unlock.sh" } }
+priv fn stand_in() -> str { if std.os.target() == .Windows { "out/unlock.exe" } else { "fixtures/unlock.sh" } }
 
 test "a premium desk opens the best stream and keeps one player script" {
     provide { std.sys.Host, std.tasks.PoolTasks, JscUnlock, SixLine.Canned("") } {

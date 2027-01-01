@@ -31,12 +31,32 @@ function Look([string]$Name, [int]$After) {
     "${Name}: $([math]::Round($running.WorkingSet64 / 1MB)) MB, $([math]::Round($running.TotalProcessorTime.TotalSeconds, 1)) s of processor time"
 }
 
+function Get-Patch([string]$Name) {
+    $picture = [System.Drawing.Bitmap]::FromFile((Join-Path $Out "$Name.png"))
+    $sum = foreach ($x in 250, 400, 550, 700, 850) { foreach ($y in 200, 300, 400) { $picture.GetPixel($x, $y).ToArgb() } }
+    $picture.Dispose()
+    $sum -join ","
+}
+
+$home_dir = Join-Path $env:APPDATA "bloodytube"
+New-Item -ItemType Directory -Force "$home_dir/saved" | Out-Null
+Copy-Item fixtures/offline/video-* "$home_dir/saved"
+Copy-Item fixtures/offline/downloads.json $home_dir
+
 $running = Start-Process (Join-Path $App "bin\BloodyTube.exe") -PassThru
 Look "1-home" 10
 if (-not $running.MainWindowHandle) { throw "BloodyTube shows no window" }
-Press-At 470 240
-Look "2-video" 8
-Look "3-video-later" 6
+Press-At 110 325
+Look "2-downloads" 2
+Press-At 480 290
+Look "3-video" 4
+Look "4-video-later" 3
+Press-At 872 560
+Look "5-floating" 3
+Look "6-floating-later" 2
+$moves = (Get-Patch "3-video") -ne (Get-Patch "4-video-later")
 $running.CloseMainWindow() | Out-Null
 if (-not $running.WaitForExit(10000)) { $running.Kill(); throw "BloodyTube did not close" }
 "closed with code $($running.ExitCode)"
+if (-not $moves) { throw "the picture does not move" }
+"the video plays"

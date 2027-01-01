@@ -61,8 +61,11 @@ jobs:
         if: always()
         shell: bash
         run: |
-          export PATH="$PWD/out/ffmpeg/bin:$PATH"
-          blood test core innertube lanes gui --skip-tag sound
+          clang -O2 -Wall -Wextra -Werror -Ipackages/audio/c -Ipackages/audio/c/win scripts/sink_windows_test.c -lole32 -o out/sink_test.exe
+          out/sink_test.exe
+          clang -O2 -D_CRT_SECURE_NO_WARNINGS fixtures/unlock.c -o out/unlock.exe
+          cp out/ffmpeg/bin/*.dll /c/Windows/System32/
+          blood test core innertube lanes audio video gui --skip-tag sound
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

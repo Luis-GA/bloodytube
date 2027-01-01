@@ -121,3 +121,14 @@ test "sizes and facts read well" {
     assert size_words(4_260_000) == "4.2 MB" && size_words(48_900_000) == "48 MB" && size_words(1_540_000_000) == "1.5 GB"
     assert saves_facts([song("a", .Done), song("b", .Waiting)], .Songs) == "2 songs  •  4 min  •  3.0 MB  •  1 downloaded"
 }
+
+test "the offline sample opens as one finished download whose picture can be read" {
+    provide { std.sys.Host } {
+        let s = State {}
+        s.load_saves("fixtures/offline")
+        let list = s.saves.ready(.Videos, "")
+        assert list.len() == 1 && list[0].key() == "video-offline1"
+        let raw = std.sys.Fs.read("fixtures/offline/video-offline1.picture")?
+        assert video.Tape.read(raw.view_of(), raw.len())? is .Some(_)
+    }
+}
