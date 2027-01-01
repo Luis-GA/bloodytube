@@ -37,13 +37,13 @@ jobs:
           cp out/ffmpeg/bin/*.lib packages/audio/vendor/lib/
           export PATH="$PWD/out/ffmpeg/bin:$PATH"
           cp out/ffmpeg/bin/*.dll /c/Windows/System32/; echo "copied $?"; ls -la /c/Windows/System32/{av,sw}*.dll
-          touch "$RUNNER_TEMP/mark"
+          od=$(command -v llvm-objdump || ls /c/Program*/LLVM/bin/llvm-objdump.exe | head -1)
+          for f in out/ffmpeg/bin/*.dll; do echo "== $f"; "$od" -p "$f" | grep 'DLL Name'; done
+          for d in libwinpthread-1.dll zlib1.dll libgcc_s_seh-1.dll; do echo "== where $d"; which -a $d; done
           t="gui.the picture keeps its shape in any room"
-          echo "== plain"; blood test "$t" 2>&1 | tail -4
-          echo "== cohort 0"; BLOOD_TEST_COHORT=0 blood test "$t" 2>&1 | tail -4
-          echo "== vm"; BLOOD_TEST_VM=1 blood test "$t" 2>&1 | tail -4
-          echo "== release"; blood test "$t" --release 2>&1 | tail -4
-          echo "== programs"
-          find . "$LOCALAPPDATA" "$USERPROFILE/.blood" "$USERPROFILE/.cache" "$RUNNER_TEMP" "$TEMP" -newer "$RUNNER_TEMP/mark" \( -name '*.exe' -o -name '*.dll' \) 2>/dev/null | sort -u | head -20 | tee list
-          while read -r f; do echo "-- $f"; ls -la "$(dirname "$f")" | head -12; llvm-objdump -p "$f" | grep 'DLL Name'; "$f" < /dev/null 2>&1 | head -5; echo "exit ${PIPESTATUS[0]}"; env -i "$f" < /dev/null 2>&1 | head -5; echo "bare exit ${PIPESTATUS[0]}"; done < list
+          ( while :; do for f in $(find . "$LOCALAPPDATA" "$USERPROFILE" "$TEMP" /d/a/_temp -path '*System32*' -prune -o -mmin -2 -name '*.exe' -print 2>/dev/null); do cp -n "$f" "$RUNNER_TEMP/caught-$(basename "$f")" 2>/dev/null; done; done ) & w=$!
+          blood test "$t" 2>&1 | tail -3
+          kill $w
+          for f in "$RUNNER_TEMP"/caught-*; do echo "-- $f"; "$od" -p "$f" | grep 'DLL Name'; done
+          cp /c/msys64/ucrt64/bin/libwinpthread-1.dll /c/Windows/System32/ && echo "== with winpthread" && blood test "$t" 2>&1 | tail -3
           true
