@@ -27,6 +27,9 @@
 #include <mach/mach.h>
 #include <pthread/qos.h>
 #endif
+#ifdef _WIN32
+#include <psapi.h>
+#endif
 
 #define BYM_STOPPED 0
 #define BYM_LOADING 1
@@ -827,6 +830,9 @@ static void raise_priority(void) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
 }
 
 static void *worker_main(void *arg) {
@@ -1120,6 +1126,10 @@ uint64_t bym_rss_kb(void) {
         return (uint64_t)(info.resident_size / 1024u);
     }
     return 0;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS info;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &info, sizeof(info))) return 0;
+    return (uint64_t)(info.WorkingSetSize / 1024u);
 #else
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f) return 0;

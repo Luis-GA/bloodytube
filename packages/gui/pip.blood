@@ -80,6 +80,8 @@ fn shaped(longest: f32, shape: f32) -> (f32, f32) {
     if shape >= 1.0 { (std.f32.round(longest), std.f32.round(longest / shape)) } else { (std.f32.round(longest * shape), std.f32.round(longest)) }
 }
 
+fn Frame.upright(f: Frame) -> Frame { Frame { y: -(f.y + f.h), ..f } }
+
 priv fn overlaps(a: Frame, b: Frame) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
 
 fn first_frame(area: Frame, last: Option<Frame>, longest: f32, shape: f32, up: bool) -> Frame {

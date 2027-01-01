@@ -59,7 +59,7 @@ priv fn close_float(mut r: ui.app.Runner<Pane, Msg>, mut s: State, mut small: Co
 
 priv fn place_float(mut s: State, f: Frame) needs { Glass } {
     Glass.float_place(f.x, f.y, f.w, f.h)
-    s.floating.last = .Some(f)
+    s.floating.last = .Some(if on_mac() { f } else { f.upright() })
 }
 
 priv fn FloatFacts.outside(k: FloatFacts) -> bool {

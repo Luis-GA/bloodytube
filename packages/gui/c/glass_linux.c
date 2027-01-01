@@ -1,3 +1,7 @@
+int bym_glass_bell(void) { return -1; }
+
+int bym_glass_rung(void) { return 0; }
+
 void bym_glass_settle(void) {}
 
 int bym_glass_seen(void) { return 1; }

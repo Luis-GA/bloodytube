@@ -26,7 +26,7 @@ struct Lines {
     wake: Wake
 }
 
-fn Lines.open(k: Launch) -> Lines needs { std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, video.Chip } {
+fn Lines.open(k: Launch) -> Lines needs { std.os.Libc, std.sys.ProcSys, Glass, std.tasks.Tasks, video.Chip } {
     Lines {
         lanes: lanes.Lanes.open()
         doors: std.sync.Channel.unbounded()
@@ -323,6 +323,7 @@ priv fn window_loop(mut s: State, l: Lines, launch: Launch) -> u8 needs { ui.Win
             { mut s, move m, mut c => l.turn(mut s, move m, mut c, mut ear, launch.save) },
         )
         if !more || !r.is_open(Pane.Main) { break }
+        if Glass.rung() != 0 { let _ = r.send(mut s, Pane.Main, .Pump) { mut s, move m, mut c => l.turn(mut s, move m, mut c, mut ear, launch.save) } }
         if s.listens() != hears { hears = !hears; audio.listen(hears) }
         sync_window(mut r, l, mut look, mut s, mut dressed)
         tend_float(mut r, mut s, mut small)

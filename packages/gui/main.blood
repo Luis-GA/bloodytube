@@ -15,16 +15,18 @@ priv fn font_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 }
 
 priv fn helper_path(name: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let path = "${exe_dir()}/$name"
+    let path = "${exe_dir()}/$name${if on_windows() { ".exe" } else { "" }}"
     if std.sys.Fs.exists(path) ?? false { path } else { "" }
 }
 
 priv fn config_dir() -> str needs { std.sys.Env } {
+    if on_windows() { return "${std.sys.Env.var("APPDATA") ?? "."}/bloodytube" }
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() { return "$xdg/bloodytube" }
     "${std.sys.Env.var("HOME") ?? "/tmp"}/.config/bloodytube"
 }
 
 priv fn cache_dir() -> str needs { std.sys.Env } {
+    if on_windows() { return if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) { "$dir/bloodytube/cache" } else { "" } }
     let home = std.sys.Env.var("HOME") ?? ""
     if home.is_empty() { return "" }
     if on_mac() { return "$home/Library/Caches/bloodytube" }

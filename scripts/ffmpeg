@@ -3,10 +3,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+CC=clang
 case "$(uname -s)" in
   Darwin) system=(--enable-securetransport --extra-cflags=-mmacosx-version-min=15.0 --extra-ldflags=-mmacosx-version-min=15.0) ;;
   Linux) system=(--enable-gnutls) ;;
-  *) echo "ffmpeg: run this on a Mac or on Linux" >&2; exit 1 ;;
+  MINGW* | MSYS* | UCRT64*) CC=gcc; system=(--enable-schannel --target-os=mingw32 --arch=x86_64 --extra-ldflags=-static-libgcc) ;;
+  *) echo "ffmpeg: run this on a Mac, on Linux or in MSYS2" >&2; exit 1 ;;
 esac
 
 VERSION=9.1
@@ -24,7 +26,7 @@ tar -xf "$work/ffmpeg.tar.xz" -C "$work"
 cd "$work/ffmpeg-$VERSION"
 
 rm -rf "$PREFIX"
-./configure --prefix="$PREFIX" --cc=clang --enable-shared --disable-static \
+./configure --prefix="$PREFIX" --cc="$CC" --enable-shared --disable-static \
   --disable-autodetect --disable-everything --disable-programs --disable-doc --disable-debug \
   --disable-avdevice --disable-avfilter --disable-swscale \
   --enable-protocol=file,http,https,tcp,tls \

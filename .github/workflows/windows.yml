@@ -1,0 +1,61 @@
+name: Windows
+
+on:
+  push:
+    branches: [main, windows]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.29
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: out/ffmpeg
+          key: ffmpeg-windows-${{ hashFiles('scripts/ffmpeg') }}
+      - name: Build FFmpeg
+        shell: cmd
+        run: |
+          C:\msys64\usr\bin\bash -lc "pacman -S --noconfirm --needed make diffutils perl mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-nasm"
+          set MSYSTEM=UCRT64
+          set CHERE_INVOKING=1
+          C:\msys64\usr\bin\bash -lc "scripts/ffmpeg"
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File $env:GITHUB_PATH -Append
+      - name: Build the app and its installer
+        shell: bash
+        run: |
+          [ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
+          blood pkg fetch
+          scripts/package-windows
+      - name: Open the app and look at it
+        shell: pwsh
+        run: windows/try.ps1 -App out/windows/BloodyTube -Out out/windows/seen
+      - name: Test
+        if: always()
+        shell: bash
+        run: blood test core innertube lanes gui --skip-tag sound
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: windows
+          path: |
+            out/windows/seen
+            out/windows/BloodyTube-Setup.exe

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+fail() { echo "package-windows: $1" >&2; exit 1; }
+
+case "$(uname -s)" in MINGW* | MSYS*) ;; *) fail "run this on Windows, in Git Bash" ;; esac
+
+VERSION="${VERSION:-0.0.0}"
+APP=out/windows/BloodyTube
+FFMPEG=out/ffmpeg
+[ -f "$FFMPEG/bin/avformat.lib" ] || fail "run scripts/ffmpeg in the MSYS2 UCRT64 shell first"
+
+rm -rf packages/audio/vendor "$APP"
+mkdir -p packages/audio/vendor/lib "$APP"/{bin,assets}
+cp -R "$FFMPEG/include" packages/audio/vendor/include
+cp "$FFMPEG"/bin/*.lib packages/audio/vendor/lib/
+
+blood build gui.main --opt 3 -o "$APP/bin/BloodyTube.exe"
+cp "$FFMPEG"/bin/{avformat,avcodec,avutil,swresample}-*.dll "$APP/bin/"
+cp -R assets/{fonts,solver,licenses} "$APP/assets/"
+cp LICENSE THIRD-PARTY.md "$FFMPEG/FFmpeg-LGPL.txt" "$APP/"
+
+ISCC="${ISCC:-/c/Program Files (x86)/Inno Setup 6/ISCC.exe}"
+[ -x "$ISCC" ] || fail "Inno Setup 6 is missing"
+MSYS2_ARG_CONV_EXCL='*' "$ISCC" "/DVersion=$VERSION" 'windows\installer.iss'
+echo out/windows/BloodyTube-Setup.exe

@@ -1,6 +1,8 @@
 namespace gui
 
 pub shareable extern service Glass {
+    fn bell() -> i32 = "bym_glass_bell"
+    fn rung() -> i32 = "bym_glass_rung"
     fn settle() = "bym_glass_settle"
     fn keep_title_bar() = "bym_glass_keep_title_bar"
     fn seen() -> i32 = "bym_glass_seen"

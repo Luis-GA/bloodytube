@@ -99,6 +99,10 @@ static void spare_buffers(void) {
     method_setImplementation(m, (IMP)set_two);
 }
 
+int bym_glass_bell(void) { return -1; }
+
+int bym_glass_rung(void) { return 0; }
+
 void bym_glass_settle(void) {
     @autoreleasepool {
         spare_buffers();

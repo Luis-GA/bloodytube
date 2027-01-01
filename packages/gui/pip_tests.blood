@@ -146,6 +146,12 @@ priv fn tap_pane(mut w: ui.Scene<Msg>, mut s: State, look: Covers, pane: Pane, x
     send_pane(mut w, mut s, look, pane, .Up { x, y })
 }
 
+test "a frame measured from the bottom turns upright and back" {
+    let f = Frame { x: 20.0, y: -700.0, w: 400.0, h: 225.0 }
+    assert f.upright() == Frame { x: 20.0, y: 475.0, w: 400.0, h: 225.0 }
+    assert f.upright().upright() == f
+}
+
 test "the floating window answers the pointer" {
     let s = watching()
     tell_pip(mut s, .Tube(.Pip))
