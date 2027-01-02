@@ -32,8 +32,6 @@ import java.util.concurrent.atomic.AtomicReference
 @OptIn(UnstableApi::class)
 class PlayerServiceTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
-    private val shelves = listOf("liked", "history", "subscriptions", "downloads")
-    private val titles = listOf("Liked", "History", "Subscriptions", "Downloads")
 
     @Before
     fun seed() {
@@ -45,10 +43,16 @@ class PlayerServiceTest {
             .put("follows", JSONArray().put(video("UC1", "Channel", "Channel One")))
         File(context.filesDir, "keep.json").writeText(keep.toString())
         val saved = JSONArray()
-            .put(saved("Tube", "d2", "Done Video", "Done"))
-            .put(saved("Music", "d1", "Done Song", "Done"))
-            .put(saved("Music", "w9", "Waiting Song", "Waiting"))
+            .put(saved("Music", "p2", "Pack Song Two", "Done", false))
+            .put(saved("Music", "p1", "Pack Song One", "Done", false))
+            .put(saved("Music", "d1", "Done Song", "Done", true))
+            .put(saved("Music", "w9", "Waiting Song", "Waiting", true))
+            .put(saved("Tube", "d2", "Done Video", "Done", false))
         File(context.filesDir, "saved.json").writeText(saved.toString())
+        val packs = JSONArray()
+            .put(pack("Music", "PL1", "Road Trip", listOf("p2", "p1")))
+            .put(pack("Tube", "VL2", "Video List", listOf("d2")))
+        File(context.filesDir, "packs.json").writeText(packs.toString())
         Keep.open(context)
         Saves.open(context)
     }
@@ -69,12 +73,23 @@ class PlayerServiceTest {
             assertTrue(browser.isConnected)
             assertEquals("root", browser.root)
             val top = legacyChildren(browser, "root")
-            assertEquals(shelves, top.map { it.mediaId })
-            assertEquals(titles, top.map { it.description.title.toString() })
-            assertEquals(listOf("song:s1", "video:v1"), legacyChildren(browser, "liked").map { it.mediaId })
-            assertEquals(listOf("song:h1", "video:w1"), legacyChildren(browser, "history").map { it.mediaId })
-            assertEquals(listOf("channel:UC1"), legacyChildren(browser, "subscriptions").map { it.mediaId })
-            assertEquals(listOf("video:d2", "song:d1"), legacyChildren(browser, "downloads").map { it.mediaId })
+            assertEquals(listOf("home", "liked", "library", "downloads", "lyrics", "videos"), top.map { it.mediaId })
+            assertEquals(listOf("Home", "Liked songs", "Library", "Downloads", "Lyrics", "Videos"), top.map { it.description.title.toString() })
+            assertEquals(listOf("all:liked", "shuffle:liked", "song:s1"), legacyChildren(browser, "liked").map { it.mediaId })
+            val home = legacyChildren(browser, "home")
+            assertEquals("listen", home.first().mediaId)
+            assertEquals("Listen again", home.first().description.title.toString())
+            assertEquals(listOf("all:listen", "shuffle:listen", "song:h1"), legacyChildren(browser, "listen").map { it.mediaId })
+            assertEquals(listOf("all:downloads", "shuffle:downloads", "pack:PL1", "singles"), legacyChildren(browser, "downloads").map { it.mediaId })
+            assertEquals(listOf("all:pack:PL1", "shuffle:pack:PL1", "song:p2", "song:p1"), legacyChildren(browser, "pack:PL1").map { it.mediaId })
+            assertEquals(listOf("all:singles", "shuffle:singles", "song:d1"), legacyChildren(browser, "singles").map { it.mediaId })
+            val videos = legacyChildren(browser, "videos")
+            assertEquals(listOf("subs", "vidliked", "vidheard", "vdownloads"), videos.map { it.mediaId })
+            assertEquals(listOf("channel:UC1"), legacyChildren(browser, "subs").map { it.mediaId })
+            assertEquals(listOf("all:vidliked", "shuffle:vidliked", "video:v1"), legacyChildren(browser, "vidliked").map { it.mediaId })
+            assertEquals(listOf("all:vidheard", "shuffle:vidheard", "video:w1"), legacyChildren(browser, "vidheard").map { it.mediaId })
+            assertEquals(listOf("all:vdownloads", "shuffle:vdownloads", "vpack:VL2"), legacyChildren(browser, "vdownloads").map { it.mediaId })
+            assertEquals(listOf("all:vpack:VL2", "shuffle:vpack:VL2", "video:d2"), legacyChildren(browser, "vpack:VL2").map { it.mediaId })
         } finally {
             onMain { browser.disconnect() }
         }
@@ -91,18 +106,32 @@ class PlayerServiceTest {
             assertEquals(LibraryResult.RESULT_SUCCESS, root.resultCode)
             assertEquals("root", root.value?.mediaId)
             val top = mediaChildren(browser, handler, "root")
-            assertEquals(shelves, top.map { it.mediaId })
-            assertEquals(titles, top.map { it.mediaMetadata.title.toString() })
+            assertEquals(listOf("home", "liked", "library", "downloads", "lyrics", "videos"), top.map { it.mediaId })
+            assertEquals(listOf("Home", "Liked songs", "Library", "Downloads", "Lyrics", "Videos"), top.map { it.mediaMetadata.title.toString() })
             val liked = mediaChildren(browser, handler, "liked")
-            assertEquals(listOf("song:s1", "video:v1"), liked.map { it.mediaId })
-            assertEquals("Liked Song", liked[0].mediaMetadata.title.toString())
-            assertEquals("Artist", liked[0].mediaMetadata.artist.toString())
+            assertEquals(listOf("all:liked", "shuffle:liked", "song:s1"), liked.map { it.mediaId })
+            assertEquals("Play all", liked[0].mediaMetadata.title.toString())
+            assertEquals("Shuffle", liked[1].mediaMetadata.title.toString())
+            assertEquals("Liked Song", liked[2].mediaMetadata.title.toString())
+            assertEquals("Artist", liked[2].mediaMetadata.artist.toString())
             val heard = on(handler) { browser.getItem("song:h1") }.get(20, TimeUnit.SECONDS)
             assertEquals(LibraryResult.RESULT_SUCCESS, heard.resultCode)
             assertEquals("Heard Song", heard.value?.mediaMetadata?.title.toString())
-            assertEquals(listOf("song:h1", "video:w1"), mediaChildren(browser, handler, "history").map { it.mediaId })
-            assertEquals(listOf("video:d2", "song:d1"), mediaChildren(browser, handler, "downloads").map { it.mediaId })
-            assertEquals(listOf("channel:UC1"), mediaChildren(browser, handler, "subscriptions").map { it.mediaId })
+            val downloads = mediaChildren(browser, handler, "downloads")
+            assertEquals(listOf("all:downloads", "shuffle:downloads", "pack:PL1", "singles"), downloads.map { it.mediaId })
+            assertEquals("Play all", downloads[0].mediaMetadata.title.toString())
+            assertEquals("3 songs", downloads[0].mediaMetadata.subtitle.toString())
+            assertEquals("Road Trip", downloads[2].mediaMetadata.title.toString())
+            assertEquals("Maker • 2 songs", downloads[2].mediaMetadata.subtitle.toString())
+            assertEquals("Single songs", downloads[3].mediaMetadata.title.toString())
+            val pack = mediaChildren(browser, handler, "pack:PL1")
+            assertEquals(listOf("all:pack:PL1", "shuffle:pack:PL1", "song:p2", "song:p1"), pack.map { it.mediaId })
+            assertEquals("Pack Song Two", pack[2].mediaMetadata.title.toString())
+            val history = mediaChildren(browser, handler, "vidheard")
+            assertEquals(listOf("all:vidheard", "shuffle:vidheard", "video:w1"), history.map { it.mediaId })
+            val shuffle = on(handler) { browser.getItem("shuffle:liked") }.get(20, TimeUnit.SECONDS)
+            assertEquals(LibraryResult.RESULT_SUCCESS, shuffle.resultCode)
+            assertEquals("1 song", shuffle.value?.mediaMetadata?.subtitle.toString())
         } finally {
             on(handler) { browser.release() }
             thread.quitSafely()
@@ -140,6 +169,9 @@ class PlayerServiceTest {
     private fun video(id: String, kind: String, title: String) =
         JSONObject().put("id", id).put("kind", kind).put("title", title).put("by", "Maker").put("art", "https://i.ytimg.com/vi/$id/hq720.jpg")
 
-    private fun saved(side: String, id: String, title: String, step: String) =
-        JSONObject().put("side", side).put("id", id).put("title", title).put("by", "Maker").put("step", step).put("ms", 61000)
+    private fun saved(side: String, id: String, title: String, step: String, own: Boolean) =
+        JSONObject().put("side", side).put("id", id).put("title", title).put("by", "Maker").put("step", step).put("ms", 61000).put("own", own)
+
+    private fun pack(side: String, id: String, title: String, holds: List<String>) =
+        JSONObject().put("side", side).put("id", id).put("title", title).put("by", "Maker").put("holds", JSONArray(holds))
 }
